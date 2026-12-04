@@ -87,3 +87,5 @@ msgs)` (message-projector.service.ts ~3673, message-history-projector.ts). It al
    perChatLimit). Baileys (getChatHistory unsupported) answers 501 like `MessageHistory` does.
    `ChatSummary.timestamp` unit: check whatsapp-engine.interface.ts ~637 and convert to ms explicitly, with a spec.
    `chatName`: whatever `persistHistoryMessages` stores (the history rule), not the live rule.
+7. **What can be deferred.** Only a message of a media type (`MEDIA_MESSAGE_TYPES`) that came back without data, is
+   not over the per-file cap and was read with downloads on; every other message is stored, with its marker if any.

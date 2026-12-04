@@ -59,11 +59,12 @@ interface Run {
 /**
  * Whether a media message came back without media that another read could bring. The engine marks media the history
  * budget cut, a failed or timed-out download and an over-cap file alike ({ omitted, sizeBytes }), so only the size and
- * the download switch tell what no retry can change; everything else is taken as fetchable.
+ * the download switch tell what no retry can change; everything else of a media type is taken as fetchable. Another
+ * type is never deferred: a marker on one (an unknown template, say) would keep it out on every run.
  */
 function mediaStillToFetch(message: IncomingMessage): boolean {
   const { media, type } = message;
-  if (media?.data || (!media && !MEDIA_MESSAGE_TYPES.has(type))) return false;
+  if (media?.data || !MEDIA_MESSAGE_TYPES.has(type)) return false;
   return isMediaDownloadEnabled() && !((media?.sizeBytes ?? 0) > inboundMediaMaxBytes());
 }
 

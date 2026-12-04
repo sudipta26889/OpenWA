@@ -114,7 +114,9 @@ describe('message backfill', () => {
         const page = (histories[chatId] ?? []).slice(-limit).map(m => ({
           ...m,
           chatId,
-          ...(includeMedia && m.type === 'document' ? { media: m.id in media ? media[m.id] : { ...pdf } } : {}),
+          ...(includeMedia && (m.type === 'document' || m.id in media)
+            ? { media: m.id in media ? media[m.id] : { ...pdf } }
+            : {}),
         }));
         if (held[chatId]) rememberChatOfPage(page, held[chatId]);
         return Promise.resolve(page);
@@ -278,6 +280,16 @@ describe('message backfill', () => {
     } finally {
       delete process.env.MEDIA_DOWNLOAD_ENABLED;
     }
+  });
+
+  // A WhatsApp template, say: no later run brings media to a type that carries none, so it would never be stored.
+  it('stores a message of no media type with its marker, and defers it never', async () => {
+    histories[CHAT] = [msg('T', 1, { type: 'unknown' })];
+    media.T = marker(1000);
+
+    await expect(run()).resolves.toMatchObject({ inserted: 1, mediaOmitted: 1, deferred: 0, deferredIds: [] });
+
+    expect((await messages.findOneByOrFail({ sessionId, waMessageId: 'T' })).metadata).toEqual({ media: media.T });
   });
 
   it('lists at most 50 deferred ids of a chat, and counts them all', async () => {
