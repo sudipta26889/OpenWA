@@ -11,6 +11,7 @@ import { EngineNotSupportedError } from '../../common/errors/engine-not-supporte
 import { LoggerService } from '../../common/services/logger.service';
 import { HookManager } from '../../core/hooks';
 import { EngineRegistry } from '../../engine/engine-registry.service';
+import { inboundMediaMaxBytes } from '../../engine';
 import { rememberChatOfPage } from '../../engine/identity/wa-id';
 import { EngineStatus, type IncomingMessage } from '../../engine/interfaces/whatsapp-engine.interface';
 import { ApiKeyCapability } from '../auth/api-key-permissions';
@@ -73,6 +74,8 @@ describe('message backfill', () => {
   let sessionId: string;
   let histories: Record<string, IncomingMessage[]>;
   let held: Record<string, string>;
+  /** What the media read gives a message instead of its PDF, by id. */
+  let media: Record<string, IncomingMessage['media']>;
   let engine: { getStatus: jest.Mock; getChats: jest.Mock; getChatHistory: jest.Mock };
   let webhooks: ReturnType<typeof spyService>;
   let events: ReturnType<typeof spyService>;
@@ -101,6 +104,7 @@ describe('message backfill', () => {
       [CHAT]: [msg('OLD', -10), msg('A', 1), msg('B', 2, { type: 'document' }), msg('LATE', 60 * 48)],
     };
     held = {};
+    media = {};
     lids = {};
     // As the engine does: the newest `limit` entries, oldest first; media only when asked for.
     engine = {
@@ -110,7 +114,7 @@ describe('message backfill', () => {
         const page = (histories[chatId] ?? []).slice(-limit).map(m => ({
           ...m,
           chatId,
-          ...(includeMedia && m.type === 'document' ? { media: { ...pdf } } : {}),
+          ...(includeMedia && m.type === 'document' ? { media: m.id in media ? media[m.id] : { ...pdf } } : {}),
         }));
         if (held[chatId]) rememberChatOfPage(page, held[chatId]);
         return Promise.resolve(page);
@@ -180,6 +184,8 @@ describe('message backfill', () => {
       alreadyStored: 1,
       mediaStored: 1,
       mediaOmitted: 0,
+      deferred: 0,
+      deferredIds: [],
       truncated: [],
       errors: [],
     });
@@ -228,6 +234,61 @@ describe('message backfill', () => {
       mediaOmitted: 1,
     });
     expect(engine.getChatHistory).toHaveBeenCalledTimes(1);
+  });
+
+  /** The marker the engine gives for media it did not download, whatever the reason. */
+  const marker = (sizeBytes: number) => ({ mimetype: 'application/pdf', omitted: true, sizeBytes });
+
+  it.each([
+    ['left out by the history budget', marker(1000)],
+    ['of unknown size', marker(0)],
+    ['absent', undefined],
+  ])('defers a media message whose media is %s, and stores it when a later run gets it', async (_label, cut) => {
+    media.B = cut;
+
+    await expect(run()).resolves.toMatchObject({
+      missing: 2,
+      inserted: 1,
+      mediaStored: 0,
+      mediaOmitted: 0,
+      deferred: 1,
+      deferredIds: [{ chatId: CHAT, since: at(2) * 1000, ids: ['B'] }],
+    });
+    // The text message beside it is unaffected.
+    expect(await ids()).toEqual(['A']);
+
+    delete media.B;
+    await expect(run()).resolves.toMatchObject({ inserted: 1, mediaStored: 1, deferred: 0, deferredIds: [] });
+    expect((await messages.findOneByOrFail({ sessionId, waMessageId: 'B' })).metadata).toEqual({ media: pdf });
+  });
+
+  it('stores media over the per-file cap with its marker, which no later run could fetch', async () => {
+    media.B = marker(inboundMediaMaxBytes() + 1);
+
+    await expect(run()).resolves.toMatchObject({ inserted: 2, mediaOmitted: 1, deferred: 0, deferredIds: [] });
+
+    expect((await messages.findOneByOrFail({ sessionId, waMessageId: 'B' })).metadata).toEqual({ media: media.B });
+  });
+
+  it('stores the marker when media downloads are switched off', async () => {
+    process.env.MEDIA_DOWNLOAD_ENABLED = 'false';
+    media.B = marker(1000);
+    try {
+      await expect(run()).resolves.toMatchObject({ inserted: 2, mediaOmitted: 1, deferred: 0 });
+    } finally {
+      delete process.env.MEDIA_DOWNLOAD_ENABLED;
+    }
+  });
+
+  it('lists at most 50 deferred ids of a chat, and counts them all', async () => {
+    histories[CHAT] = Array.from({ length: 60 }, (_, i) => msg(`D${i}`, i, { type: 'document' }));
+    for (const m of histories[CHAT]) media[m.id] = marker(1000);
+
+    const result = await run();
+
+    expect(result).toMatchObject({ inserted: 0, deferred: 60 });
+    expect(result.deferredIds).toHaveLength(1);
+    expect(result.deferredIds[0].ids).toHaveLength(50);
   });
 
   it('writes nothing on a dry run', async () => {

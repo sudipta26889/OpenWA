@@ -1854,6 +1854,8 @@ synchronous and reads one chat at a time, so split a long run by `chatIds` or a 
   "alreadyStored": 7,
   "mediaStored": 4,
   "mediaOmitted": 0,
+  "deferred": 0,
+  "deferredIds": [],
   "truncated": [],
   "errors": []
 }
@@ -1861,8 +1863,15 @@ synchronous and reads one chat at a time, so split a long run by `chatIds` or a 
 
 `truncated` lists chats whose newest `perChatLimit` messages may not reach back to `since`: run them again with a
 larger limit. A failing chat is listed in `errors` and the run goes on. Only messages with no stored row are added;
-stored rows are not changed, so a deletion or edit made during the gap is not applied to them, and a row stored with
-an `omitted` media marker is not downloaded again by a later run. Rows keep WhatsApp's time as `createdAt`, and the
+stored rows are not changed, so a deletion or edit made during the gap is not applied to them.
+
+A media message whose media did not arrive is not stored: it is counted in `deferred`, and `deferredIds` lists per chat
+(`chatId`, `since`, `ids`, at most 50) what was left. That happens when one chat's read runs past
+`CHAT_HISTORY_MEDIA_BUDGET_BYTES` (25 MiB by default, spent oldest first) or a download fails. Run again for that chat
+with `since` set to the reported `since`: changing only `until` does not help, as the budget is spent from
+the start of the window. A file WhatsApp no longer serves stays deferred; run with `includeMedia: false` to store such
+messages without it. A file over `MEDIA_DOWNLOAD_MAX_BYTES`, or any file while media downloads are switched off, is
+stored with an `omitted` marker, which no later run replaces. Rows keep WhatsApp's time as `createdAt`, and the
 retention and disappearing-message settings apply as they do to history sync.
 
 **Errors:** `400` session not active, or a window that is empty or too long · `403` role, capability or chat

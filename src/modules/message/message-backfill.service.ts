@@ -6,6 +6,7 @@
 import { BadRequestException, Injectable, NotImplementedException } from '@nestjs/common';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import { createLogger } from '../../common/services/logger.service';
+import { inboundMediaMaxBytes, isMediaDownloadEnabled } from '../../engine/adapters/inbound-media-cap';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import { chatOfPage } from '../../engine/identity/wa-id';
 import {
@@ -20,6 +21,7 @@ import { MessageService } from './message.service';
 
 const MAX_WINDOW_MS = 31 * 24 * 60 * 60 * 1000;
 const ERROR_MAX_CHARS = 500;
+const DEFERRED_IDS_PER_CHAT = 50;
 /** A chat whose history reads no status posts: asked of an engine only to learn whether it reads history at all. */
 const STATUS_CHAT = 'status@broadcast';
 
@@ -34,6 +36,10 @@ export interface BackfillResult {
   /** Of the inserted rows, those carrying their media, and those carrying only the omitted marker. */
   mediaStored: number;
   mediaOmitted: number;
+  /** Media messages left unstored, so that a later run can still fetch their media. */
+  deferred: number;
+  /** Per chat: the time of its oldest deferred message, epoch ms, and the first ids. */
+  deferredIds: Array<{ chatId: string; since: number; ids: string[] }>;
   /** Chats whose newest `perChatLimit` messages may not reach back to `since`: run again with a larger limit. */
   truncated: string[];
   errors: Array<{ chatId: string; message: string }>;
@@ -48,6 +54,17 @@ interface Run {
   includeMedia: boolean;
   dryRun: boolean;
   result: BackfillResult;
+}
+
+/**
+ * Whether a media message came back without media that another read could bring. The engine marks media the history
+ * budget cut, a failed or timed-out download and an over-cap file alike ({ omitted, sizeBytes }), so only the size and
+ * the download switch tell what no retry can change; everything else is taken as fetchable.
+ */
+function mediaStillToFetch(message: IncomingMessage): boolean {
+  const { media, type } = message;
+  if (media?.data || (!media && !MEDIA_MESSAGE_TYPES.has(type))) return false;
+  return isMediaDownloadEnabled() && !((media?.sizeBytes ?? 0) > inboundMediaMaxBytes());
 }
 
 @Injectable()
@@ -87,6 +104,8 @@ export class MessageBackfillService {
         alreadyStored: 0,
         mediaStored: 0,
         mediaOmitted: 0,
+        deferred: 0,
+        deferredIds: [],
         truncated: [],
         errors: [],
       },
@@ -118,6 +137,7 @@ export class MessageBackfillService {
       sessionId,
       chatsScanned: run.result.chatsScanned,
       inserted: run.result.inserted,
+      deferred: run.result.deferred,
       errors: run.result.errors.length,
       action: 'history_backfilled',
     });
@@ -150,7 +170,20 @@ export class MessageBackfillService {
       ? await this.readWithMedia(run, chatId, missing, page.length - first)
       : new Map<string, IncomingMessage>();
     // Only what the first read saw is stored: a message that arrived since then is the live path's to announce.
-    const rows = missing.map(m => ({ ...(withMedia.get(m.id) ?? m), chatId: heldId }));
+    let rows = missing.map(m => ({ ...(withMedia.get(m.id) ?? m), chatId: heldId }));
+    if (run.includeMedia) {
+      // A stored row is never fetched again, so a message whose media a later run could still get is left out.
+      const deferred = rows.filter(mediaStillToFetch);
+      if (deferred.length > 0) {
+        rows = rows.filter(m => !deferred.includes(m));
+        result.deferred += deferred.length;
+        result.deferredIds.push({
+          chatId: heldId,
+          since: deferred[0].timestamp * 1000,
+          ids: deferred.slice(0, DEFERRED_IDS_PER_CHAT).map(m => m.id),
+        });
+      }
+    }
     await this.projector.persistHistoryMessages(sessionId, engine, rows);
 
     // The store applies its own guards (retention, disappearing messages), so count what is there now.
@@ -177,7 +210,7 @@ export class MessageBackfillService {
     const ids = new Set(missing.map(m => m.id));
     const found = new Map<string, IncomingMessage>();
     for (let size = count; ; size = Math.min(run.limit, size * 2)) {
-      // ponytail: a chat with more media in the window than one pass's budget gets markers for the newest ones;
+      // ponytail: a chat with more media in the window than one pass's budget has its newest ones deferred;
       // add a per-message download when that matters.
       for (const m of await run.engine.getChatHistory(chatId, size, true)) {
         if (ids.has(m.id) && !found.get(m.id)?.media?.data) found.set(m.id, m);
