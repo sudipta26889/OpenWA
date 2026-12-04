@@ -7,6 +7,7 @@ import type { IncomingMessage } from '../../engine/interfaces/whatsapp-engine.in
 import { MessageProjector } from '../session/message-projector.service';
 import { SendTextMessageDto, SendMediaMessageDto, SendAudioMessageDto, MessageResponseDto } from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
+import { MEDIA_FILENAME_MAX_LENGTH } from './dto/send-message.dto';
 import { ReplyMessageDto, ClickButtonDto } from './dto/message-actions.dto';
 import { Message } from './entities/message.entity';
 import { HookManager, applySendingGate } from '../../core/hooks';
@@ -24,6 +25,8 @@ import {
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import { ChatMediaArchiveService } from '../chat-media/chat-media-archive.service';
 import { StorageService, isMissingObjectError } from '../../common/storage/storage.service';
+import type { ByteRange } from '../../common/storage/storage-transfer';
+import { extFromMimetype } from '../../common/media/mime-ext';
 import { MessageSendService, SaveOutgoingMessageData } from './message-send.service';
 import { SessionWriteScope } from '../../common/utils/session-write-scope';
 // Type-only: the module binds this class to PLUGIN_MESSAGE_PORT with a `useExisting` alias, which
@@ -193,6 +196,8 @@ function inertMimetype(mimetype: string): string {
   const essence = mimetype.split(';')[0].trim().toLowerCase();
   return INERT_MEDIA_MIMETYPE.test(essence) ? essence : 'application/octet-stream';
 }
+
+const ROW_ID_PATTERN = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 @Injectable()
 export class MessageService implements PluginMessagePort {
@@ -640,6 +645,37 @@ export class MessageService implements PluginMessagePort {
   }
 
   /**
+   * Find the message a media request names, by row id or WhatsApp id, inside the session and chat, and describe its
+   * media from the row alone. Whether there are bytes to serve is getChatMedia's answer.
+   */
+  async findMediaMessage(
+    sessionId: string,
+    chatId: string,
+    messageId: string,
+  ): Promise<{ waMessageId: string; filename: string; mimetype: string; sizeBytes: number | null }> {
+    const chatIds = await this.resolveJidCandidates(chatId);
+    // `id` is a uuid column on PostgreSQL, which refuses any other text compared with it.
+    const reference = ROW_ID_PATTERN.test(messageId) ? { id: messageId } : { waMessageId: messageId };
+    const row = await this.messageRepository.findOne({ where: { sessionId, chatId: In(chatIds), ...reference } });
+    if (!row?.waMessageId || row.type === 'revoked') {
+      throw new NotFoundException('No media stored for this message');
+    }
+    const media = (row.metadata as { media?: { filename?: unknown; mimetype?: unknown; sizeBytes?: unknown } } | null)
+      ?.media;
+    const mimetype =
+      row.mediaMimetype || (typeof media?.mimetype === 'string' && media.mimetype) || 'application/octet-stream';
+    return {
+      waMessageId: row.waMessageId,
+      filename:
+        typeof media?.filename === 'string' && media.filename
+          ? media.filename.slice(0, MEDIA_FILENAME_MAX_LENGTH)
+          : `${row.waMessageId}.${extFromMimetype(mimetype)}`,
+      mimetype,
+      sizeBytes: typeof media?.sizeBytes === 'number' ? media.sizeBytes : null,
+    };
+  }
+
+  /**
    * Read a message's media: the archived file when one exists, else the inline copy persisted on
    * the message row. The fallback is what makes media sent BY the account retrievable here — the
    * archive covers outbound media only when CHAT_MEDIA_ARCHIVE_OUTBOUND=true, but outbound rows
@@ -657,15 +693,18 @@ export class MessageService implements PluginMessagePort {
     sessionId: string,
     chatId: string,
     messageId: string,
-  ): Promise<{ stream: Readable; size?: number; mimetype: string }> {
+    range?: ByteRange,
+  ): Promise<{ stream: Readable; size?: number; totalSize?: number; mimetype: string }> {
     const chatIds = await this.resolveJidCandidates(chatId);
     const media = await this.chatMediaArchive?.getMedia(sessionId, chatIds, messageId);
     if (media && this.storageService) {
       try {
         // Streamed, not read whole: an archived video can be as large as CHAT_MEDIA_ARCHIVE_MAX_BYTES.
         // A missing or unreadable file rejects here, before anything is answered.
-        const { stream, size } = await this.storageService.openFile(media.path);
-        return { stream, size, mimetype: inertMimetype(media.mimetype) };
+        const source = range
+          ? await this.storageService.openFile(media.path, range)
+          : await this.storageService.openFile(media.path);
+        return { ...source, mimetype: inertMimetype(media.mimetype) };
       } catch (error) {
         // The row outlived its file: the retention purge (or a concurrent delete) removed it
         // between the DB read and this read. Not a server fault — try the inline copy instead.
@@ -699,7 +738,14 @@ export class MessageService implements PluginMessagePort {
       throw new NotFoundException('No media stored for this message');
     }
     const bytes = Buffer.from(inline.data, 'base64');
-    return { stream: Readable.from([bytes]), size: bytes.length, mimetype: inertMimetype(inline.mimetype) };
+    // ponytail: a ranged read decodes the whole inline copy each time; its ceiling is the inbound media cap.
+    const part = range ? bytes.subarray(range.start, range.end + 1) : bytes;
+    return {
+      stream: Readable.from(part.length ? [part] : []),
+      size: part.length,
+      ...(range ? { totalSize: bytes.length } : {}),
+      mimetype: inertMimetype(inline.mimetype),
+    };
   }
 
   /** Maximum messages a single getChatHistory call may request from the engine. */
@@ -752,41 +798,9 @@ export class MessageService implements PluginMessagePort {
     const deleted = page.filter(message => message.type === 'revoked');
     if (deleted.length === 0) return;
     try {
-      const chats = new Set(await this.resolveJidCandidates(chatId));
-      const held = chatOfPage(page);
-      if (held) chats.add(held);
-      for (const message of page) {
-        const chat = SERIALIZED_MESSAGE_ID.exec(message.id)?.[2];
-        if (chat) chats.add(chat);
-      }
-      // Every other id the same message can go by, per deleted entry: a person's chat in its other form, and
-      // in a group the author in theirs, as the lid mapping knows it. A channel's ids have one form.
-      const otherForms = await this.otherFormsOfAuthors(deleted.map(message => authorOfMessageId(message.id)));
-      const others = new Map<IncomingMessage, string[]>();
-      for (const message of deleted) {
-        const forms = new Set([...chats].map(chat => messageIdInChat(message.id, chat)));
-        const author = authorOfMessageId(message.id);
-        if (author) {
-          for (const other of otherForms(author)) forms.add(messageIdByAuthor(message.id, other));
-          // The entry carries the fields of the delete notice, not of the message, so its `author` and
-          // `from` name whoever deleted it: in a group that can be an admin. Only a message the account
-          // both sent and deleted is known to be by `from`.
-          if (message.fromMe && message.id.startsWith('true_')) {
-            forms.add(messageIdByAuthor(message.id, message.from));
-          }
-        }
-        forms.delete(message.id);
-        if (forms.size > 0) others.set(message, [...forms]);
-      }
+      const others = await this.otherStoredIdForms(chatId, page, deleted);
       const wanted = [...new Set([...others].flatMap(([message, forms]) => [message.id, ...forms]))];
-      const stored = new Set<string>();
-      for (let from = 0; from < wanted.length; from += STORED_ID_LOOKUP_CHUNK) {
-        const rows = await this.messageRepository.find({
-          select: { waMessageId: true },
-          where: { sessionId, waMessageId: In(wanted.slice(from, from + STORED_ID_LOOKUP_CHUNK)) },
-        });
-        for (const row of rows) stored.add(row.waMessageId);
-      }
+      const stored = await this.storedWaMessageIds(sessionId, wanted);
       for (const [message, forms] of others) {
         if (!stored.has(message.id)) message.id = forms.find(id => stored.has(id)) ?? message.id;
       }
@@ -797,6 +811,70 @@ export class MessageService implements PluginMessagePort {
         error: String(error),
       });
     }
+  }
+
+  /**
+   * The entries of a history page that have a stored row, under their own id or the one another form of the chat or
+   * of the author gives it.
+   */
+  async storedHistoryEntries(
+    sessionId: string,
+    chatId: string,
+    page: IncomingMessage[],
+    entries: IncomingMessage[],
+  ): Promise<Set<IncomingMessage>> {
+    const others = await this.otherStoredIdForms(chatId, page, entries);
+    const formsOf = (message: IncomingMessage): string[] => [message.id, ...(others.get(message) ?? [])];
+    const stored = await this.storedWaMessageIds(sessionId, [...new Set(entries.flatMap(formsOf))]);
+    return new Set(entries.filter(message => formsOf(message).some(id => stored.has(id))));
+  }
+
+  /** The other ids each of these entries of a chat's history page can be stored under. */
+  private async otherStoredIdForms(
+    chatId: string,
+    page: IncomingMessage[],
+    entries: IncomingMessage[],
+  ): Promise<Map<IncomingMessage, string[]>> {
+    const chats = new Set(await this.resolveJidCandidates(chatId));
+    const held = chatOfPage(page);
+    if (held) chats.add(held);
+    for (const message of page) {
+      const chat = SERIALIZED_MESSAGE_ID.exec(message.id)?.[2];
+      if (chat) chats.add(chat);
+    }
+    // Every other id the same message can go by, per entry: a person's chat in its other form, and
+    // in a group the author in theirs, as the lid mapping knows it. A channel's ids have one form.
+    const otherForms = await this.otherFormsOfAuthors(entries.map(message => authorOfMessageId(message.id)));
+    const others = new Map<IncomingMessage, string[]>();
+    for (const message of entries) {
+      const forms = new Set([...chats].map(chat => messageIdInChat(message.id, chat)));
+      const author = authorOfMessageId(message.id);
+      if (author) {
+        for (const other of otherForms(author)) forms.add(messageIdByAuthor(message.id, other));
+        // A deleted entry carries the fields of the delete notice, not of the message, so its `author` and
+        // `from` name whoever deleted it: in a group that can be an admin. Only a message the account
+        // both sent and deleted is known to be by `from`.
+        if (message.fromMe && message.id.startsWith('true_')) {
+          forms.add(messageIdByAuthor(message.id, message.from));
+        }
+      }
+      forms.delete(message.id);
+      if (forms.size > 0) others.set(message, [...forms]);
+    }
+    return others;
+  }
+
+  /** Which of these WhatsApp ids the session has a row for. */
+  private async storedWaMessageIds(sessionId: string, wanted: string[]): Promise<Set<string>> {
+    const stored = new Set<string>();
+    for (let from = 0; from < wanted.length; from += STORED_ID_LOOKUP_CHUNK) {
+      const rows = await this.messageRepository.find({
+        select: { waMessageId: true },
+        where: { sessionId, waMessageId: In(wanted.slice(from, from + STORED_ID_LOOKUP_CHUNK)) },
+      });
+      for (const row of rows) stored.add(row.waMessageId);
+    }
+    return stored;
   }
 
   /**

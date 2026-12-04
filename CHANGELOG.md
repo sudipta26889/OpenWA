@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Sessions: a start (including boot auto-start) that fails on a network error, such as `net::ERR_NAME_NOT_RESOLVED`, no longer leaves the session `failed`: it stays `initializing` and retries with the reconnect backoff. The start request still answers with the error.
+- Homelab watchdog: it no longer restarts a session OpenWA is already reconnecting, and it starts again a session left `failed` by a network error.
+
+### Added
+
+- MCP: `MediaGet` answers a signed one-hour download link (`GET /api/media-links/{token}`, no API key; needs `BASE_URL`) for the stored media of a message, and `MediaGetChunk` reads it as base64 slices of at most 61440 bytes. Optional `MEDIA_LINK_SECRET` keeps links valid across restarts and nodes.
+- Messages: `POST /api/sessions/{sessionId}/messages/backfill` (OPERATOR) copies the messages a session missed in a window of at most 31 days from WhatsApp into the store, with media, sending no webhook, event or automation. whatsapp-web.js only.
+
 ## [0.33.0] - 2026-11-29
 
 ### Upgrade notes (behavior changes)

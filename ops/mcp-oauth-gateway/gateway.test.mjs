@@ -1618,3 +1618,27 @@ test('CIMD: the same redirect URI limits hold for a client metadata document', a
     await g.stop();
   }
 });
+
+test('an upstream error never writes a media link token to the log', async () => {
+  const dead = http.createServer();
+  const deadPort = await listen(dead);
+  await new Promise(r => dead.close(r));
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owa-gw-'));
+  const gw = createGateway({ issuer: 'https://wa.example.test', upstream: `http://127.0.0.1:${deadPort}`, stateDir });
+  const url = `http://127.0.0.1:${await listen(gw)}`;
+  const lines = [];
+  const orig = console.log;
+  console.log = (...a) => lines.push(a.join(' '));
+  try {
+    for (const route of ['/api/media-links/secret-token.sig', '/API/Media-Links/secret-token.sig?x=1']) {
+      assert.equal((await fetch(url + route)).status, 502);
+    }
+  } finally {
+    console.log = orig;
+    gw.closeAllConnections();
+    gw.close();
+  }
+  const errors = lines.map(l => JSON.parse(l)).filter(l => l.msg === 'upstream error');
+  assert.deepEqual(errors.map(l => l.path), ['/api/media-links/<redacted>', '/API/Media-Links/<redacted>?x=1']);
+  assert.ok(!lines.join('\n').includes('secret-token'));
+});

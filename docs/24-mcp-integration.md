@@ -16,7 +16,7 @@
 | **Tool registry (`ToolDescriptor`)**                                      | ✅ Implemented | `src/core/agent-tools/tool-descriptor.ts`            |
 | **Tool invoker (auth → chat gate → validate → chat arguments → service)** | ✅ Implemented | `src/core/agent-tools/tool-invoker.ts`               |
 | **Registry service**                                                      | ✅ Implemented | `src/core/agent-tools/tool-registry.service.ts`      |
-| **Curated tool tables (52 tools)**                                        | ✅ Implemented | `src/core/agent-tools/tools/*.tools.ts`              |
+| **Curated tool tables (54 tools)**                                        | ✅ Implemented | `src/core/agent-tools/tools/*.tools.ts`              |
 | **MCP transport adapter**                                                 | ✅ Implemented | `src/modules/mcp/mcp.server.ts`                      |
 | **Opt-in module gate**                                                    | ✅ Implemented | `src/modules/mcp/mcp.module.ts`, `src/app.module.ts` |
 | **Per-key rate limiter**                                                  | ✅ Implemented | `src/modules/mcp/mcp-rate-limit.ts`                  |
@@ -89,7 +89,7 @@ flowchart TB
 flowchart LR
     Client[MCP client] -->|POST /mcp| Adapter
     subgraph Core["src/core/agent-tools (SDK-free)"]
-        Registry[ToolRegistryService<br/>52 ToolDescriptors]
+        Registry[ToolRegistryService<br/>54 ToolDescriptors]
         Invoker[invokeTool<br/>auth → chat gate → validate → chat arguments → handler]
     end
     subgraph Adapter["src/modules/mcp (SDK, opt-in)"]
@@ -155,6 +155,7 @@ about a third party). `GroupGetInviteCode` sits in the **write tier** at OPERATO
 | -------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
 | **Session**    | list, get, chats, stats, presence                                  | mark read/unread, typing, subscribe presence                                                  |
 | **Message**    | list, history, reactions, search (OPERATOR)                        | send text/image/video/audio/document/location/contact/sticker/template, reply, forward, react |
+| **Media**      | download link, base64 chunk                                        | —                                                                                             |
 | **Contact**    | list, get, check-number (OPERATOR), resolve-phone, profile-picture | block, unblock                                                                                |
 | **Group**      | list, get                                                          | create, add participants, invite-code (OPERATOR), set subject, set description                |
 | **Webhook**    | list, get (OPERATOR)                                               | —                                                                                             |
@@ -183,6 +184,16 @@ WhatsApp users, and the reads return text they wrote (see the
 `since` and `until` (message time in epoch milliseconds), `orderBy`, an exact `messageId`, and `after`, the id of
 the last message of the previous page, which keeps a walk stable while messages arrive. `MessageSearch` takes
 `type` as well as `chatId`, `from`, `direction` and a date range.
+
+**Getting files.** `MediaGet` takes `sessionId`, `chatId` and `messageId` (the `id` from `MessageList`, or the
+WhatsApp message id) and answers `{ filename, mimetype, sizeBytes, url, expiresAt }`. The `url` is
+`<BASE_URL>/api/media-links/<token>`: it needs no API key, works for one hour and serves that one file as an
+attachment. It is a bearer credential, so revoking the API key does not revoke a link already minted, and its
+signed (not encrypted) token shows the chat id. `MediaGet` refuses when `BASE_URL` is not set. The signing key is
+random per process, so a restart ends all links; set `MEDIA_LINK_SECRET` (32 characters or more) to keep them, and
+on a multi-node deployment. A claude.ai web chat may refuse to fetch a URL that came from a tool result; a client
+that can run `curl` is not affected. `MediaGetChunk` is the fallback for small files: it answers
+`{ mimetype, totalBytes, offset, length, eof, data }` with at most 61440 bytes of base64 in `data`.
 
 **Deliberately excluded from the surface** (not exposed as tools): session lifecycle
 (create/delete/start/stop/logout/force-kill), chat delete, bulk send, message delete, message edit,
@@ -238,7 +249,8 @@ An error answer is cut at the same cap and ends with `…[truncated: <n> bytes i
 the server writes for arguments a tool's schema rejects, which names each invalid value and so grows with the
 arguments sent. Media counts as text like everything else: a payload asked for with `inlineMedia: true` that does
 not fit under the cap arrives cut and cannot be decoded, and one message cannot be narrowed further, so under a
-cap fetch media from `GET /api/sessions/{sessionId}/messages/{chatId}/{messageId}/media`.
+cap get media with `MediaGet` or `MediaGetChunk`, or from
+`GET /api/sessions/{sessionId}/messages/{chatId}/{messageId}/media`.
 
 The text of a tool error is cut at 4096 characters and ends with
 `... [truncated, <n> characters in all]`. Several services name the id the caller sent in their

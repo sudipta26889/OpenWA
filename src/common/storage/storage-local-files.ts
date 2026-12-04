@@ -270,7 +270,11 @@ export async function getLocalFile(localPath: string, filePath: string): Promise
  * unreadable file rejects here, before the caller commits to it, and the size is the one the open
  * handle sees. The stream closes the handle when it ends or is destroyed.
  */
-export async function openLocalFile(localPath: string, filePath: string): Promise<{ stream: Readable; size: number }> {
+export async function openLocalFile(
+  localPath: string,
+  filePath: string,
+  range?: { start: number; end: number },
+): Promise<{ stream: Readable; size: number; totalSize?: number }> {
   if (!isPathWithin(localPath, filePath)) {
     throw new Error(`Refusing to read outside storage root: ${filePath}`);
   }
@@ -283,7 +287,12 @@ export async function openLocalFile(localPath: string, filePath: string): Promis
   const handle = await fs.promises.open(realTarget, 'r');
   try {
     const { size } = await handle.stat();
-    return { stream: handle.createReadStream(), size };
+    if (!range) return { stream: handle.createReadStream(), size };
+    return {
+      stream: handle.createReadStream(range),
+      size: Math.max(0, Math.min(range.end + 1, size) - range.start),
+      totalSize: size,
+    };
   } catch (error) {
     await handle.close();
     throw error;

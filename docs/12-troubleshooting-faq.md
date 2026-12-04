@@ -1824,3 +1824,46 @@ When creating GitHub issue, include:
 [← 11 - Operational Runbooks](./11-operational-runbooks.md) · [Documentation Index](./README.md) · [Next: 13 - Horizontal Scaling Guide →](./13-horizontal-scaling.md)
 
 </div>
+
+## Messages missing after an outage
+
+While a session is down nothing is stored. Run `POST /api/sessions/{sessionId}/messages/backfill` to copy them.
+
+It copies the messages the session missed from WhatsApp into the message store, with media.
+Requires `OPERATOR` and the `messages:read` capability; a chat-restricted key is refused. whatsapp-web.js only
+(Baileys answers `501`). Nothing is announced: no webhook, socket event or automation rule fires. The request is
+synchronous and reads one chat at a time, so split a long run by `chatIds` or a shorter window.
+
+| Field          | Type     | Default                              | Meaning                                                       |
+| -------------- | -------- | ------------------------------------ | ------------------------------------------------------------- |
+| `since`        | integer  | required                             | Start of the window, epoch milliseconds, inclusive            |
+| `until`        | integer  | now                                  | End of the window, exclusive. At most 31 days after `since`   |
+| `chatIds`      | string[] | every chat with a message since then | 1 to 500 chats                                                |
+| `includeMedia` | boolean  | `true`                               | Download media                                                |
+| `dryRun`       | boolean  | `false`                              | Count what is missing and write nothing                       |
+| `perChatLimit` | integer  | `500`                                | How many of a chat's newest messages are read, at most `2000` |
+
+**Response** `200`:
+
+```json
+{
+  "chatsScanned": 2,
+  "chatsWithGap": 1,
+  "missing": 4,
+  "inserted": 4,
+  "alreadyStored": 7,
+  "mediaStored": 4,
+  "mediaOmitted": 0,
+  "truncated": [],
+  "errors": []
+}
+```
+
+`truncated` lists chats whose newest `perChatLimit` messages may not reach back to `since`: run them again with a
+larger limit. A failing chat is listed in `errors` and the run goes on. Only messages with no stored row are added;
+stored rows are not changed, so a deletion or edit made during the gap is not applied to them, and a row stored with
+an `omitted` media marker is not downloaded again by a later run. Rows keep WhatsApp's time as `createdAt`, and the
+retention and disappearing-message settings apply as they do to history sync.
+
+**Errors:** `400` session not active, or a window that is empty or too long · `403` role, capability or chat
+restriction · `409` session not ready · `501` the engine reads no chat history

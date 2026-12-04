@@ -15,7 +15,7 @@ import { PresenceStore } from './presence-store.service';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../audit/entities/audit-log.entity';
 import { resolveEngineInitTimeoutMs } from '../../engine/engine-init-timeout';
-import { isKnownTerminalEngineFailure } from '../../engine/terminal-engine-failure';
+import { isKnownTerminalEngineFailure, isTransientNetworkFailure } from '../../engine/terminal-engine-failure';
 import { StatusStoreService } from '../status-store/status-store.service';
 import { IWhatsAppEngine, AccountRestriction, EngineStatus } from '../../engine/interfaces/whatsapp-engine.interface';
 import { createLogger } from '../../common/services/logger.service';
@@ -70,6 +70,11 @@ export interface ReconnectState extends ReconnectAttemptState {
   teardownInFlight?: boolean;
   /** True while executeReconnect awaits its re-init: an engine failure reported then is parked, not applied. */
   initInFlight?: boolean;
+  /**
+   * Set by start() with initInFlight: only a network failure (and the bare FAILED ahead of a report) is parked, so
+   * any other report is applied the moment it comes, as a start always did.
+   */
+  parkNetworkOnly?: boolean;
   /** The failure parked during that window, applied or dropped by executeReconnect once init settles. */
   parkedFailure?: { run: () => void; terminal: boolean };
   /**
@@ -516,6 +521,7 @@ export class SessionEngineLifecycle {
       broadcaster: this.broadcaster,
       rows: this.rows,
       cancelReconnect: id => this.cancelReconnect(id),
+      retryFailedStart: (id, session) => this.retryFailedStart(id, session),
       initializeEngine: (id, session) => this.initializeEngine(id, session),
       isSessionRetired: id => this.isSessionRetired(id),
       nodeId: this.ownership?.nodeId,
@@ -2134,6 +2140,15 @@ export class SessionEngineLifecycle {
     }
   }
 
+  /** Arm the reconnect backoff for a start whose launch failed on the network, as a failed attempt does. */
+  private retryFailedStart(id: string, session: Session): void {
+    const state = this.reconnectStates.get(id);
+    if (!state) return;
+    // As in executeReconnect's catch: a read retry of the evicted engine, or an unlink recorded during the launch.
+    if (this.endReadRetryOfGoneEngine(id)) session = { ...session, phone: null };
+    this.scheduleReconnect(id, this.withEpisodeBinding(state, session));
+  }
+
   /** The attempt's session with the binding the episode's snapshot holds now: an unlink clears it, an accepted READY sets it. */
   private withEpisodeBinding(state: ReconnectState, session: Session): Session {
     return state.session && state.session.phone !== session.phone
@@ -2151,6 +2166,11 @@ export class SessionEngineLifecycle {
   private parkReconnectInitFailure(id: string, run: () => void, reason?: string): boolean {
     const state = this.reconnectStates.get(id);
     if (!state?.initInFlight) return false;
+    if (state.parkNetworkOnly && reason !== undefined && !isTransientNetworkFailure(reason)) {
+      // The report that follows a bare FAILED speaks for it.
+      state.parkedFailure = undefined;
+      return false;
+    }
     const terminal = reason !== undefined && isKnownTerminalEngineFailure(reason);
     if (!state.parkedFailure || (reason !== undefined && !state.parkedFailure.terminal)) {
       state.parkedFailure = { run, terminal };

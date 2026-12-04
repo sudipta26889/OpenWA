@@ -7,6 +7,10 @@ import { MessageTypeBackfillService } from './message-type-backfill.service';
 import { PendingMessageReaperService } from './pending-message-reaper.service';
 import { MessageRetentionService } from './message-retention.service';
 import { MessageController } from './message.controller';
+import { MediaLinkController } from './media-link.controller';
+import { MediaLinkService } from './media-link';
+import { MessageBackfillController } from './message-backfill.controller';
+import { MessageBackfillService } from './message-backfill.service';
 import { SessionModule } from '../session/session.module';
 import { TemplateModule } from '../template/template.module';
 import { ChatMediaModule } from '../chat-media/chat-media.module';
@@ -26,9 +30,11 @@ import { PLUGIN_MESSAGE_PORT } from '../../core/plugins/plugin-host-ports';
     TemplateModule,
     ChatMediaModule,
   ],
-  controllers: [MessageController],
+  controllers: [MessageController, MediaLinkController, MessageBackfillController],
   providers: [
     MessageService,
+    MediaLinkService,
+    MessageBackfillService,
     MessageSendService,
     BulkMessageService,
     MessageTypeBackfillService,
@@ -43,6 +49,6 @@ import { PLUGIN_MESSAGE_PORT } from '../../core/plugins/plugin-host-ports';
     // An alias, not a factory, so lifecycle hooks are not dispatched twice on the same instance.
     { provide: PLUGIN_MESSAGE_PORT, useExisting: MessageService },
   ],
-  exports: [MessageService, BulkMessageService, SendPacingService, SendIdempotencyService],
+  exports: [MessageService, MediaLinkService, BulkMessageService, SendPacingService, SendIdempotencyService],
 })
 export class MessageModule {}

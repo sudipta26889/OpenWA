@@ -229,6 +229,8 @@ describe('PUBLIC_PATHS drift guard', () => {
     'src/modules/health/health.controller.ts',
     'src/modules/infra/infra-status.controller.ts',
     'src/modules/integration/ingress.controller.ts',
+    // @ApiExcludeController: not in the published spec, so it has no PUBLIC_PATHS entry.
+    'src/modules/message/media-link.controller.ts',
     'src/modules/metrics/metrics.controller.ts',
   ];
 

@@ -7,7 +7,8 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { EntityTarget, EntityManager, In, IsNull, Raw, Repository, DataSource } from 'typeorm';
+import { EntityTarget, EntityManager, In, IsNull, Raw, Repository, DataSource, QueryFailedError } from 'typeorm';
+import { isTransientNetworkFailure } from '../../engine/terminal-engine-failure';
 import { Session, SessionStatus } from './entities/session.entity';
 import { Message } from '../message/entities/message.entity';
 import { MessageBatch } from '../message/entities/message-batch.entity';
@@ -300,6 +301,8 @@ export interface SessionEngineControlsHost {
   /** Where a session row write the database refused is kept until it answers. */
   rows?: SessionRows;
   cancelReconnect(id: string): void;
+  /** Arm the reconnect backoff for a start whose launch failed on the network. */
+  retryFailedStart(id: string, session: Session): void;
   initializeEngine(id: string, session: Session): Promise<void>;
   isSessionRetired(id: string): Promise<boolean>;
   prepareStart(id: string, desiredState: Session['desiredState']): Promise<boolean>;
@@ -619,13 +622,36 @@ export class SessionEngineControls {
       // The binding the engine checks comes from the read past the teardown fence, and none at all once a WhatsApp
       // unlink was recorded since this start began: the number that scans next must not be refused as a rebind.
       const phone = this.host.bindingEpoch(id) === bindingEpoch ? current.phone : null;
+      // A network failure the adapter reports during the launch is parked (see parkReconnectInitFailure), so that
+      // the catch can retry it instead of finding the session already FAILED and its reconnect state dropped.
+      reconnectState.initInFlight = true;
+      reconnectState.parkNetworkOnly = true;
+      /** End that window, unless a reconnect attempt has taken the state over meanwhile and owns it. */
+      const takeParked = (): ReconnectState['parkedFailure'] => {
+        if (reconnectState.started !== undefined) return undefined;
+        const parked = reconnectState.parkedFailure;
+        reconnectState.initInFlight = false;
+        reconnectState.parkNetworkOnly = false;
+        reconnectState.parkedFailure = undefined;
+        return parked;
+      };
+      /** Apply a parked failure, unless a stop, delete or newer start has replaced the state. */
+      const applyParked = (parked: ReconnectState['parkedFailure']): void => {
+        if (parked && this.reconnectStates.get(id) === reconnectState) parked.run();
+      };
       const init = this.host.initializeEngine(id, { ...session, phone });
       const registered = this.engines.get(id);
       const mine = registered !== before ? registered : undefined;
       let failedWritten = false;
       try {
         await init;
+        applyParked(takeParked());
       } catch (err) {
+        const parked = takeParked();
+        // A DNS blip or a dropped connection is not the session's fault: back off and try again. The caller still
+        // gets the error, and the session stays initializing.
+        if (await this.retryStartLater(id, { ...session, phone }, mine, reconnectState, err)) throw err;
+        applyParked(parked);
         // engine.initialize() failed AFTER the engine was registered. Evict + tear it down so the
         // session doesn't wedge at "already started" with a leaked Chromium/socket permanently holding
         // a concurrency slot. Identity-checked: a replacement registered by a reconnect is left alone,
@@ -704,6 +730,42 @@ export class SessionEngineControls {
     } finally {
       this.initializingSessions.delete(id);
     }
+  }
+
+  /**
+   * Hand a start whose launch failed on the network to the reconnect backoff: evict the engine, leave the row
+   * initializing with the reason, and arm the next attempt. False, changing nothing that matters to the caller's own
+   * handling, for any other failure and for a session stopped, deleted, taken over or shutting down meanwhile.
+   */
+  private async retryStartLater(
+    id: string,
+    session: Session,
+    mine: IWhatsAppEngine | undefined,
+    reconnectState: ReconnectState,
+    error: unknown,
+  ): Promise<boolean> {
+    const reason = error instanceof Error ? error.message : String(error);
+    // A QueryFailedError is the database refusing a write of this start, not the engine's network.
+    if (!mine || error instanceof QueryFailedError || !isTransientNetworkFailure(reason)) return false;
+    // Auto-reconnect disabled: there is no later attempt to hand it to.
+    if (reconnectState.maxAttempts === 0) return false;
+    const stillOurs = (): boolean =>
+      this.reconnectStates.get(id) === reconnectState &&
+      !this.stoppingSessions.has(id) &&
+      !this.deleting.has(id) &&
+      this.host.ownsSession(id) &&
+      !this.host.isClosed();
+    if (!stillOurs() || !this.engines.isLive(id, mine)) return false;
+    // A failed read assumes not retired, as after a launch that worked.
+    const retired = await this.host.isSessionRetired(id).catch(() => false);
+    if (retired || !stillOurs() || !this.engines.deleteIfLive(id, mine)) return false;
+    this.sessionErrors.set(id, reason);
+    await this.fences.teardownEngineSafely(id, mine, e => e.forceDestroy(), 'force-destroy');
+    if (!stillOurs()) return false;
+    await this.host.updateStatus(id, SessionStatus.INITIALIZING).catch(() => undefined);
+    if (!stillOurs()) return false;
+    this.host.retryFailedStart(id, session);
+    return true;
   }
 
   /**

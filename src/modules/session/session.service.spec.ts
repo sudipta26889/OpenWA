@@ -4951,10 +4951,11 @@ describe('SessionService', () => {
       expect(state.attempts).toBe(1);
     });
 
-    it('keeps an init failure on the start() path terminal as before', async () => {
-      mockEngine.initialize.mockImplementationOnce(failingInit('net::ERR_NAME_NOT_RESOLVED'));
+    // A network failure is retried instead (session-start-transient-network.spec.ts).
+    it('keeps any other init failure on the start() path terminal as before', async () => {
+      mockEngine.initialize.mockImplementationOnce(failingInit('chromium launch failed'));
 
-      await expect(service.start(ID)).rejects.toThrow('net::ERR_NAME_NOT_RESOLVED');
+      await expect(service.start(ID)).rejects.toThrow('chromium launch failed');
       await flush();
 
       expect(failedWrites()).toBeGreaterThanOrEqual(1);

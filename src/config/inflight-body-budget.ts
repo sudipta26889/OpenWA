@@ -43,6 +43,7 @@
  * Extracted from main.ts so the accounting — notably the exactly-once release across every
  * terminal path — is unit-tested without booting the app.
  */
+import { redactMediaLinkPath } from '../modules/message/media-link';
 import { Request, Response, NextFunction } from 'express';
 import { resolveBodyLimit } from './bootstrap-security';
 import { limiterKeyForIp, resolveClientIp } from '../common/utils/ip';
@@ -252,7 +253,7 @@ export function createInflightBodyBudget(budgetBytes: number, options?: Inflight
         keyed: seen?.keyed,
         declaredBytes: parseDeclaredLength(req.headers['content-length']),
         receivedBytes: seen?.receivedBytes,
-        path: (req.originalUrl ?? '').split('?')[0],
+        path: redactMediaLinkPath((req.originalUrl ?? '').split('?')[0]),
       });
     }
     if (status !== undefined) markDroppedResponse(res, status);
