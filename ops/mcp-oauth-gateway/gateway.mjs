@@ -906,7 +906,8 @@ export function createGateway({
       },
     );
     upReq.on('error', e => {
-      log('upstream error', { error: String(e), path: req.url });
+      // A media link's path is its credential.
+      log('upstream error', { error: String(e), path: req.url.replace(/(\/media-links\/)[^?#]+/i, '$1<redacted>') });
       if (!res.headersSent) send(res, 502, { error: 'bad_gateway' });
       else res.destroy();
     });

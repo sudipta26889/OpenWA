@@ -44,6 +44,14 @@ export function isMissingObjectError(error: unknown): boolean {
 export interface ExportFileSource {
   stream: Readable;
   size?: number;
+  /** On a ranged read only: the size of the whole file, `size` being that of the range. */
+  totalSize?: number;
+}
+
+/** An inclusive byte range, as `createReadStream` and the HTTP Range header take it. */
+export interface ByteRange {
+  start: number;
+  end: number;
 }
 
 const storedFileLogger = createLogger('StoredFile');

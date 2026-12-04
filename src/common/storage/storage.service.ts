@@ -21,6 +21,7 @@ import { ensurePrivateDir } from '../utils/private-dir.util';
 import { isSafeStorageKey } from '../utils/path-safety';
 import { DEFAULT_S3_KEY_PREFIX, normalizeS3KeyPrefix } from './s3-key-prefix';
 import {
+  ByteRange,
   createExportStream,
   DownloadsBusyException,
   ExportFileSource,
@@ -467,20 +468,25 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
    * Open a file as a stream instead of reading it into memory, with the same key guard and S3
    * read-through as getFile. A missing or unreadable file rejects here rather than on the stream.
    * On S3 a download past S3_MAX_OPEN_DOWNLOADS is refused at once with a 503.
+   * With a `range`, only those bytes are read, and a range past the end of the file reads none.
    */
-  async openFile(filePath: string): Promise<ExportFileSource> {
+  async openFile(filePath: string, range?: ByteRange): Promise<ExportFileSource> {
     if (this.s3InitPromise) await this.s3InitPromise;
-    return this.openStoredFile(filePath, this.s3StreamClient);
+    return this.openStoredFile(filePath, this.s3StreamClient, range);
   }
 
-  private async openStoredFile(filePath: string, client: S3Client | null): Promise<ExportFileSource> {
+  private async openStoredFile(
+    filePath: string,
+    client: S3Client | null,
+    range?: ByteRange,
+  ): Promise<ExportFileSource> {
     if (!isSafeStorageKey(filePath)) {
       throw new Error(`Refusing to read an unsafe storage key: ${filePath}`);
     }
     if (this.storageType === 's3' && this.s3Client && this.s3Available) {
-      return this.openS3File(filePath, client);
+      return this.openS3File(filePath, client, range);
     }
-    return openLocalFile(this.localPath, filePath);
+    return openLocalFile(this.localPath, filePath, range);
   }
 
   async putFile(filePath: string, data: Buffer): Promise<void> {
@@ -902,7 +908,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     return Buffer.concat(chunks);
   }
 
-  private async openS3File(filePath: string, client: S3Client | null): Promise<ExportFileSource> {
+  private async openS3File(filePath: string, client: S3Client | null, range?: ByteRange): Promise<ExportFileSource> {
     if (!client) throw new Error('S3 client not initialized');
     // Only the stream client, whose pool serves the downloads, is bounded. Checked and taken before any await.
     let held = client === this.s3StreamClient;
@@ -921,10 +927,21 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
         new GetObjectCommand({
           Bucket: this.s3Bucket,
           Key: `${this.s3KeyRoot}${filePath}`,
+          ...(range ? { Range: `bytes=${range.start}-${range.end}` } : {}),
         }),
       );
     } catch (error: unknown) {
       release();
+      // S3 refuses a range that starts past the end. Its first byte tells the size; an empty object has none.
+      if (range && (error as { name?: string }).name === 'InvalidRange') {
+        let totalSize = 0;
+        if (range.start > 0) {
+          const first = await this.openS3File(filePath, client, { start: 0, end: 0 });
+          first.stream.destroy();
+          totalSize = first.totalSize ?? 0;
+        }
+        return { stream: Readable.from([]), size: 0, totalSize };
+      }
       // Read-through: media written while S3 was down lives only in the local fallback dir, so after
       // recovery a plain S3 read would split-brain (NoSuchKey even though the app served the file
       // fine during the outage). Fall through to the local copy; if there is none, surface the
@@ -933,7 +950,7 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
       if ((error as { name?: string }).name !== 'NoSuchKey') throw error;
       let local: ExportFileSource;
       try {
-        local = await openLocalFile(this.localPath, filePath);
+        local = await openLocalFile(this.localPath, filePath, range);
       } catch (localError: unknown) {
         throw isMissingObjectError(localError) ? error : localError;
       }
@@ -955,7 +972,15 @@ export class StorageService implements OnModuleInit, OnModuleDestroy {
     // is destroyed (a client that went away, or the idle bound). Released on the guard instead, a reader that
     // stopped with the last chunks in the guard's buffer would hold the place after the socket went back.
     finished(body, release);
-    return { stream: withIdleBound(body, S3_SOCKET_TIMEOUT_MS, S3_READER_IDLE_MS), size: response.ContentLength };
+    const stream = withIdleBound(body, S3_SOCKET_TIMEOUT_MS, S3_READER_IDLE_MS);
+    if (!range) return { stream, size: response.ContentLength };
+    // `bytes 0-9/100`. A store that ignored the Range sends none, and its whole object must not pass for the slice.
+    const totalSize = Number(/\/(\d+)$/.exec(response.ContentRange ?? '')?.[1]);
+    if (!Number.isSafeInteger(totalSize)) {
+      stream.destroy();
+      throw new Error('The store did not answer the byte range');
+    }
+    return { stream, size: response.ContentLength, totalSize };
   }
 
   private async putS3File(filePath: string, data: Buffer): Promise<void> {

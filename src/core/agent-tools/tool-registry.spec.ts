@@ -54,6 +54,8 @@ describe('v1 tool surface snapshot', () => {
       'MessageHistory',
       'MessageGetReactions',
       'MessageSearch',
+      'MediaGet',
+      'MediaGetChunk',
       'MessageSendText',
       'MessageSendImage',
       'MessageSendVideo',
@@ -98,7 +100,7 @@ describe('v1 tool surface snapshot', () => {
     const actualNames = [...allAgentTools({} as never)].map(t => t.name).sort();
 
     expect(actualNames).toEqual(expected);
-    expect(expected).toHaveLength(52);
+    expect(expected).toHaveLength(54);
   });
 
   it('places GroupGetInviteCode in the write tier so read-only mounts exclude it', () => {
@@ -122,6 +124,8 @@ describe('v1 tool surface snapshot', () => {
       'MessageHistory',
       'MessageSearch',
       'MessageGetReactions',
+      'MediaGet',
+      'MediaGetChunk',
       'SessionGetChats',
       'LabelListChats',
       'ContactFindAll',

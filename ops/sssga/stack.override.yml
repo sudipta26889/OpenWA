@@ -42,6 +42,11 @@ services:
       STORAGE_LOCAL_PATH: /app/data/media
       SESSION_DATA_PATH: /app/data/sessions
       MCP_ENABLED: 'true'
+      # Chat media copy on the local volume (MediaGet / MediaGetChunk), up to 64 MiB a file.
+      CHAT_MEDIA_ARCHIVE_ENABLED: 'true'
+      CHAT_MEDIA_ARCHIVE_MAX_BYTES: '67108864'
+      # match=contains search; needs pg_trgm + unaccent in openwa_sssga (GuardianAI, 2026-12-04).
+      SEARCH_CONTAINS_ENABLED: 'true'
       # Paired numbers reconnect by themselves after a redeploy.
       AUTO_START_SESSIONS: 'true'
       # Blank: the base file points at docker-proxy, which this stack does not have.

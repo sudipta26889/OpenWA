@@ -1,5 +1,6 @@
 import type { SessionService } from '../../../modules/session/session.service';
 import type { MessageService } from '../../../modules/message/message.service';
+import type { MediaLinkService } from '../../../modules/message/media-link';
 import type { SendIdempotencyService } from '../../../modules/message/idempotency/send-idempotency.service';
 import type { ContactService } from '../../../modules/contact/contact.service';
 import type { GroupService } from '../../../modules/group/group.service';
@@ -10,6 +11,7 @@ import type { SearchService } from '../../../modules/search/search.service';
 import type { AnyToolDescriptor } from '../tool-descriptor';
 import { sessionTools } from './session.tools';
 import { messageTools } from './message.tools';
+import { mediaTools } from './media.tools';
 import { contactTools } from './contact.tools';
 import { groupTools } from './group.tools';
 import { webhookTools } from './webhook.tools';
@@ -21,6 +23,8 @@ import { searchTools } from './search.tools';
 export interface AgentToolDeps {
   session: SessionService;
   message: MessageService;
+  /** Signs the MediaGet download links; without it MediaGet refuses. */
+  mediaLinks?: MediaLinkService;
   contact: ContactService;
   group: GroupService;
   webhook: WebhookService;
@@ -46,6 +50,7 @@ export function allAgentTools(deps: AgentToolDeps): AnyToolDescriptor[] {
   return [
     ...sessionTools(deps.session),
     ...messageTools(deps.message, deps.idempotency),
+    ...mediaTools(deps.message, deps.mediaLinks),
     ...contactTools(deps.contact),
     ...groupTools(deps.group, deps.session),
     ...webhookTools(deps.webhook),

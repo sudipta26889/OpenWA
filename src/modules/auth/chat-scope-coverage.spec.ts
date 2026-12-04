@@ -78,6 +78,11 @@ export const MUST_STAY_UNMARKED: ReadonlyArray<readonly [string, string]> = [
   // A batch row has no key owner, so its status and cancel cannot be checked against an allowlist.
   ['message.controller.ts', 'getBatchStatus'],
   ['message.controller.ts', 'cancelBatch'],
+  // Public: no key, so no chat allowlist to check. The signed token names the one file, and MediaGet, which
+  // mints it, is fenced on the chat.
+  ['media-link.controller.ts', 'download'],
+  // A backfill reads any chat of the session from WhatsApp into the store: an operator's run, not a key's own chats.
+  ['message-backfill.controller.ts', 'backfill'],
 ];
 
 /** Handlers that must stay marked with the given category; a lost mark silently becomes a 403. */

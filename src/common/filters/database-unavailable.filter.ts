@@ -5,6 +5,7 @@ import { isEngineSendFailure } from '../errors/engine-send-failure';
 import { createLogger } from '../services/logger.service';
 import { isDatabaseError } from '../utils/db-errors';
 import { isDatabaseUnavailable } from '../utils/recovery-queue';
+import { redactMediaLinkPath } from '../../modules/message/media-link';
 
 /** Nothing tells the boundary whether a write took effect before the database failed, so the answer cannot either. */
 export const DATABASE_UNAVAILABLE_MESSAGE =
@@ -60,7 +61,7 @@ export class DatabaseUnavailableFilter extends BaseExceptionFilter {
     const request = host.switchToHttp().getRequest<Request>();
     this.logger.warn('The database could not serve a request', {
       method: request.method,
-      path: request.path,
+      path: redactMediaLinkPath(request.path),
       error: String((exception as { message?: unknown }).message),
       action: 'request_database_unavailable',
     });

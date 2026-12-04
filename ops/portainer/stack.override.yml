@@ -17,6 +17,13 @@ services:
       - REDIS_CACHE_DB=0
       # Upstream cap on one MCP tool result (our upstream PR #2100); the gateway's own cap stays until verified.
       - MCP_MAX_RESULT_BYTES=100000
+      # Public origin for MediaGet download links (docs/designs/mcp-media-links.md).
+      - BASE_URL=https://wa.sudiptadhara.in
+      # Keep a copy of chat media in the file store (S3 = the existing homelab MinIO), up to 64 MiB a file.
+      - CHAT_MEDIA_ARCHIVE_ENABLED=true
+      - CHAT_MEDIA_ARCHIVE_MAX_BYTES=67108864
+      # match=contains search; needs pg_trgm + unaccent in openwa_db (GuardianAI, 2026-12-04).
+      - SEARCH_CONTAINS_ENABLED=true
     depends_on: !override
       docker-proxy:
         condition: service_started

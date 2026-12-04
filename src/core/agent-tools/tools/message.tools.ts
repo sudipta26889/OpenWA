@@ -238,8 +238,9 @@ export function messageTools(message: MessageService, idempotency?: SendIdempote
           .boolean()
           .optional()
           .describe(
-            'Set true to carry media payloads inline as base64, the only way to the bytes over MCP. Unset or ' +
-              'false, each media row keeps an { omitted, sizeBytes } marker instead.',
+            'Set true to carry media payloads inline as base64. To get a file, use MediaGet (a download link) ' +
+              'instead: an inline payload is often cut off by the result size limit. Unset or false, each media ' +
+              'row keeps an { omitted, sizeBytes } marker.',
           ),
       }),
       handler: ({ sessionId, after, inlineMedia, ...filters }) =>

@@ -11,6 +11,7 @@ import { AutomationModule } from '../../modules/automation/automation.module';
 import { SessionService } from '../../modules/session/session.service';
 import { MessageService } from '../../modules/message/message.service';
 import { SendIdempotencyService } from '../../modules/message/idempotency/send-idempotency.service';
+import { MediaLinkService } from '../../modules/message/media-link';
 import { ContactService } from '../../modules/contact/contact.service';
 import { GroupService } from '../../modules/group/group.service';
 import { WebhookService } from '../../modules/webhook/webhook.service';
@@ -37,6 +38,7 @@ import { allAgentTools } from './tools';
         // Optional: SEARCH_ENABLED=false leaves SearchModule (global, so no import here) out of the app.
         { token: SearchService, optional: true },
         ConfigService,
+        MediaLinkService,
       ],
       useFactory: (
         session: SessionService,
@@ -49,11 +51,13 @@ import { allAgentTools } from './tools';
         idempotency: SendIdempotencyService,
         search: SearchService | undefined,
         config: ConfigService,
+        mediaLinks: MediaLinkService,
       ) =>
         new ToolRegistryService(
           allAgentTools({
             session,
             message,
+            mediaLinks,
             contact,
             group,
             webhook,
