@@ -527,6 +527,7 @@
     ]
   },
   "overrides": {
+    "ws": "^8.23.1",
     "shell-quote": "^1.11.0",
     "minimatch@3": {
       "brace-expansion": "^1.1.21"
