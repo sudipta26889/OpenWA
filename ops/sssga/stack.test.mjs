@@ -15,10 +15,16 @@ const keysOf = section => {
 // The block of one service.
 const service = name => stack.split(new RegExp(`^ {2}${name}:\\n`, 'm'))[1]?.split(/^ {0,2}\S/m)[0] ?? '';
 
-test('only the API and its MCP gateway, with their own containers, volumes and network', () => {
+// The networks one service joins.
+const networksOf = name => {
+  const body = service(name).match(/^ {4}networks:\n((?: {6}[\w-]+: null\n)+)/m)?.[1] ?? '';
+  return [...body.matchAll(/^ {6}([\w-]+):/gm)].map(m => m[1]);
+};
+
+test('only the API and its MCP gateway, with their own containers, volumes and networks', () => {
   assert.deepEqual(keysOf('services'), ['mcp-oauth-gateway', 'openwa-api']);
   assert.deepEqual(keysOf('volumes'), ['openwa-sssga-data', 'openwa-sssga-mcp-oauth-gateway-data']);
-  assert.deepEqual(keysOf('networks'), ['openwa-sssga-network']);
+  assert.deepEqual(keysOf('networks'), ['openwa-sssga-erpnext', 'openwa-sssga-network']);
   assert.match(stack, /^ +container_name: openwa-sssga-api$/m);
   assert.match(stack, /^ +name: openwa_sssga-data$/m);
   assert.match(stack, /source: openwa-sssga-data\n +target: \/app\/data$/m);
@@ -29,9 +35,16 @@ test('the gateway is this stack’s own', () => {
   assert.match(gateway, /^ +container_name: openwa-sssga-mcp-oauth-gateway$/m);
   assert.match(gateway, /OAUTH_ISSUER[:=] ?https:\/\/whatsapp\.sssglobalapex\.com$/m);
   assert.match(gateway, /UPSTREAM_URL[:=] ?http:\/\/openwa-api:2785$/m);
-  assert.match(gateway, /networks:\n +openwa-sssga-network: null\n +ports:/);
   assert.match(gateway, /source: openwa-sssga-mcp-oauth-gateway-data\n +target: \/data$/m);
   assert.match(stack, /^ +name: openwa_sssga-mcp-oauth-gateway-data$/m);
+});
+
+test('the ERPNext network is external, and only the gateway joins it', () => {
+  const block = stack.match(/^ {2}openwa-sssga-erpnext:\n((?: {4}.*\n)+)/m)?.[1] ?? '';
+  assert.match(block, /^ {4}name: openwa-sssga-erpnext$/m);
+  assert.match(block, /^ {4}external: true$/m);
+  assert.deepEqual(networksOf('mcp-oauth-gateway'), ['openwa-sssga-erpnext', 'openwa-sssga-network']);
+  assert.deepEqual(networksOf('openwa-api'), ['openwa-sssga-network']);
 });
 
 test('nothing from openwa-prod', () => {

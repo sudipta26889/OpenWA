@@ -50,6 +50,10 @@ URL: <https://whatsapp.sssglobalapex.com/mcp>. Sign in with an API key of **this
 
 The `mcp-oauth-gateway` service answers the OAuth routes and holds the published port; the API publishes none. Its state is in its own volume, `openwa_sssga-mcp-oauth-gateway-data`, created by the deploy. Losing it only signs clients out, so it needs no backup.
 
+## ERPNext network
+
+`openwa-sssga-erpnext` is a separate, external Docker network (subnet `10.201.41.0/29`, created by GuardianAI before the deploy, which fails without it). Only `openwa-sssga-mcp-oauth-gateway` and `erpnext-revaticraft-backend` join it: ERPNext RevatiCraft calls the gateway on it directly, so OpenWA sees ERPNext's real address, and the API key it uses can be limited to that subnet with `allowedIps`. The API container is not on it. Base URL for ERPNext: `http://openwa-sssga-mcp-oauth-gateway:2785`.
+
 ## Health
 
 `https://whatsapp.sssglobalapex.com/api/health/ready` (LAN: `http://192.168.10.118:2787/api/health/ready`). It does not say whether each number is connected; the dashboard does.
