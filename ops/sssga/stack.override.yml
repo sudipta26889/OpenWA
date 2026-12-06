@@ -67,8 +67,11 @@ services:
       UPSTREAM_URL: http://openwa-api:2785
     volumes:
       - openwa-sssga-mcp-oauth-gateway-data:/data
+    # Also on the ERPNext network: ERPNext RevatiCraft calls the gateway on it directly, and the API key's allowedIps is
+    # that subnet. The API stays off it.
     networks:
       - openwa-sssga-network
+      - openwa-sssga-erpnext
     read_only: true
     cap_drop:
       - ALL
@@ -94,3 +97,7 @@ networks:
   internal-docker: !reset null
   openwa-sssga-network:
     name: openwa-sssga-network
+  # External: GuardianAI creates it with a fixed subnet (10.201.41.0/29); a wrong name fails the deploy.
+  openwa-sssga-erpnext:
+    name: openwa-sssga-erpnext
+    external: true
