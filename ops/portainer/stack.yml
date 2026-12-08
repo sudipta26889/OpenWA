@@ -15,7 +15,7 @@ services:
     environment:
       - ROUTER_MODE=${ROUTER_MODE:-live}
       - ROUTER_LLM_BASE_URL=http://db.lan:4000/v1
-      - ROUTER_MODEL=recursivesi/flint
+      - ROUTER_MODEL=local/main
       - ROUTER_PEER=mitra
       - ROUTER_MITRA_URL=http://dharabot.lan:12345/a2a/v1
       - ROUTER_MITRA_TOKEN_FILE=/secrets/mitra-token

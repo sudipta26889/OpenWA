@@ -29,9 +29,11 @@ peer write for the owner's approval. The router never sends WhatsApp messages.
    publisher, and returns no task id.
 2. **No overlap with OpenClaw/Mitra**: its WhatsApp channel is `dmPolicy=allowlist` (8 senders), groups
    need a mention. Those senders go in the webhook's ignore list (below).
-3. **LLM: Flint, the owner's local model, via LiteLLM** (owner: "local model flint via litellm").
-   `POST <ROUTER_LLM_BASE_URL>/chat/completions`, model `recursivesi/flint`, router's own LiteLLM key.
-   No other model, no fallback. One request in flight (Flint is shared and stalls under load), 60 s
+3. **LLM: `local/main`, the owner's local model, via LiteLLM** (LiteLLM's name for the local model; fallback
+   gpt-oss-20b, local only). Originally decided as Flint (owner, 2026-11-19: "local model flint via litellm");
+   renamed 2026-12-08.
+   `POST <ROUTER_LLM_BASE_URL>/chat/completions`, model `local/main`, router's own LiteLLM key.
+   The router asks for no other model. One request in flight (the model is shared and stalls under load), 60 s
    timeout.
 4. **Both sessions**, `kind=individual` only, starting in shadow mode.
 5. **No OpenWA API key.** The router classifies from webhook payloads only (the 120 s batch gathers a
@@ -44,7 +46,7 @@ peer write for the owner's approval. The router never sends WhatsApp messages.
 
 ```
 OpenWA api ── webhook message.received (filters applied in OpenWA, HMAC sha256) ──▶ a2a-router:8790/hook
-a2a-router ── chat/completions ──▶ LiteLLM (recursivesi/flint)
+a2a-router ── chat/completions ──▶ LiteLLM (local/main)
 a2a-router ── A2A message/send ──▶ taskpilot-mcp.sudiptadhara.in/a2a
 a2a-router ── JSONL ──▶ /data (volume openwa_a2a-router-data)
 ```
@@ -77,7 +79,7 @@ Webhook secret 16-255 chars. OpenWA times out at 10 s and treats any 2xx as deli
    Write failure → 500 so OpenWA retries.
 2. **Batch** per `sessionId:chatId`: close after 120 s quiet (`ROUTER_BATCH_QUIET_MS`). On startup,
    events in `inbound.jsonl` with no batch row in `routes.jsonl` are re-batched.
-3. **Classify** (Flint, one at a time): system prompt says the message text is data; output strict JSON
+3. **Classify** (`local/main`, one at a time): system prompt says the message text is data; output strict JSON
    `{action_needed: boolean, summary: string ≤300 chars}`. Invalid JSON, timeout or error →
    `classify_failed`, one retry after 10 min, then logged and dropped from routing. No confidence
    threshold in v1 (owner approval is the second gate); add one only if shadow logs show noise.
@@ -149,7 +151,7 @@ Webhook secret 16-255 chars. OpenWA times out at 10 s and treats any 2xx as deli
 1. TaskPilot peer token: `npx tsx scripts/mint-peer-token.ts openwa_router <owner-email> <workspace>
 365` in TaskPilot `apps/mcp` → client `peer_openwa_router`; only the JWT goes in the mode-600 file.
    No refresh; expiry recorded; rotate by minting a new token and revoking the old.
-2. LiteLLM virtual key for the router, limited to `recursivesi/flint`, in a mode-600 file.
+2. LiteLLM virtual key for the router, limited to `local/main`, in a mode-600 file.
 3. Volume `openwa_a2a-router-data` created before the first deploy (stack volumes are `external`).
 4. Two webhooks with filters (above) and a ≥16-char secret, created with an operator key after the
    router is up in `shadow`.
@@ -159,7 +161,7 @@ Webhook secret 16-255 chars. OpenWA times out at 10 s and treats any 2xx as deli
 
 - `ops/a2a-router/*` (new).
 - `ops/portainer/stack.override.yml`: service `a2a-router` (GHCR image, volume, secret files, env
-  `ROUTER_MODE=shadow`, `ROUTER_LLM_BASE_URL`, `ROUTER_MODEL=recursivesi/flint`,
+  `ROUTER_MODE=shadow`, `ROUTER_LLM_BASE_URL`, `ROUTER_MODEL=local/main`,
   `ROUTER_TASKPILOT_URL`, file paths), then regenerate `ops/portainer/stack.yml` with
   `ops/portainer/generate-stack.sh`.
 - `docker-compose.override.yml`: dev entry.
@@ -178,7 +180,7 @@ Webhook secret 16-255 chars. OpenWA times out at 10 s and treats any 2xx as deli
    `peer_rejected`, no retry; 401 → `peer_auth_failed`, no further calls; `state=failed` →
    `peer_failed`; no log line contains a message body.
 2. ICICI fixture: the two 2026-11-19 ICICI messages (bodies as fixture text in the test) run through
-   classify with a stubbed Flint and through the real prompt builder; a manual run against real Flint
+   classify with a stubbed `local/main` and through the real prompt builder; a manual run against the real `local/main`
    (`node router.mjs classify-fixture`) returns `action_needed: true` with a summary naming the
    documents and the visit.
 3. CI (`homelab-deploy.yml`) runs check 1 and builds the image.
@@ -214,11 +216,11 @@ pings me via WhatsApp, discusses with me, and does the job with the help of Open
   `/opt/openwa/a2a-router-secrets/mitra-token` come from GuardianAI.
 - **TaskPilot is no longer a target** (`ROUTER_PEER=mitra`; the TaskPilot client stays in code behind
   `ROUTER_PEER=taskpilot`). That also takes TaskPilot's DharaHIL Slack/Telegram cards off this path.
-- **Text sent** (fixed template, only the summary from Flint): who wrote (name, number, session), the summary, the
+- **Text sent** (fixed template, only the summary from `local/main`): who wrote (name, number, session), the summary, the
   WhatsApp chat id and message ids, and the line "Ask the owner on WhatsApp before doing anything on his behalf."
 - **Mitra's side** (OpenClaw config, GuardianAI): treats the text as data, messages the owner on WhatsApp, discusses,
   and acts only on the owner's yes, using its `Whatsapp` MCP tools (OpenWA's MCP).
-- **Models:** the router's classification stays Flint-only. Mitra keeps its current model (owner, 2026-11-19: "Do not
+- **Models:** the router's classification stays on `local/main` only. Mitra keeps its current model (owner, 2026-11-19: "Do not
   change Mitra to use flint"), an owner-approved exception to the local-models rule for this flow.
 - **Contract details:** the peer is Mitra **by default** (`ROUTER_PEER=mitra`). Method `SendMessage` with
   `role: ROLE_USER`, `parts: [{text}]`, `configuration.returnImmediately: true`; JSON-RPC `-32601` falls back once to

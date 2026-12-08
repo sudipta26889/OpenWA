@@ -360,7 +360,7 @@ test('the model call uses the configured model, key and timeout signal', async (
   await s.router.drain();
   const c = s.calls.llm[0];
   assert.equal(c.url, `${LLM}/chat/completions`);
-  assert.equal(c.body.model, 'recursivesi/flint');
+  assert.equal(c.body.model, 'local/main');
   assert.equal(c.init.headers.authorization, 'Bearer llm-key');
   assert.ok(c.init.signal);
 });
@@ -639,10 +639,11 @@ test('inbound.jsonl is kept 7 days, but never pruned while its batch is not term
   assert.equal(s.routes().filter(r => r.batchId === 'b1').length, 2, '10-day-old routes rows stay (90-day window)');
 });
 
-test('ROUTER_MODEL other than recursivesi/flint refuses to start', () => {
+test('ROUTER_MODEL other than local/main refuses to start', () => {
   const base = { mode: 'off', dataDir: fs.mkdtempSync(path.join(os.tmpdir(), 'a2a-router-model-')), webhookSecret: SECRET, llmBaseUrl: LLM, taskpilotUrl: PEER };
-  assert.throws(() => createRouter({ ...base, model: 'gpt-4o' }), /ROUTER_MODEL must be recursivesi\/flint/);
-  assert.doesNotThrow(() => createRouter({ ...base, model: 'recursivesi/flint' }).close());
+  assert.throws(() => createRouter({ ...base, model: 'gpt-4o' }), /ROUTER_MODEL must be local\/main/);
+  assert.throws(() => createRouter({ ...base, model: 'recursivesi/flint' }), /ROUTER_MODEL must be local\/main/);
+  assert.doesNotThrow(() => createRouter({ ...base, model: 'local/main' }).close());
   assert.doesNotThrow(() => createRouter(base).close());
 });
 
@@ -966,11 +967,11 @@ test('eval flint: runs cases one at a time, counts FP / FN / invalid, never repo
 test('flint parse: only message.content counts; reasoning_content is ignored even when it holds JSON', async () => {
   const withReasoning = (content, reasoning) => json(200, { choices: [{ message: { content, reasoning_content: reasoning } }] });
   const ev = ICICI_FIXTURE;
-  const ok = await classifyMessages({ events: ev, baseUrl: LLM, key: 'k', model: 'recursivesi/flint', fetch: async () => withReasoning(JSON.stringify(GOOD), 'thinking: {"action_needed": false, "summary": "x"}') });
+  const ok = await classifyMessages({ events: ev, baseUrl: LLM, key: 'k', model: 'local/main', fetch: async () => withReasoning(JSON.stringify(GOOD), 'thinking: {"action_needed": false, "summary": "x"}') });
   assert.equal(ok.action_needed, true);
   for (const content of ['', '  \n ', null, undefined]) {
     await assert.rejects(
-      classifyMessages({ events: ev, baseUrl: LLM, key: 'k', model: 'recursivesi/flint', fetch: async () => withReasoning(content, JSON.stringify(GOOD)) }),
+      classifyMessages({ events: ev, baseUrl: LLM, key: 'k', model: 'local/main', fetch: async () => withReasoning(content, JSON.stringify(GOOD)) }),
       /empty_answer/,
     );
   }
@@ -978,7 +979,7 @@ test('flint parse: only message.content counts; reasoning_content is ignored eve
 
 test('flint: finish_reason length is empty_answer even when content looks complete', async () => {
   await assert.rejects(
-    classifyMessages({ events: ICICI_FIXTURE, baseUrl: LLM, key: 'k', model: 'recursivesi/flint', fetch: async () => json(200, { choices: [{ finish_reason: 'length', message: { content: JSON.stringify(GOOD) } }] }) }),
+    classifyMessages({ events: ICICI_FIXTURE, baseUrl: LLM, key: 'k', model: 'local/main', fetch: async () => json(200, { choices: [{ finish_reason: 'length', message: { content: JSON.stringify(GOOD) } }] }) }),
     /empty_answer/,
   );
 });
@@ -998,7 +999,7 @@ test('the request body defaults to temperature 1.0 and top_p 0.95, with no max_t
   assert.equal(s1.calls.llm[0].body.temperature, 0.6);
   assert.equal(s1.calls.llm[0].body.top_p, 0.8);
   let sent;
-  await classifyMessages({ events: ICICI_FIXTURE, baseUrl: LLM, key: 'k', model: 'recursivesi/flint', fetch: async (_u, init) => ((sent = JSON.parse(init.body)), llmReply(GOOD)) });
+  await classifyMessages({ events: ICICI_FIXTURE, baseUrl: LLM, key: 'k', model: 'local/main', fetch: async (_u, init) => ((sent = JSON.parse(init.body)), llmReply(GOOD)) });
   assert.equal(sent.temperature, 1);
   assert.equal(sent.top_p, 0.95);
 });
@@ -1052,12 +1053,12 @@ test('HTTP 400 from the model (transient under load) is retried, then classified
   assert.equal(s.last().state, 'routed');
 });
 
-test('the Flint timeout defaults to 300 s', async () => {
+test('the local/main timeout defaults to 300 s', async () => {
   const seen = [];
   const orig = AbortSignal.timeout;
   AbortSignal.timeout = ms => (seen.push(ms), orig.call(AbortSignal, ms));
   try {
-    await classifyMessages({ events: ICICI_FIXTURE, baseUrl: LLM, key: 'k', model: 'recursivesi/flint', fetch: async () => llmReply(GOOD) });
+    await classifyMessages({ events: ICICI_FIXTURE, baseUrl: LLM, key: 'k', model: 'local/main', fetch: async () => llmReply(GOOD) });
     const s = await setup();
     await hook(s, evt());
     await s.router.drain();
@@ -1147,7 +1148,7 @@ test('ICICI fixture: the real prompt carries both messages and the stubbed model
     seen = JSON.parse(init.body);
     return llmReply({ action_needed: true, summary: 'ICICI wants Aadhaar, PAN, bank statements, trade licence, GST and ITR documents' });
   };
-  const result = await runFixture({ fetch: stub, baseUrl: LLM, key: 'k', model: 'recursivesi/flint' });
+  const result = await runFixture({ fetch: stub, baseUrl: LLM, key: 'k', model: 'local/main' });
   assert.equal(result.action_needed, true);
   const [system, user] = seen.messages;
   assert.equal(system.role, 'system');

@@ -1,5 +1,5 @@
 // a2a-router — reads new 1:1 WhatsApp messages from OpenWA webhooks, asks the owner's local model
-// (Flint, via LiteLLM) whether the owner has to act, and hands it to the peer over A2A: OpenClaw/Mitra by
+// (local/main, via LiteLLM) whether the owner has to act, and hands it to the peer over A2A: OpenClaw/Mitra by
 // default (ROUTER_PEER=mitra, who asks the owner on WhatsApp), or TaskPilot (ROUTER_PEER=taskpilot, which holds
 // every peer write for the owner's approval). This process never sends WhatsApp messages
 // and holds no OpenWA API key. Design: docs/designs/a2a-router.md. Kept OUTSIDE src/ so upstream merges
@@ -14,15 +14,15 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 const DAY_MS = 86400_000;
 const RETENTION_MS = 90 * DAY_MS; // routes.jsonl
 export const INBOUND_RETENTION_MS = 7 * DAY_MS; // inbound.jsonl holds raw message bodies
-export const REQUIRED_MODEL = 'recursivesi/flint'; // owner rule: WhatsApp text reaches no other model
+export const REQUIRED_MODEL = 'local/main'; // owner rule: WhatsApp text reaches no other model
 const MAX_HOOK_BYTES = 1024 * 1024;
 const PEER_RETRY_MS = [30_000, 120_000, 600_000]; // resend schedule after the first attempt
 const MAX_RETRY_AFTER_MS = 600_000;
 const CLASSIFY_RETRY_MS = 600_000; // the one retry after invalid_json / invalid_shape
-/** Backend unavailable (Flint's laptop off or asleep): timeout, network error, HTTP 5xx, 429, 404. */
-/** `empty_answer`: Flint spent its tokens reasoning and returned no content (or stopped at the length limit). */
+/** Backend unavailable (local/main's backend off or asleep): timeout, network error, HTTP 5xx, 429, 404. */
+/** `empty_answer`: local/main spent its tokens reasoning and returned no content (or stopped at the length limit). */
 const isUnavailable = reason => /^(timeout|network_error|empty_answer|http_(5\d\d|429|404|400))$/.test(reason ?? '');
-export const DEFAULT_TEMPERATURE = 1.0; // Flint model card; temperature 0 makes it loop in its reasoning
+export const DEFAULT_TEMPERATURE = 1.0; // reasoning-model sampling; temperature 0 can make it loop in its reasoning
 export const DEFAULT_TOP_P = 0.95;
 export const DEFAULT_LLM_TIMEOUT_MS = 300_000;
 const SUMMARY_MAX = 300;
@@ -208,7 +208,7 @@ function latency(results) {
   return { p50_ms: percentile(ms, 50), p95_ms: percentile(ms, 95) };
 }
 
-/** Flint: accuracy over ALL cases (an invalid output counts as wrong), plus the error split. */
+/** local/main: accuracy over ALL cases (an invalid output counts as wrong), plus the error split. */
 export function summarizeFlint(results) {
   const valid = results.filter(r => r.valid);
   return {
