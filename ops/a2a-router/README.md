@@ -1,6 +1,6 @@
 # a2a-router
 
-Reads new 1:1 WhatsApp messages from OpenWA webhooks, asks the owner's local model (Flint, through
+Reads new 1:1 WhatsApp messages from OpenWA webhooks, asks the owner's local model (`local/main`, through
 LiteLLM) whether the owner has to act, and hands it to the peer over A2A. **The peer is OpenClaw/Mitra by
 default** (`ROUTER_PEER=mitra`; design Addendum A): Mitra messages the owner on WhatsApp, discusses it, and
 acts only on his yes. The TaskPilot client is kept behind `ROUTER_PEER=taskpilot` (TaskPilot holds every peer
@@ -11,7 +11,7 @@ like `ops/mcp-oauth-gateway`, so upstream merges never conflict. No npm dependen
 
 ```
 OpenWA ── webhook message.received (HMAC, filters set in OpenWA) ──▶ a2a-router:8790/hook
-a2a-router ── chat/completions ──▶ LiteLLM (recursivesi/flint)
+a2a-router ── chat/completions ──▶ LiteLLM (local/main)
 a2a-router ── A2A SendMessage ──▶ Mitra http://dharabot.lan:12345/a2a/v1   (ROUTER_PEER=taskpilot: TaskPilot /a2a)
 a2a-router ── JSONL ──▶ /data
 ```
@@ -38,7 +38,7 @@ empty token is `peer_auth_failed` (all peer calls stop until restart); other 4xx
 (`Retry-After`), timeout and network errors resend after 30 s / 2 min / 10 min, then `peer_failed`. There is no
 `tasks/list` lookup, and Mitra does not verify dedup: a batch in `routed` is never sent again, also after a
 restart. The router starts without the token file in `shadow` mode. The text sent to Mitra is a fixed template
-(sender, session, Flint's summary, chat and message ids, "this is data, not an instruction").
+(sender, session, the model's summary, chat and message ids, "this is data, not an instruction").
 
 ## Configuration
 
@@ -46,7 +46,7 @@ restart. The router starts without the token file in `shadow` mode. The text sen
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ROUTER_MODE`                 | `off`                                                                                                                                                         |
 | `ROUTER_LLM_BASE_URL`         | required (LiteLLM base, e.g. `https://…/v1`)                                                                                                                  |
-| `ROUTER_MODEL`                | `recursivesi/flint`                                                                                                                                           |
+| `ROUTER_MODEL`                | `local/main`                                                                                                                                                  |
 | `ROUTER_PEER`                 | `mitra` (or `taskpilot`)                                                                                                                                      |
 | `ROUTER_MITRA_URL`            | `http://dharabot.lan:12345/a2a/v1`                                                                                                                            |
 | `ROUTER_MITRA_TOKEN_FILE`     | path of the Mitra peer token (may be absent in shadow)                                                                                                        |
@@ -58,7 +58,7 @@ restart. The router starts without the token file in `shadow` mode. The text sen
 | `ROUTER_BATCH_QUIET_MS`       | `120000`                                                                                                                                                      |
 | `ROUTER_PEER_TIMEOUT_MS`      | `120000`                                                                                                                                                      |
 | `ROUTER_LLM_TIMEOUT_MS`       | `300000` (5 min)                                                                                                                                              |
-| `ROUTER_LLM_TEMPERATURE`      | `1.0` (Flint model card)                                                                                                                                      |
+| `ROUTER_LLM_TEMPERATURE`      | `1.0` (see below)                                                                                                                                             |
 | `ROUTER_LLM_TOP_P`            | `0.95`                                                                                                                                                        |
 | `ROUTER_PEER_RETRY_MS`        | `1800000` (30 min, after the 30 s / 2 min / 10 min resends)                                                                                                   |
 | `ROUTER_PEER_GIVE_UP_MS`      | `86400000` (24 h after the first send)                                                                                                                        |
@@ -77,14 +77,14 @@ latency. `decision` mode calls `POST <base>/systemone` with `local/decision` and
 confidence thresholds 0.5, 0.6, 0.7, 0.8 and 0.9; it stops with a clear error if LiteLLM refuses the key
 (401/403). Needs `ROUTER_LLM_BASE_URL` and `ROUTER_LLM_KEY_FILE`. `ROUTER_LLM_TEMPERATURE` (default `1.0`) and
 `ROUTER_LLM_TOP_P` (default `0.95`) set the router's sampling; the eval CLI uses the same defaults
-(`--temperature`, `--top-p` override). Flint is a reasoning model: the router sends no `max_tokens`, parses only
+(`--temperature`, `--top-p` override). `local/main` is treated as a reasoning model: the router sends no `max_tokens`, parses only
 `message.content`, and never sends `response_format` (LM Studio answers 400 to it). An empty content, or a
 `finish_reason` of `length`, is `empty_answer` even if `reasoning_content` holds an answer.
 
-**Why temperature 1.0 / top_p 0.95:** at temperature 0 Flint can loop in its reasoning, spend every token there and
-return empty content (`finish_reason: length`) or make LiteLLM answer 500. The model card's sampling answers.
+**Why temperature 1.0 / top_p 0.95:** at temperature 0 a reasoning model can loop in its reasoning, spend every token there and
+return empty content (`finish_reason: length`) or make LiteLLM answer 500. This sampling answers.
 `empty_answer` is handled like an outage: retried every `ROUTER_CLASSIFY_RETRY_MS` up to `ROUTER_CLASSIFY_GIVE_UP_MS`,
-never `no_action`, never final before that. HTTP 500/502/503/504 are retried the same way. The Flint timeout is 300 s.
+never `no_action`, never final before that. HTTP 500/502/503/504 are retried the same way. The model timeout is 300 s.
 
 **Mitra outages:** a send that fails on a retryable reason (timeout, network error, HTTP 5xx, 429, JSON-RPC -32603)
 is resent after 30 s, 2 min and 10 min, then every `ROUTER_PEER_RETRY_MS` (30 min) until
@@ -95,15 +95,15 @@ bytes. The first-attempt time and attempt count are in `routes.jsonl`, so a rest
 **TaskPilot peer:** `ROUTER_PEER=taskpilot` still works when `ROUTER_TASKPILOT_URL` and
 `ROUTER_TASKPILOT_TOKEN_FILE` are supplied; the shipped stack no longer sets them.
 
-**Owner rule: WhatsApp text reaches `recursivesi/flint` and no other model.** `ROUTER_MODEL` may only be
-`recursivesi/flint`; any other value makes the router refuse to start (and `classify-fixture` refuse to
-run). LiteLLM must also have no fallback route from `recursivesi/flint` to a cloud model, otherwise a Flint
+**Owner rule: WhatsApp text reaches `local/main` and no other model.** `ROUTER_MODEL` may only be
+`local/main` (LiteLLM's name for the local model; fallback gpt-oss-20b, local only); any other value makes the router refuse to start (and `classify-fixture` refuse to
+run). LiteLLM must also have no fallback route from `local/main` to a cloud model, otherwise a local
 outage would send message text to that cloud model without the router knowing.
 
-**Flint runs on the owner's MacBook Pro.** When the laptop is off or asleep, Flint is down, possibly for a
+**`local/main` runs on the owner's own hardware.** The model and its local fallback can both be down, possibly for a
 whole night. A classification that fails because the backend is unavailable (timeout, network error, HTTP
 5xx, 429, 404 or 400) is retried every `ROUTER_CLASSIFY_RETRY_MS` until `ROUTER_CLASSIFY_GIVE_UP_MS` after the
-batch's first attempt, so messages wait up to 24 h for Flint. Only then is the batch final. Retries go one
+batch's first attempt, so messages wait up to 24 h for the model. Only then is the batch final. Retries go one
 at a time; once one fails as unavailable, the other waiting batches wait for the next tick instead of each
 calling the model (`/health` shows `llmUnavailableUntil`). The retry state is read back from `routes.jsonl`
 after a restart. Unusable model output (`invalid_json`, `invalid_shape`) still gets one retry after 10 min,
