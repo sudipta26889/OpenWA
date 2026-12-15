@@ -56,10 +56,10 @@ The `mcp-oauth-gateway` service answers the OAuth routes and holds the published
 
 ### ERPNext API keys
 
-| Key name | May do | Source address |
-|---|---|---|
-| `erpnext-revaticraft-viewer` | read messages and media of the SSS session | ERPNext backend's address only |
-| `erpnext-leads-read` | the same | any (owner-approved, 2026-12-15) |
+| Key name                     | May do                                     | Source address                   |
+| ---------------------------- | ------------------------------------------ | -------------------------------- |
+| `erpnext-revaticraft-viewer` | read messages and media of the SSS session | ERPNext backend's address only   |
+| `erpnext-leads-read`         | the same                                   | any (owner-approved, 2026-12-15) |
 
 Both are `viewer` keys limited to the one session, with every capability except `messages:read` blocked, and expire in December 2027. Session routes and `allowedSessions` take the session id, never its name.
 
