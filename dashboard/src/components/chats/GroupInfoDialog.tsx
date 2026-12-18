@@ -13,7 +13,7 @@ import {
   type Session,
 } from '../../services/api';
 import { useProfilePicture } from '../../hooks/useProfilePicture';
-import { useRole } from '../../hooks/useRole';
+import { useDeniedPermissions, useRole } from '../../hooks/useRole';
 import { useToast } from '../../hooks/useToast';
 import { formatPhoneForDisplay, isolateNumber } from '../../utils/formatPhone';
 import { MEDIA_UPLOAD_MAX_BYTES } from '../../utils/mediaUpload';
@@ -59,6 +59,14 @@ const isOwnAccount = (participant: GroupInfo['participants'][number], session: S
 function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialogProps) {
   const { t } = useTranslation();
   const { canWrite } = useRole();
+  const deniedPermissions = useDeniedPermissions();
+  const canReadGroups = !deniedPermissions.includes('groups:read');
+  const canReadContacts = !deniedPermissions.includes('contacts:read');
+  const mountedRef = useRef(true);
+  const canReadGroupsRef = useRef(canReadGroups);
+  useEffect(() => {
+    canReadGroupsRef.current = canReadGroups;
+  }, [canReadGroups]);
   const { success: showSuccess, error: showError } = useToast();
   const queryClient = useQueryClient();
 
@@ -67,6 +75,7 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
   const infoQuery = useQuery({
     queryKey: ['group-info', session.id, group.id],
     queryFn: () => sessionApi.getGroup(session.id, group.id),
+    enabled: canReadGroups,
   });
   const picture = useProfilePicture(session.id, group.id);
   const info = infoQuery.data;
@@ -91,12 +100,13 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
     setDraft({});
     setNewPicture(null);
   };
-  useEffect(
-    () => () => {
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
       pictureReadSeq.current += 1;
-    },
-    [],
-  );
+    };
+  }, []);
   // The preview is an object URL: released when replaced and when the dialog closes.
   useEffect(() => {
     if (!newPicture) return;
@@ -105,8 +115,12 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const pickPicture = (file: File | undefined) => {
-    if (!file) return;
-    if (!file.type.startsWith('image/')) return;
+    if (!file || savingRef.current) return;
+    const mime = file.type.toLowerCase();
+    if (mime !== 'image/jpeg' && mime !== 'image/png' && mime !== 'image/webp') {
+      showError(t('chats.group.pictureUnsupported'));
+      return;
+    }
     if (file.size > MEDIA_UPLOAD_MAX_BYTES) {
       showError(t('chats.errors.fileTooLarge'));
       return;
@@ -114,9 +128,9 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
     const seq = ++pictureReadSeq.current;
     const reader = new FileReader();
     reader.onload = event => {
-      if (pictureReadSeq.current !== seq) return;
+      if (pictureReadSeq.current !== seq || savingRef.current) return;
       const base64 = String(event.target?.result ?? '').split(',')[1] ?? '';
-      setNewPicture({ base64, mimetype: file.type, preview: URL.createObjectURL(file) });
+      setNewPicture({ base64, mimetype: mime, preview: URL.createObjectURL(file) });
     };
     reader.readAsDataURL(file);
   };
@@ -135,6 +149,7 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
   const save = async () => {
     if (!info || !dirty || !trimmedName || saving || savingRef.current || pendingRef.current !== null) return;
     savingRef.current = true;
+    pictureReadSeq.current += 1;
     setSaving(true);
     try {
       if (nameChanged) {
@@ -148,8 +163,8 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
         await queryClient.invalidateQueries({ queryKey: ['profilePictures', session.id] });
       }
       showSuccess(t('chats.group.saved'));
-      await infoQuery.refetch();
-      dropDraft();
+      if (canReadGroupsRef.current && mountedRef.current) await infoQuery.refetch();
+      if (mountedRef.current) dropDraft();
     } catch (err) {
       showError(t('chats.group.saveFailed'), errorText(err));
     } finally {
@@ -176,7 +191,7 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
       if (refused.length > 0) {
         showError(t('chats.group.memberActionFailed'), refused.map(refusalText).join('; '));
       }
-      await infoQuery.refetch();
+      if (canReadGroupsRef.current && mountedRef.current) await infoQuery.refetch();
       return refused.length === 0;
     } catch (err) {
       showError(t('chats.group.memberActionFailed'), errorText(err));
@@ -186,16 +201,21 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
       setPending(null);
     }
   };
-  // A number is checked first, as in the new-chat panel: the gateway resolves it to the id WhatsApp uses.
+  // A number is checked first when contacts:read is allowed, as in the new-chat panel: the gateway resolves it
+  // to the id WhatsApp uses. When contacts:read is denied, pass the neutral @c.us JID directly.
   const addMember = async () => {
     if (pendingRef.current !== null || savingRef.current) return;
     const added = await runMemberAction('add', async () => {
-      const check = await contactApi.checkNumber(session.id, memberDigits);
-      if (!check.exists || !check.whatsappId) {
-        const number = isolateNumber(formatPhoneForDisplay(memberDigits) ?? `+${memberDigits}`);
-        throw new Error(t('chats.newChat.notOnWhatsApp', { number }));
+      let participantId = `${memberDigits}@c.us`;
+      if (canReadContacts) {
+        const check = await contactApi.checkNumber(session.id, memberDigits);
+        if (!check.exists || !check.whatsappId) {
+          const number = isolateNumber(formatPhoneForDisplay(memberDigits) ?? `+${memberDigits}`);
+          throw new Error(t('chats.newChat.notOnWhatsApp', { number }));
+        }
+        participantId = check.whatsappId;
       }
-      return sessionApi.addGroupParticipants(session.id, group.id, [check.whatsappId]);
+      return sessionApi.addGroupParticipants(session.id, group.id, [participantId]);
     });
     if (added) setNewMember('');
   };
@@ -239,7 +259,7 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
         type="button"
         className="icon-btn"
         onClick={() => {
-          if (modalBusy || infoQuery.isFetching) return;
+          if (!canReadGroups || modalBusy || infoQuery.isFetching) return;
           void infoQuery.refetch().then(res => {
             if (res.isError) {
               showError(t('chats.group.loadFailed'));
@@ -248,7 +268,7 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
             dropDraft();
           });
         }}
-        disabled={infoQuery.isFetching || modalBusy}
+        disabled={!canReadGroups || infoQuery.isFetching || modalBusy}
         title={t('common.refresh')}
         aria-label={t('common.refresh')}
       >
@@ -321,7 +341,7 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
               value={name}
               maxLength={GROUP_NAME_MAX_LENGTH}
               onChange={e => setDraft(current => ({ ...current, name: e.target.value }))}
-              disabled={!canEditInfo}
+              disabled={!canEditInfo || saving}
             />
           </label>
 
@@ -331,7 +351,7 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
               type="button"
               className="group-info-picture"
               onClick={() => fileInputRef.current?.click()}
-              disabled={!canEditInfo}
+              disabled={!canEditInfo || saving}
             >
               {newPicture ? (
                 <span className="chat-avatar avatar-lg">
@@ -343,7 +363,9 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
                   pictureUrl={picture.data}
                   kind="group"
                   size="lg"
-                  onImageError={() => picture.refetch()}
+                  onImageError={() => {
+                    if (canReadContacts) void picture.refetch();
+                  }}
                 />
               )}
               <span>{canEditInfo ? t('chats.group.pictureHint') : t('chats.group.readOnlyHint')}</span>
@@ -353,6 +375,7 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
               type="file"
               accept="image/jpeg,image/png,image/webp"
               aria-label={t('chats.group.picture')}
+              disabled={!canEditInfo || saving}
               hidden
               onChange={e => {
                 pickPicture(e.target.files?.[0]);
@@ -368,7 +391,7 @@ function GroupInfoDialog({ session, group, onClose, onRenamed }: GroupInfoDialog
               maxLength={GROUP_DESCRIPTION_MAX_LENGTH}
               placeholder={t('chats.group.descriptionPlaceholder')}
               onChange={e => setDraft(current => ({ ...current, description: e.target.value }))}
-              disabled={!canEditInfo}
+              disabled={!canEditInfo || saving}
               rows={5}
             />
           </label>

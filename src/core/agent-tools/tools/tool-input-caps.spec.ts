@@ -3,6 +3,7 @@ import { validate } from 'class-validator';
 import type { MessageService } from '../../../modules/message/message.service';
 import type { GroupService } from '../../../modules/group/group.service';
 import type { SessionService } from '../../../modules/session/session.service';
+import type { TemplateService } from '../../../modules/template/template.service';
 import {
   CHAT_ID_MAX_LENGTH,
   MEDIA_CAPTION_MAX_LENGTH,
@@ -32,6 +33,13 @@ import {
   GroupSubjectDto,
   ParticipantsDto,
 } from '../../../modules/group/dto/group.dto';
+import {
+  BODY_MAX_LENGTH,
+  CreateTemplateDto,
+  HEADER_FOOTER_MAX_LENGTH,
+  NAME_MAX_LENGTH,
+  UpdateTemplateDto,
+} from '../../../modules/template/dto/template.dto';
 import { MAX_SESSION_ID_LENGTH, SessionIdPipe } from '../../../modules/session/session-id.pipe';
 import { MarkChatReadDto } from '../../../modules/session/dto/mark-chat-read.dto';
 import { MarkChatUnreadDto } from '../../../modules/session/dto/mark-chat-unread.dto';
@@ -42,6 +50,7 @@ import type { AnyToolDescriptor } from '../tool-descriptor';
 import { allAgentTools } from '.';
 import { messageTools } from './message.tools';
 import { groupTools } from './group.tools';
+import { templateTools } from './template.tools';
 
 // Matches src/config/app-validation.ts (see message-actions.dto.spec.ts) so the DTO side of the
 // parity check runs the same validator semantics as the production pipe.
@@ -49,9 +58,10 @@ const PIPE_TRANSFORM_OPTS = { enableImplicitConversion: true };
 
 const messages = messageTools({} as unknown as MessageService);
 const groups = groupTools({} as unknown as GroupService, {} as unknown as SessionService);
+const templates = templateTools({} as unknown as TemplateService);
 
 function tool(name: string): AnyToolDescriptor {
-  const found = [...messages, ...groups].find(t => t.name === name);
+  const found = [...messages, ...groups, ...templates].find(t => t.name === name);
   if (!found) throw new Error(`tool not registered: ${name}`);
   return found;
 }
@@ -84,6 +94,36 @@ const MEDIA_CASES: CapCase[] = MEDIA_TOOLS.flatMap(([toolName, dtoClass]) =>
     toolInput: { sessionId: 's1', chatId: 'x@c.us', url: 'https://example.com/a.bin' },
     dtoClass,
     dtoPayload: { chatId: 'x@c.us', url: 'https://example.com/a.bin' },
+  })),
+);
+
+// The template tools take the same four text fields as the REST bodies and read their caps from the same exported
+// constants, so a cap moved on one side fails here.
+const TEMPLATE_CAPS = {
+  name: NAME_MAX_LENGTH,
+  body: BODY_MAX_LENGTH,
+  header: HEADER_FOOTER_MAX_LENGTH,
+  footer: HEADER_FOOTER_MAX_LENGTH,
+} as const;
+const TEMPLATE_CASES: CapCase[] = (
+  [
+    [
+      'TemplateCreate',
+      CreateTemplateDto,
+      { sessionId: 's1', name: 'welcome', body: 'hi' },
+      { name: 'welcome', body: 'hi' },
+    ],
+    ['TemplateUpdate', UpdateTemplateDto, { sessionId: 's1', templateId: 't1' }, {}],
+  ] as const
+).flatMap(([toolName, dtoClass, toolInput, dtoPayload]) =>
+  (['name', 'body', 'header', 'footer'] as const).map(field => ({
+    label: `${toolName}.${field} ↔ ${dtoClass.name}.${field}`,
+    toolName,
+    field,
+    cap: TEMPLATE_CAPS[field],
+    toolInput,
+    dtoClass,
+    dtoPayload,
   })),
 );
 
@@ -172,6 +212,7 @@ const CASES: CapCase[] = [
     dtoPayload: { description: 'rules' },
   },
   ...MEDIA_CASES,
+  ...TEMPLATE_CASES,
 ];
 
 // Same parity idea as the string caps above, for the participants arrays: the Zod schemas had
@@ -271,6 +312,68 @@ describe('agent-tool identifiers reject an empty string', () => {
 
   it.each(idFields)('%s rejects an empty string', (_label, schema) => {
     expect(schema.safeParse('').success).toBe(false);
+  });
+
+  // Identifiers outside the lookup fields pinned for 1 MB refusal-truncation testing in mcp-production-stack.e2e-spec.ts
+  // (GroupFindOne.groupId, GroupGetInviteCode.groupId, number, webhookId, ruleId, templateId on template CRUD) are
+  // capped at <= CHAT_ID_MAX_LENGTH.
+  const cappedIdFields = allAgentTools({} as never).flatMap(t =>
+    Object.entries((t.inputSchema as unknown as z.ZodObject<Record<string, z.ZodType>>).shape)
+      .filter(
+        ([key]) =>
+          /^(chatId|fromChatId|toChatId|contactId|labelId|messageId|quotedMessageId)$/.test(key) ||
+          (key === 'groupId' && t.name !== 'GroupFindOne' && t.name !== 'GroupGetInviteCode'),
+      )
+      .map(([key, schema]) => [`${t.name}.${key}`, schema] as const),
+  );
+
+  it('caps groupId on group write tools at CHAT_ID_MAX_LENGTH', () => {
+    const groupWriteFields = ['GroupAddParticipants.groupId', 'GroupSetSubject.groupId', 'GroupSetDescription.groupId'];
+    expect(cappedIdFields.map(([label]) => label)).toEqual(expect.arrayContaining(groupWriteFields));
+    for (const label of groupWriteFields) {
+      const [, schema] = cappedIdFields.find(([name]) => name === label)!;
+      expect(schema.safeParse('x'.repeat(CHAT_ID_MAX_LENGTH)).success).toBe(true);
+      expect(schema.safeParse('x'.repeat(CHAT_ID_MAX_LENGTH + 1)).success).toBe(false);
+    }
+  });
+
+  it.each(cappedIdFields)('%s rejects an identifier longer than CHAT_ID_MAX_LENGTH', (_label, schema) => {
+    expect(schema.safeParse('x'.repeat(CHAT_ID_MAX_LENGTH + 1)).success).toBe(false);
+  });
+
+  it('caps participant JID entries, SessionFindAll.name, and MessageSendTemplate templateId/templateName', () => {
+    const tools = allAgentTools({} as never);
+    const byName = (name: string) => tools.find(t => t.name === name)!;
+
+    expect(
+      byName('GroupCreate').inputSchema.safeParse({
+        sessionId: 's1',
+        name: 'team',
+        participants: [`${'x'.repeat(CHAT_ID_MAX_LENGTH)}@c.us`],
+      }).success,
+    ).toBe(false);
+    expect(
+      byName('GroupAddParticipants').inputSchema.safeParse({
+        sessionId: 's1',
+        groupId: '120363@g.us',
+        participants: [''],
+      }).success,
+    ).toBe(false);
+    expect(byName('SessionFindAll').inputSchema.safeParse({ name: 'a'.repeat(101) }).success).toBe(false);
+    expect(
+      byName('MessageSendTemplate').inputSchema.safeParse({
+        sessionId: 's1',
+        chatId: '628123@c.us',
+        templateId: 'a'.repeat(CHAT_ID_MAX_LENGTH + 1),
+      }).success,
+    ).toBe(false);
+    expect(
+      byName('MessageSendTemplate').inputSchema.safeParse({
+        sessionId: 's1',
+        chatId: '628123@c.us',
+        templateName: 'a'.repeat(NAME_MAX_LENGTH + 1),
+      }).success,
+    ).toBe(false);
   });
 });
 

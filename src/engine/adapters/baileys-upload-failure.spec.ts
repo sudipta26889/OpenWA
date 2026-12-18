@@ -28,7 +28,13 @@ describe('a Baileys send whose media upload fails', () => {
     sendMessage: jest.Mock;
   };
 
-  const png = { data: Buffer.from('png'), mimetype: 'image/png' };
+  const png = {
+    data: Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+    mimetype: 'image/png',
+  };
   const pdf = { data: Buffer.from('pdf'), mimetype: 'application/pdf', filename: 'a.pdf' };
   const recipients = { recipients: ['628111@c.us'] };
 
@@ -201,7 +207,8 @@ describe('a Baileys send whose media upload fails', () => {
       sock.sendMessage.mockImplementation(async (_jid: string, _content: unknown, options?: SendOptions) => {
         await upload(sock, options);
         current = null;
-        throw new Boom('Connection Closed', { statusCode: 428 });
+        // A write the WebSocket itself failed may have left; a 428 refusal would prove it never did.
+        throw new Error('WebSocket is not open: readyState 2 (CLOSING)');
       });
 
       const error = await failureOf(messaging.sendImageMessage('628123456789@c.us', png));

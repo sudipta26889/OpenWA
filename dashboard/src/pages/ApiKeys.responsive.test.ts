@@ -17,6 +17,19 @@ test('a long key name wraps inside its card on a phone', () => {
   assert.equal(decl(card[0].body, 'overflow-wrap'), 'anywhere');
 });
 
+// The expiry field and Remove expiry sat in a row that never wrapped, so in a phone-width key dialog, and in Indonesian
+// even on a desktop, the button ran past the dialog's edge and its label was cut off.
+test('the expiry row wraps rather than pushing Remove expiry out of the key dialog', () => {
+  const row = rules.filter(r => r.media === '' && r.selectors.includes('.api-keys-page .key-expiry-row'));
+  assert.equal(row.length, 1, 'expected one rule for the expiry row');
+  assert.equal(decl(row[0].body, 'flex-wrap'), 'wrap');
+  // The dialog gives every input width: 100%, which as the flex basis would put Remove expiry on a line of its own
+  // even where both fit.
+  const input = rules.filter(r => r.media === '' && r.selectors.includes('.api-keys-page .key-expiry-row input'));
+  assert.equal(input.length, 1, 'expected one rule for the expiry field');
+  assert.equal(decl(input[0].body, 'width'), 'auto');
+});
+
 // Every cell keeps its text on one line, so the table needs from about 1180px of window beside the 260px sidebar (two
 // plain keys, in Arabic) to about 1450px (a key with IP, chat and expiry limits, in German), and the cards start only
 // at 768px. Over that range the row actions (edit, revoke, delete) were the cell that ran out of the scroll container,
@@ -39,15 +52,68 @@ test('the row actions stay in reach at the inline end of a table wider than its 
   assert.equal(decl(pinned[0].body, 'inset-inline-end'), '0');
 });
 
-// What the pin covers at rest is as wide as the table is over its container, and every column's cell padding is part of
-// that width: at 1.5rem the table needed 128px more of window than at 1rem, and the pin covered the Last
-// used column on a 1440px window. The phone cards set their own padding.
-test('the table cells take 1rem of inline padding, so the pin has little to cover on a laptop window', () => {
+// At 1440px desktop width (container clientWidth 1114px beside the 260px sidebar), all eight columns must fit
+// inside the container with zero horizontal overflow so sticky Actions never covers Status or Last Used.
+test('desktop table uses fixed layout and compact padding so all columns fit inside 1114px at 1440px', () => {
   for (const selector of [`${TABLE} thead tr.table-row.header th`, `${TABLE} tbody tr.table-row td`]) {
     const own = rules.filter(r => r.media === '' && r.selectors.includes(selector));
     assert.equal(own.length, 1, `expected one rule for ${selector}`);
-    assert.equal(decl(own[0].body, 'padding'), '1.125rem 1rem');
+    assert.equal(decl(own[0].body, 'padding'), '0.875rem 0.625rem');
   }
+  const fixedTable = rules.find(
+    r => r.media === TABLE_LAYOUT && r.selectors.includes(TABLE) && decl(r.body, 'table-layout') === 'fixed',
+  );
+  assert.ok(fixedTable, 'expected desktop table-layout: fixed rule');
+  const minWidthMatch = decl(fixedTable.body, 'min-width')?.match(/^(\d+)px$/);
+  assert.ok(minWidthMatch, 'expected explicit px min-width on desktop table');
+  assert.ok(
+    Number(minWidthMatch[1]) <= 1114,
+    `desktop table min-width (${minWidthMatch[1]}px) exceeds 1114px container width at 1440px viewport`,
+  );
+
+  // Sum explicit pixel column widths + percentage columns at 1114px and ensure the remaining Restrictions column
+  // still keeps comfortable room (>= 150px) so no column overflows or gets covered by sticky Actions.
+  const CONTAINER_1440 = 1114;
+  let fixedPx = 0;
+  let pctSum = 0;
+  for (const col of ['name', 'key', 'role', 'sessions', 'isActive', 'lastUsed', 'actions']) {
+    const rule = rules.find(r => r.media === TABLE_LAYOUT && r.selectors.includes(`${TABLE} th.col-${col}`));
+    assert.ok(rule, `expected desktop width rule for th.col-${col}`);
+    const w = decl(rule.body, 'width') ?? '';
+    if (w.endsWith('px')) fixedPx += Number(w.slice(0, -2));
+    else if (w.endsWith('%')) pctSum += Number(w.slice(0, -1));
+    else assert.fail(`unexpected width unit for th.col-${col}: ${w}`);
+  }
+  const remainingForRestrictions = CONTAINER_1440 - fixedPx - (CONTAINER_1440 * pctSum) / 100;
+  assert.ok(
+    remainingForRestrictions >= 150,
+    `remaining width for restrictions column (${remainingForRestrictions.toFixed(1)}px) is too narrow at 1440px`,
+  );
+
+  for (const sel of [
+    '.api-keys-page .name-cell',
+    '.api-keys-page .sessions-cell',
+    '.api-keys-page .restriction-badge',
+    '.api-keys-page .key-cell code',
+    '.api-keys-page .permission-badge',
+    '.api-keys-page .status-badge',
+    '.api-keys-page .last-used',
+  ]) {
+    const own = rules.find(r => r.media === '' && r.selectors.includes(sel));
+    assert.ok(own, `expected base rule for ${sel}`);
+    assert.equal(decl(own.body, 'max-width'), '100%', `${sel} must bound max-width to its column`);
+    assert.equal(decl(own.body, 'overflow'), 'hidden', `${sel} must clip overflowing localized text`);
+    assert.equal(decl(own.body, 'text-overflow'), 'ellipsis', `${sel} must ellipsize rather than push column width`);
+  }
+
+  const headerRule = rules.find(r => r.media === '' && r.selectors.includes(`${TABLE} thead tr.table-row.header th`));
+  assert.ok(headerRule, 'expected header cell rule');
+  assert.equal(decl(headerRule.body, 'overflow'), 'hidden', 'header cells must clip long localized headings');
+  assert.equal(
+    decl(headerRule.body, 'text-overflow'),
+    'ellipsis',
+    'header cells must ellipsize long localized headings',
+  );
 });
 
 test('the phone cards leave their action row where it is', () => {

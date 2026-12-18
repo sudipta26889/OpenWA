@@ -15,6 +15,7 @@ import { InjectDataSource } from '@nestjs/typeorm';
 import { createLogger } from '../../common/services/logger.service';
 import { ShutdownService } from '../../common/services/shutdown.service';
 import { isMissingTableError } from '../../common/utils/db-errors';
+import { resolveNonNegativeIntEnv } from '../../common/utils/env-int';
 import { closeSessionWrites } from '../../common/utils/session-write-scope';
 import {
   awaitNoOpenTransaction,
@@ -31,6 +32,7 @@ import { ChatStateStoreService } from '../../engine/adapters/baileys-chat-state-
 import { BaileysMessageStoreService } from '../../engine/adapters/baileys-message-store.service';
 import { SessionOwnershipService } from '../session/session-ownership.service';
 import { ScopeBindingService } from '../integration/scope-binding.service';
+import { PluginInstanceService } from '../integration/plugin-instance.service';
 import { AutomationRulesService } from '../automation/automation-rules.service';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
 import type { PluginConfigSchema } from '../../core/plugins/plugin.interfaces';
@@ -38,10 +40,13 @@ import { ReKeyChatStatesBySessionId1786500000000 } from '../../database/migratio
 import { ScrubRevokedMessageContent1786900000000 } from '../../database/migrations/1786900000000-ScrubRevokedMessageContent';
 import { ScrubNonPhoneLidMappings1786950000000 } from '../../database/migrations/1786950000000-ScrubNonPhoneLidMappings';
 import { BackfillLegacyMessageTypes1791300000000 } from '../../database/migrations/1791300000000-BackfillLegacyMessageTypes';
+import { holdRestoreLock, sessionsBeingDeleted } from '../../database/postgres-restore-lock';
 import { Session as SessionEntity, SessionStatus } from '../session/entities/session.entity';
 import { In } from 'typeorm';
 import type { BetterSqlite3DataSourceOptions } from 'typeorm/driver/better-sqlite3/BetterSqlite3DataSourceOptions';
 import { checkpointOffThread } from '../../database/sqlite-checkpoint';
+import { warmOffThread } from '../../database/off-thread-reads';
+import { cutRunsByBytes } from '../../common/utils/batched-prune';
 import { DateUtils } from 'typeorm/util/DateUtils';
 import type { MigrationTables, PluginInstanceRow, TableCounts } from './migration-tables.types';
 import { EXPORT_TABLES, EXPORT_TABLE_EXCLUSIONS, type AnyExportTable, type ExportReadContext } from './export-tables';
@@ -49,8 +54,10 @@ import { TABLE_IMPORTERS, deduplicateArchivedWebhookFailures, isRedactedPluginSe
 import { openExportSnapshot, sweepExportSnapshotCopies, type ExportSnapshot } from './export-snapshot';
 
 /**
- * The ownership quartet SessionOwnershipService maintains: which process holds a session's engine and
- * until when. Cluster RUNTIME state — it belongs to the machines currently running, never to a backup.
+ * Cluster runtime state on `sessions`: the active ownership quartet maintained by
+ * SessionOwnershipService plus per-node credential affinity (`pairedNodeId`/`pairedNodeUrl`/
+ * `pairedCredential`/`pairedCredentialAt`). It belongs to the machines currently running, never to
+ * a backup payload.
  */
 export interface SessionOwnershipRow {
   id: string;
@@ -58,19 +65,52 @@ export interface SessionOwnershipRow {
   claimedAt: unknown;
   leaseExpiresAt: unknown;
   nodeUrl: string | null;
+  pairedNodeId?: string | null;
+  pairedNodeUrl?: string | null;
+  pairedCredential?: string | null;
+  pairedCredentialAt?: unknown;
 }
 
 /**
- * Read the live claims through the caller's queryRunner, so the read sits inside the import's own
- * transaction. The columns are PROBED rather than SELECTed-and-caught: on PostgreSQL any failed
- * statement aborts the surrounding transaction (25P02), so catching a missing-column error would
- * still poison every statement after it — including the DELETE this read precedes. Absent columns
- * mean a database whose ownership migration was rolled back; there is simply nothing to carry.
+ * Read live ownership claims and paired-node affinity through the caller's queryRunner, so the read
+ * sits inside the import's own transaction. Each column is PROBED rather than SELECTed-and-caught:
+ * on PostgreSQL any failed statement aborts the surrounding transaction (25P02), so catching a
+ * missing-column error would still poison every statement after it, including the DELETE this read
+ * precedes. Absent columns mean a database whose migration was rolled back; there is nothing to carry.
  */
 async function readSessionOwnership(queryRunner: QueryRunner): Promise<SessionOwnershipRow[] | null> {
-  if (!(await queryRunner.hasColumn('sessions', 'nodeId'))) return null;
+  const hasNodeId = await queryRunner.hasColumn('sessions', 'nodeId');
+  const hasPairedNodeId = await queryRunner.hasColumn('sessions', 'pairedNodeId');
+  const hasPairedNodeUrl = await queryRunner.hasColumn('sessions', 'pairedNodeUrl');
+  const hasPairedCredential = await queryRunner.hasColumn('sessions', 'pairedCredential');
+  const hasPairedCredentialAt = await queryRunner.hasColumn('sessions', 'pairedCredentialAt');
+  if (!hasNodeId && !hasPairedNodeId && !hasPairedNodeUrl && !hasPairedCredential && !hasPairedCredentialAt) {
+    return null;
+  }
+  const columns = ['id'];
+  const predicates: string[] = [];
+  if (hasNodeId) {
+    columns.push('"nodeId"', '"claimedAt"', '"leaseExpiresAt"', '"nodeUrl"');
+    predicates.push('"nodeId" IS NOT NULL');
+  }
+  if (hasPairedNodeId) {
+    columns.push('"pairedNodeId"');
+    predicates.push('"pairedNodeId" IS NOT NULL');
+  }
+  if (hasPairedNodeUrl) {
+    columns.push('"pairedNodeUrl"');
+    predicates.push('"pairedNodeUrl" IS NOT NULL');
+  }
+  if (hasPairedCredential) {
+    columns.push('"pairedCredential"');
+    predicates.push('"pairedCredential" IS NOT NULL');
+  }
+  if (hasPairedCredentialAt) {
+    columns.push('"pairedCredentialAt"');
+    predicates.push('"pairedCredentialAt" IS NOT NULL');
+  }
   return (await queryRunner.query(
-    'SELECT id, "nodeId", "claimedAt", "leaseExpiresAt", "nodeUrl" FROM sessions WHERE "nodeId" IS NOT NULL',
+    `SELECT ${columns.join(', ')} FROM sessions WHERE ${predicates.join(' OR ')}`,
   )) as SessionOwnershipRow[];
 }
 
@@ -133,10 +173,33 @@ export async function restoreSessionOwnership(
 ): Promise<void> {
   if (!preserved?.length) return;
   for (const row of preserved) {
-    await insert(
-      'UPDATE sessions SET "nodeId" = $1, "claimedAt" = $2, "leaseExpiresAt" = $3, "nodeUrl" = $4 WHERE id = $5',
-      [row.nodeId, row.claimedAt, carryLease(row.leaseExpiresAt, readAt, now), row.nodeUrl, row.id],
-    );
+    const sets: string[] = [];
+    const params: unknown[] = [];
+    const push = (column: string, value: unknown): void => {
+      params.push(value);
+      sets.push(`"${column}" = $${params.length}`);
+    };
+    if ('nodeId' in row) {
+      push('nodeId', row.nodeId);
+      push('claimedAt', row.claimedAt);
+      push('leaseExpiresAt', carryLease(row.leaseExpiresAt, readAt, now));
+      push('nodeUrl', row.nodeUrl);
+    }
+    if ('pairedNodeId' in row && row.pairedNodeId !== undefined) {
+      push('pairedNodeId', row.pairedNodeId);
+    }
+    if ('pairedNodeUrl' in row && row.pairedNodeUrl !== undefined) {
+      push('pairedNodeUrl', row.pairedNodeUrl);
+    }
+    if ('pairedCredential' in row && row.pairedCredential !== undefined) {
+      push('pairedCredential', row.pairedCredential);
+    }
+    if ('pairedCredentialAt' in row && row.pairedCredentialAt !== undefined) {
+      push('pairedCredentialAt', row.pairedCredentialAt);
+    }
+    if (sets.length === 0) continue;
+    params.push(row.id);
+    await insert(`UPDATE sessions SET ${sets.join(', ')} WHERE id = $${params.length}`, params);
   }
 }
 
@@ -188,9 +251,11 @@ export function toSqliteDatetime(value: unknown): unknown {
  */
 const DEFAULT_EXPORT_INLINE_MEDIA_BUDGET_BYTES = 8 * 1024 * 1024;
 
-function exportInlineMediaBudgetBytes(): number {
-  const parsed = Number.parseInt(process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES ?? '', 10);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_EXPORT_INLINE_MEDIA_BUDGET_BYTES;
+export function exportInlineMediaBudgetBytes(): number {
+  return resolveNonNegativeIntEnv(
+    process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES,
+    DEFAULT_EXPORT_INLINE_MEDIA_BUDGET_BYTES,
+  );
 }
 
 /**
@@ -218,6 +283,36 @@ const EXPORT_KEY_WINDOW = 100_000;
  * gigabyte, which a million text messages reach.
  */
 const EXPORT_WRITE_CHUNK_CHARS = 64 * 1024;
+
+/** How long the export may take over its next piece before a space is handed on in its place. */
+const EXPORT_KEEPALIVE_MS = 20_000;
+
+/**
+ * `pieces`, with a space handed on each time the next one takes EXPORT_KEEPALIVE_MS. On a slow disk, spending the
+ * media budget of a large history, or copying it, takes minutes before the first row, and a proxy or a browser
+ * waiting for bytes gives up. Every piece ends between two tokens of the document, where JSON allows whitespace.
+ */
+async function* keptAlive(pieces: AsyncGenerator<string, void, undefined>): AsyncGenerator<string, void, undefined> {
+  let pending: Promise<IteratorResult<string, void>> | undefined;
+  try {
+    for (;;) {
+      pending ??= pieces.next();
+      let timer: NodeJS.Timeout | undefined;
+      const quiet = new Promise<undefined>(resolve => (timer = setTimeout(resolve, EXPORT_KEEPALIVE_MS, undefined)));
+      const step = await Promise.race([pending, quiet]).finally(() => clearTimeout(timer));
+      if (!step) {
+        yield ' ';
+        continue;
+      }
+      pending = undefined;
+      if (step.done) return;
+      yield step.value;
+    }
+  } finally {
+    // A return while a read is still under way waits for it, as the read would have been waited for anyway.
+    await pieces.return();
+  }
+}
 
 /** What a key read returns for a row of an inline-media table, beside its recency column. */
 interface InlineMediaKey {
@@ -385,7 +480,46 @@ const RESTORE_CHUNK_ROWS = 500;
  */
 const RESTORE_TURNS_PER_CHUNK = 32;
 
+/** The column of each table a restore clears that keeps its data inline, whose bytes bound the statements that clear it. */
+const PAYLOAD_COLUMNS: Record<string, string | undefined> = {
+  messages: 'metadata',
+  message_batches: 'messages',
+  webhook_delivery_failures: 'payload',
+  webhook_outbox_events: 'payload',
+  integration_delivery_failures: 'payload',
+  ingress_events: 'payload',
+};
+
 const EMPTY_ARCHIVE_WARNING = 'Backup contained no rows to restore; refused to replace existing data. Check the file.';
+
+/** Closes the message of a restore refused after it stopped orphan engines, with what that leaves behind. */
+const engineNote = ({
+  stoppedOrphanEngines = [],
+  failedOrphanEngines = [],
+  notices = [],
+}: Partial<InfraImportDataResult>): string =>
+  (stoppedOrphanEngines.length ? ` The engines stopped for it stay stopped: ${stoppedOrphanEngines.join(', ')}.` : '') +
+  (failedOrphanEngines.length
+    ? ` Teardown failed for ${failedOrphanEngines.join(', ')}: restart the gateway to end those engines.`
+    : '') +
+  notices.map(notice => ` ${notice}`).join('');
+
+/** The 409 of a PostgreSQL restore that gave way to session deletes, with the engines it had stopped by then. */
+const gaveWayToDeletes = (reason: string, after: Partial<InfraImportDataResult> = {}): ConflictException =>
+  new ConflictException({
+    statusCode: 409,
+    error: 'Conflict',
+    message: `The restore was not run: ${reason}. Retry it once that has ended.${engineNote(after)}`,
+    code: 'IMPORT_SESSION_DELETE_RUNNING',
+    ...after,
+  });
+
+/** What an operator checks on a plugin whose bindings a restore could not bring in line with its restored instances. */
+const PLUGIN_BINDING_CHECK =
+  `check each plugin's active sessions ` +
+  `and per-session config against its restored instances (GET /api/plugins/:id; PUT /api/plugins/:id/sessions, ` +
+  `and PUT /api/plugins/:id/config/:sessionId with {"config": {}} to clear a session's config), ` +
+  `and its base config for a secret a dropped session-wide instance left behind (PUT /api/plugins/:id/config).`;
 
 /** Result of POST /infra/import-data; InfraImportDataResponseDto is the published contract. */
 export interface InfraImportDataResult {
@@ -399,7 +533,7 @@ export interface InfraImportDataResult {
   notices: string[];
   /**
    * True when an engine may still be writing into the restored tables, from any of three causes:
-   * orphans deliberately left running (`force`), a `stopOrphans` teardown that failed, or sessions
+   * orphans deliberately left running (`force`), an orphan teardown that failed, or sessions
    * held by another node, which this request has no channel to stop. Restart to reconcile those.
    * Also true when the post-commit plugin binding re-sync failed; a restart does not repair that
    * one, so its notice names the manual check instead.
@@ -407,7 +541,10 @@ export interface InfraImportDataResult {
   restartRequired: boolean;
   /** Session ids with a running engine that the restored data no longer contains. */
   orphanedEngines: string[];
-  /** Orphan engines stopped inside this request (only populated when stopOrphans=true was passed). */
+  /**
+   * Orphan engines stopped inside this request (stopped by `stopOrphans` before the replace, or
+   * after the commit for a session started while the restore ran).
+   */
   stoppedOrphanEngines: string[];
   /** Orphan engines whose teardown threw or timed out (Map reconciled regardless; investigate). */
   failedOrphanEngines: string[];
@@ -563,10 +700,11 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
   /**
    * The export as the pieces of one JSON document, in order: the text of an InfraExportDataResult,
    * written without ever holding the document or a table whole. Every row is read from one fixed
-   * state of the database. The first piece comes only after every refusal and the spending of the
-   * inline media budget, so until then a failure is an ordinary rejection. The export counts as
-   * running until the pieces are read to the end or the generator is returned; `signal` ends it
-   * while it is reading, where a return would wait.
+   * state of the database. Every refusal comes before the first piece, and so does a failure of the
+   * reading done before the first row, unless that reading takes EXPORT_KEEPALIVE_MS: then a space
+   * is handed on to keep the response going (see keptAlive), and a later failure cuts it short. The
+   * export counts as running until the pieces are read to the end or the generator is returned;
+   * `signal` ends it while it is reading, where a return would wait.
    */
   async *exportData(options?: {
     includePluginSecrets?: boolean;
@@ -591,7 +729,7 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
     }
     this.exportInFlight = true;
     try {
-      yield* this.runExport(options?.includePluginSecrets === true, options?.signal);
+      yield* keptAlive(this.runExport(options?.includePluginSecrets === true, options?.signal));
     } finally {
       this.exportInFlight = false;
     }
@@ -625,18 +763,22 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
     let complete = false;
 
     // What the Baileys stores hide of an unlinked account's rows is fixed with the snapshot: a kept clear that lands
-    // during the download deletes them from the live tables only, and lifts the hiding. Asked on both sides of the
-    // open, since a WAL reader takes its snapshot within the call, and a copy or a PostgreSQL one only by its end.
-    const hiddenAtCall = this.unlinkedRowHider();
+    // during the download deletes them from the live tables only, and lifts the hiding. The snapshot is taken at some
+    // point of the open, so every clear kept until it is open counts.
+    const watchedRows = this.watchUnlinkedRows();
+    let hidden: UnlinkedRowHider;
     // Held as soon as it opens, so a stop waiting for the open finds it to close.
     const opening = openExportSnapshot(
       this.dataDataSource,
       signal ? AbortSignal.any([this.stopping.signal, signal]) : this.stopping.signal,
     ).then(opened => (this.openSnapshot = opened));
     this.openingSnapshot = opening;
-    const snapshot = await opening;
-    const hiddenAtOpen = this.unlinkedRowHider();
-    const hidden: UnlinkedRowHider = (table, row) => hiddenAtCall(table, row) || hiddenAtOpen(table, row);
+    let snapshot: ExportSnapshot;
+    try {
+      snapshot = await opening;
+    } finally {
+      hidden = watchedRows();
+    }
     try {
       try {
         // A PostgreSQL open does not watch the stop: one that ends after it sends nothing.
@@ -733,13 +875,11 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
     for (const [index, entry] of EXPORT_TABLES.entries()) {
       unsent += `${index === 0 ? '' : ','}${JSON.stringify(entry.key)}:[`;
       const plan = plans.get(entry);
-      const batches = !entry.inlineMedia
-        ? await open(
-            entry,
-            `SELECT ${entry.columns?.map(column => `"${column}"`).join(', ') ?? '*'} FROM ${entry.table}`,
-            EXPORT_READ_BATCH_ROWS,
-          )
-        : plan &&
+      const orderClause = entry.orderBy?.length
+        ? ` ORDER BY ${entry.orderBy.map(column => `"${column}"`).join(', ')}`
+        : '';
+      const batches = entry.inlineMedia
+        ? plan &&
           this.readInlineMediaRows(
             snapshot,
             entry,
@@ -747,7 +887,14 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
             plan,
             inlineMediaBudget.bytes,
             summary.omittedInlineMedia,
-          );
+          )
+        : entry.chunkByPayloadColumn
+          ? this.readPayloadBoundedRows(snapshot, entry, entry.chunkByPayloadColumn, open, inlineMediaBudget.bytes)
+          : await open(
+              entry,
+              `SELECT ${entry.columns?.map(column => `"${column}"`).join(', ') ?? '*'} FROM ${entry.table}${orderClause}`,
+              EXPORT_READ_BATCH_ROWS,
+            );
       summary.counts[entry.key] = 0;
       for await (const rows of batches ?? []) {
         signal?.throwIfAborted();
@@ -770,14 +917,20 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
 
   /**
    * The rows an unlinked account left in the Baileys stores while its kept clear waits are hidden from every read, and
-   * from a backup too: restored, they would hand that account's messages and chat flags to the next one. Judged by the
-   * clears kept when this is called.
+   * from a backup too: restored, they would hand that account's messages and chat flags to the next one. Judged by
+   * every clear kept from this call until the returned function is called.
    */
-  private unlinkedRowHider(): UnlinkedRowHider {
-    const messages = this.baileysMessageStore?.rawRowHider();
-    const chats = this.chatStateStore?.rawRowHider();
-    return (table, row) =>
-      table === 'baileys_stored_messages' ? messages?.(row) === true : table === 'chat_states' && chats?.(row) === true;
+  private watchUnlinkedRows(): () => UnlinkedRowHider {
+    const watchedMessages = this.baileysMessageStore?.watchRawRowHider();
+    const watchedChats = this.chatStateStore?.watchRawRowHider();
+    return () => {
+      const messages = watchedMessages?.();
+      const chats = watchedChats?.();
+      return (table, row) =>
+        table === 'baileys_stored_messages'
+          ? messages?.(row) === true
+          : table === 'chat_states' && chats?.(row) === true;
+    };
   }
 
   /**
@@ -913,6 +1066,41 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
     }
   }
 
+  /**
+   * Read a table whose rows may carry large payloads in byte-bounded chunks, preserving every
+   * payload intact: scans ids and `OCTET_LENGTH(payloadColumn)` first, then fetches full rows
+   * via `readRowsById` in chunks capped by `chunkKeys`.
+   */
+  private async *readPayloadBoundedRows(
+    snapshot: ExportSnapshot,
+    entry: AnyExportTable,
+    payloadColumn: string,
+    open: OpenTable,
+    budgetBytes: number,
+  ): AsyncGenerator<unknown[], void, undefined> {
+    const orderClause = entry.orderBy?.length
+      ? ` ORDER BY ${entry.orderBy.map(column => `"${column}"`).join(', ')}`
+      : '';
+    const keys = await open(
+      entry,
+      `SELECT id, OCTET_LENGTH("${payloadColumn}") AS "payloadBytes" FROM ${entry.table}${orderClause}`,
+      EXPORT_KEY_BATCH_ROWS,
+    );
+    if (!keys) return;
+    const chunkLimit = Math.max(budgetBytes, EXPORT_READ_CHUNK_MIN_BYTES);
+    for await (const batch of keys) {
+      for (const ids of chunkKeys(batch as InlineMediaKey[], chunkLimit)) {
+        const byId = await this.readRowsById(snapshot, entry, ids);
+        const rows: unknown[] = [];
+        for (const id of ids) {
+          const row = byId.get(id);
+          if (row) rows.push(row);
+        }
+        yield rows;
+      }
+    }
+  }
+
   /** One chunk of full rows by id. */
   private async readRowsById(
     snapshot: ExportSnapshot,
@@ -920,8 +1108,9 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
     ids: unknown[],
   ): Promise<Map<unknown, unknown>> {
     if (ids.length === 0) return new Map();
+    const selectList = entry.columns?.map(column => `"${column}"`).join(', ') ?? '*';
     const rows = await snapshot.query<Array<{ id: unknown }>>(
-      `SELECT * FROM ${entry.table} WHERE id IN (${ids.map((_, i) => snapshot.placeholder(i + 1)).join(', ')})`,
+      `SELECT ${selectList} FROM ${entry.table} WHERE id IN (${ids.map((_, i) => snapshot.placeholder(i + 1)).join(', ')})`,
       ids,
     );
     return new Map(rows.map(row => [row.id, row]));
@@ -953,9 +1142,20 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
       });
     }
     this.importInFlight = true;
+    let releaseInstanceChanges: (() => void) | undefined;
+    let releaseSanitization: (() => void) | undefined;
     try {
-      return await this.runImport(data);
+      // Integration instance changes wait for the whole restore and its rebinding: one checks the calling key's
+      // sessions against an instance row the restore may replace before the change writes it.
+      releaseInstanceChanges = await this.moduleRef?.get(ScopeBindingService, { strict: false })?.holdChanges();
+      // A base host redirect's secret strip writes back by id the instance rows it read, which the restore replaces:
+      // one under way finishes first, while it may still need the database, and one sent from here on, before the
+      // restore begins included, waits for the restore to end. After the instance changes, whose own strips they wait for.
+      releaseSanitization = await this.moduleRef?.get(PluginInstanceService, { strict: false })?.holdSanitization();
+      return await this.runImport(data, () => releaseSanitization?.());
     } finally {
+      releaseSanitization?.();
+      releaseInstanceChanges?.();
       this.importInFlight = false;
     }
   }
@@ -986,6 +1186,16 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
     }).initialize();
   }
 
+  /** Refuse a restore of a PostgreSQL database while a session is being deleted (see postgres-restore-lock). */
+  private async refuseWhileDeleting(
+    query: (sql: string, parameters: unknown[]) => Promise<unknown>,
+    after?: Partial<InfraImportDataResult>,
+  ): Promise<void> {
+    const deleting = await sessionsBeingDeleted(query);
+    if (deleting.length === 0) return;
+    throw gaveWayToDeletes(`${deleting.length} session(s) are being deleted (${deleting.join(', ')})`, after);
+  }
+
   private async checkpointRestore(): Promise<void> {
     await checkpointOffThread(String(this.dataDataSource.options.database)).catch((error: unknown) =>
       this.logger.warn('Could not checkpoint the restored data off the main thread', { error: String(error) }),
@@ -993,11 +1203,14 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
   }
 
   /** The replace-all restore itself. Only ever entered through importData's single-flight guard. */
-  private async runImport(data: {
-    tables: Partial<MigrationTables>;
-    force?: boolean;
-    stopOrphans?: boolean;
-  }): Promise<InfraImportDataResult> {
+  private async runImport(
+    data: {
+      tables: Partial<MigrationTables>;
+      force?: boolean;
+      stopOrphans?: boolean;
+    },
+    releaseSanitization: () => void,
+  ): Promise<InfraImportDataResult> {
     const warnings: string[] = [];
 
     // Runtime reconciliation, part 1 (pre-flight): the replace below DELETES every session not in the
@@ -1054,6 +1267,11 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
       };
     }
 
+    // Refused before any engine is stopped; asked again under the restore lock below.
+    if (this.dataDataSource.options.type === 'postgres') {
+      await this.refuseWhileDeleting((sql, parameters) => this.dataDataSource.query(sql, parameters));
+    }
+
     const importedSessionIds = new Set((data.tables.sessions ?? []).map(s => s.id));
     const orphanedEngines = (this.sessionService?.getActiveSessionIds() ?? []).filter(
       id => !importedSessionIds.has(id),
@@ -1061,6 +1279,9 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
 
     let stoppedOrphanEngines: string[] = [];
     let failedOrphanEngines: string[] = [];
+    let cancelledOrphanEngines: string[] = [];
+    // The notice of the starts and relaunches a stop cancelled, which a refused restore leaves cancelled.
+    let cancelled: string[] = [];
     let restartRequired = false;
 
     // notices collect non-fatal operator-facing messages (orphan-engine reconciliation details) that
@@ -1082,13 +1303,20 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
       );
     }
 
-    if (orphanedEngines.length > 0 && data.stopOrphans && this.sessionService) {
-      // Stop the orphans inside this request, BEFORE the transaction opens. Two 10s deadlines per
-      // engine (destroy, then forceDestroy), run in parallel, bound the worst case (a stuck Chromium
-      // cannot wedge the import); the engines are reconciled from the Map regardless of teardown outcome.
-      const result = await this.sessionService.stopOrphanEngines(orphanedEngines);
-      stoppedOrphanEngines = result.stopped;
-      failedOrphanEngines = result.failed;
+    const stopAndRecordOrphans = async (
+      ids: string[],
+    ): Promise<{ stopped: string[]; notRunning: string[]; failed: string[] }> => {
+      if (!this.sessionService || ids.length === 0) {
+        return { stopped: [], notRunning: [], failed: [] };
+      }
+      const result = await this.sessionService.stopOrphanEngines(ids);
+      for (const id of ids) {
+        if (!orphanedEngines.includes(id)) orphanedEngines.push(id);
+      }
+      stoppedOrphanEngines = [
+        ...new Set([...stoppedOrphanEngines.filter(id => !result.failed.includes(id)), ...result.stopped]),
+      ];
+      failedOrphanEngines = [...new Set([...failedOrphanEngines, ...result.failed])];
       // The teardown cannot be rolled back, and the import's own audit row is written only for a committed
       // restore, so each stopped session is recorded here: a refused or failed restore would leave no trace.
       for (const sessionId of result.stopped) {
@@ -1097,25 +1325,35 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
           metadata: { via: 'infra_import_data' },
         });
       }
-      if (failedOrphanEngines.length > 0) {
+      if (result.failed.length > 0) {
         // Teardown failed for at least one orphan. The Map entry is removed regardless (see
         // stopOrphanEngines), so the engine no longer holds a concurrency slot — but its underlying
         // Chromium/socket may still be alive and writing into restored tables. Surface the ids and
         // flag restartRequired so the operator does not read a clean response as "engines stopped".
         restartRequired = true;
         notices.push(
-          `Teardown failed for ${failedOrphanEngines.length} orphan engine(s): ${failedOrphanEngines.join(', ')} ` +
+          `Teardown failed for ${result.failed.length} orphan engine(s): ${result.failed.join(', ')} ` +
             `(removed from the engine registry; a process restart guarantees cleanup).`,
         );
       }
+      return result;
+    };
+
+    if (orphanedEngines.length > 0 && data.stopOrphans && this.sessionService) {
+      // Stop the orphans inside this request, BEFORE the transaction opens. Two 10s deadlines per
+      // engine (destroy, then forceDestroy), run in parallel, bound the worst case (a stuck Chromium
+      // cannot wedge the import); the engines are reconciled from the Map regardless of teardown outcome.
+      const result = await stopAndRecordOrphans(orphanedEngines);
+      cancelledOrphanEngines = result.notRunning;
       // Sessions with no engine yet are reported in notRunning: one still initializing aborts its start()
       // on the stop mark, and one waiting to relaunch after a failed reconnect had its relaunch cancelled.
       // Neither is counted as stopped here.
       if (result.notRunning.length > 0) {
-        notices.push(
+        cancelled = [
           `${result.notRunning.length} orphan session(s) had no live engine yet (initializing or waiting to ` +
             `reconnect): ${result.notRunning.join(', ')}; they will not start.`,
-        );
+        ];
+        notices.push(...cancelled);
       }
     } else if (orphanedEngines.length > 0 && !data.force) {
       // Carries a code like the other two refusals, and for a stronger reason: this is the ONLY 409
@@ -1156,6 +1394,8 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
       stoppedOrphanEngines,
       failedOrphanEngines,
     };
+    // A refusal carries, of the notices, only the one about what it leaves behind.
+    const engineStateAfterRefusal = { ...engineStateAfterRollback, notices: cancelled };
 
     // Silence the ownership heartbeat's loss detection for the whole transaction — but ONLY where the
     // hazard exists. On SQLite every query runner shares one connection, so a heartbeat tick executes
@@ -1208,6 +1448,8 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
           );
         hold?.release();
         endRestoring();
+        // Ahead of the plugin rebinding, which waits for the strips held meanwhile to finish on the restored rows.
+        releaseSanitization();
       };
 
       // Refuse BEFORE a single row is deleted, not after. On better-sqlite3 every query runner is a
@@ -1231,8 +1473,9 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
           error: 'Conflict',
           message:
             'Another database transaction is in progress on this connection, so a restore could not be ' +
-            'made durable. Retry with no other data operation in flight.',
+            `made durable. Retry with no other data operation in flight.${engineNote(engineStateAfterRefusal)}`,
           code: 'IMPORT_NESTED_TRANSACTION',
+          ...engineStateAfterRefusal,
         });
       const refuseNestedTransaction = (): void => {
         if (sharedRunner.isTransactionActive) throw nestedTransaction();
@@ -1296,6 +1539,23 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
             );
             await queryRunner.query('SET LOCAL statement_timeout = 0');
             await queryRunner.query(`SET LOCAL lock_timeout = ${lockWaitMs}`);
+            // Held alone to the commit, so a session delete begun from here on is refused; one already claimed and
+            // recorded makes the restore refuse instead, before it removes anything (see postgres-restore-lock).
+            const query = (sql: string, parameters: unknown[]): Promise<unknown> => queryRunner.query(sql, parameters);
+            await holdRestoreLock(query, this.dataDataSource.options).catch((error: unknown) => {
+              // 55P03: the lock wait ran out while a delete, a takeover or another restore still held it.
+              if ((error as { driverError?: { code?: string } }).driverError?.code !== '55P03') throw error;
+              throw gaveWayToDeletes(
+                'a session delete, a takeover or another restore held the database past the lock wait',
+                engineStateAfterRefusal,
+              );
+            });
+            await this.refuseWhileDeleting(query, engineStateAfterRefusal);
+            // Locked before a row of it is cleared, so a send storing a chat spelling waits here holding nothing. Any
+            // later, it would wait for a row or a session this restore deletes while the restore came to wait for it.
+            if (await queryRunner.hasTable('pacing_chat_spellings')) {
+              await queryRunner.query('LOCK TABLE pacing_chat_spellings IN SHARE ROW EXCLUSIVE MODE');
+            }
           }
           // Clear existing data (in correct order due to foreign keys). templates,
           // baileys_stored_messages, and automation_rules FK sessions ON DELETE CASCADE, so the
@@ -1328,10 +1588,27 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
               await queryRunner.query(`DELETE FROM ${table}${where}`);
               return;
             }
-            const chunk = `SELECT rowid FROM ${table}${where} LIMIT ${RESTORE_CHUNK_ROWS}`;
-            const deleteChunk = `DELETE FROM ${table} WHERE rowid IN (${chunk})`;
-            while ((await queryRunner.query(deleteChunk, [], true)).affected === RESTORE_CHUNK_ROWS) {
-              await turn();
+            const payload = PAYLOAD_COLUMNS[table];
+            if (!payload) {
+              const chunk = `SELECT rowid FROM ${table}${where} LIMIT ${RESTORE_CHUNK_ROWS}`;
+              const deleteChunk = `DELETE FROM ${table} WHERE rowid IN (${chunk})`;
+              while ((await queryRunner.query(deleteChunk, [], true)).affected === RESTORE_CHUNK_ROWS) {
+                await turn();
+              }
+              return;
+            }
+            // Rows that keep data inline are removed in statements bounded by their bytes, each after a reader thread has
+            // read them: a statement reads every page of the rows it removes, on the event loop.
+            const read = `SELECT rowid AS id, OCTET_LENGTH(${payload}) AS bytes FROM ${table}${where} LIMIT ${RESTORE_CHUNK_ROWS}`;
+            for (;;) {
+              const rows = (await queryRunner.query(read)) as Array<{ id: number; bytes: number | null }>;
+              for (const run of cutRunsByBytes(rows.map(row => ({ id: row.id, bytes: Number(row.bytes) || 0 })))) {
+                const ids = run.join(',');
+                await warmOffThread(this.dataDataSource, `SELECT * FROM ${table} WHERE rowid IN (${ids})`);
+                await queryRunner.query(`DELETE FROM ${table} WHERE rowid IN (${ids})`);
+                await turn();
+              }
+              if (rows.length < RESTORE_CHUNK_ROWS) break;
             }
           };
           // There too it rewrites the restored messages by ranges of rowid, a turn after each as between the inserts: an
@@ -1375,10 +1652,12 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
             );
           await deleteRows('webhooks');
           await clearTable('messages');
+          await clearTable('message_batch_results');
           await clearTable('message_batches');
           await clearTable('templates');
           await clearTable('baileys_stored_messages');
           await clearTable('automation_rules');
+          await clearTable('pacing_chat_spellings');
           // lid_mappings is not a FK to sessions, so the sessions DELETE below won't clear it; clear it
           // explicitly so a restore replaces the cache rather than colliding on existing lid PKs.
           await clearTable('lid_mappings');
@@ -1390,7 +1669,14 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
           // about to be deleted. Remember which scopes they bound so the post-commit resync can retire
           // the ones the restore drops. Probed first: on PostgreSQL a failed SELECT would abort the
           // transaction, and a missing table is tolerated by clearTable below.
-          previousPluginBindings = (await queryRunner.hasTable('plugin_instances'))
+          const hasPluginInstances = await queryRunner.hasTable('plugin_instances');
+          // Locked to the commit on PostgreSQL, where nothing holds other writers back: an instance another request
+          // writes between this read and the delete below would be dropped unread, and the binding it made never
+          // retired. On SQLite the shared connection is held.
+          if (hasPluginInstances && isPostgres) {
+            await queryRunner.query('LOCK TABLE plugin_instances IN SHARE ROW EXCLUSIVE MODE');
+          }
+          previousPluginBindings = hasPluginInstances
             ? (
                 (await queryRunner.query(
                   'SELECT "pluginId", "instanceId", "sessionScope", enabled, config FROM plugin_instances',
@@ -1667,6 +1953,15 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
       if (rolledBack) return rolledBack;
 
       return await asOwner(async () => {
+        // Stop any engine this node started for a removed session after the pre-flight read (or after
+        // pre-flight orphan teardown settled) before forgetting its ownership claim below; left
+        // unstopped, forgetSession() would drop the claim and hide the missing row from the heartbeat.
+        const startedMeanwhile = (this.sessionService?.getActiveSessionIds() ?? []).filter(id =>
+          retired.some(removed => removed.id === id),
+        );
+        if (this.sessionService && startedMeanwhile.length > 0) {
+          await stopAndRecordOrphans(startedMeanwhile);
+        }
         // Ahead of the callers the restore held: a session row write kept from before the import is about the row it
         // replaced.
         this.sessionService?.forgetRestoredRows?.(importedSessionIds);
@@ -1699,14 +1994,21 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
         // restart. Best-effort: the import is already committed.
         if (this.moduleRef) {
           try {
-            await this.moduleRef.get(ScopeBindingService, { strict: false }).resyncAfterImport(previousPluginBindings);
+            const unreached = await this.moduleRef
+              .get(ScopeBindingService, { strict: false })
+              .resyncAfterImport(previousPluginBindings);
+            if (unreached.length > 0) {
+              restartRequired = true;
+              notices.push(
+                `Plugin instance bindings could not be re-applied after the restore for plugins that are installed ` +
+                  `but not loaded (${unreached.join(', ')}): once each is loaded, ${PLUGIN_BINDING_CHECK}`,
+              );
+            }
           } catch (error) {
             restartRequired = true;
             notices.push(
               `Plugin instance bindings could not be re-applied after the restore ` +
-                `(${error instanceof Error ? error.message : String(error)}): check each plugin's active sessions ` +
-                `and per-session config (GET /api/plugins/:id, PUT /api/plugins/:id/sessions) against its restored instances, ` +
-                `and its base config for a secret a dropped session-wide instance left behind (PUT /api/plugins/:id/config).`,
+                `(${error instanceof Error ? error.message : String(error)}): ${PLUGIN_BINDING_CHECK}`,
             );
           }
         }
@@ -1717,11 +2019,10 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
         // only the per-table counts.
         await this.auditService?.logInfo(AuditAction.INFRA_DATA_IMPORTED, { metadata: { counts } });
 
-        // restartRequired was computed in the pre-flight, from three independent causes: orphans left
-        // running (force=true legacy path), a stopOrphans teardown that failed for at least one
-        // engine, and sessions held by another node, which this request cannot reach to stop. It is
-        // also set above when the post-commit plugin binding re-sync fails; a restart does not repair
-        // that one, so its notice names the manual check instead.
+        // restartRequired was set from four independent causes: orphans left running (force=true legacy
+        // path), an orphan teardown that failed (pre-flight or post-commit), sessions held by another node
+        // (which this request cannot reach to stop), and a post-commit plugin binding re-sync failure (a
+        // restart does not repair that one, so its notice names the manual check instead).
         return {
           imported: true,
           counts,
@@ -1734,12 +2035,20 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
         };
       });
     } finally {
+      releaseSanitization();
       // A restore that did not commit keeps those sessions, but a batch run that captured their writes before
       // the close stays stopped, so its row is failed before the release, as a failed delete does. Their
       // engines are gone, so the batch could not have sent anyway. Not inside a transaction another caller
       // opened on the shared connection while the writes drained: the fail would roll back with it.
       await asOwner(async () => {
-        if (foreignTransaction && retired.length > 0 && !(await awaitNoOpenTransaction(this.dataDataSource))) {
+        const orphansToRelease = committed
+          ? []
+          : [...stoppedOrphanEngines, ...failedOrphanEngines, ...cancelledOrphanEngines];
+        if (
+          foreignTransaction &&
+          (retired.length > 0 || orphansToRelease.length > 0) &&
+          !(await awaitNoOpenTransaction(this.dataDataSource))
+        ) {
           this.logger.warn('Failing the unfinished batches of a refused import inside another open transaction', {
             action: 'infra_import_foreign_transaction_open',
             sessionIds: retired.map(({ id }) => id),
@@ -1755,6 +2064,15 @@ export class InfraDataService implements OnApplicationBootstrap, OnModuleDestroy
                 error: error instanceof Error ? error.message : String(error),
               },
             ),
+          );
+        }
+        if (orphansToRelease.length > 0) {
+          await this.sessionService?.releaseStoppedOrphans?.(orphansToRelease).catch((error: unknown) =>
+            this.logger.warn('Could not release ownership for orphan sessions stopped before a rolled-back import', {
+              sessionIds: orphansToRelease,
+              action: 'infra_import_orphan_release_failed',
+              error: error instanceof Error ? error.message : String(error),
+            }),
           );
         }
       });

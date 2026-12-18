@@ -1,4 +1,16 @@
-import { Body, Controller, Get, Post, Put, Delete, Param, Query, HttpCode, HttpStatus } from '@nestjs/common';
+import {
+  BadRequestException,
+  Body,
+  Controller,
+  Get,
+  Post,
+  Put,
+  Delete,
+  Param,
+  Query,
+  HttpCode,
+  HttpStatus,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiParam, ApiQuery } from '@nestjs/swagger';
 import { ContactService } from './contact.service';
 import { Capability, ChatScoped, CurrentApiKey, RequireRole } from '../auth/decorators/auth.decorators';
@@ -82,12 +94,15 @@ export class ContactController {
       'later chunks are skipped and their ids are absent from the response.',
   })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
-  @ApiQuery({ name: 'ids', required: false, description: 'Comma-separated contact ids (max 50 used)' })
+  @ApiQuery({ name: 'ids', required: false, type: String, description: 'Comma-separated contact ids (max 50 used)' })
   @ApiResponse({ status: 200, description: 'Picture URL per requested id', type: ProfilePicturesResponseDto })
   @ApiResponse({ status: 400, description: 'Session is not started' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   // NOTE: declared BEFORE @Get(':contactId') so the literal segment wins over the param route.
-  async getProfilePictures(@Param('sessionId') sessionId: string, @Query('ids') ids?: string) {
+  async getProfilePictures(@Param('sessionId') sessionId: string, @Query('ids') ids?: string | string[]) {
+    if (ids !== undefined && (typeof ids !== 'string' || ids.includes('\0'))) {
+      throw new BadRequestException('ids must be a single comma-separated string without NUL bytes');
+    }
     const list = (ids ?? '')
       .split(',')
       .map(s => s.trim())
@@ -152,7 +167,10 @@ export class ContactController {
     description:
       'Returns whether the number is a registered WhatsApp account and its canonical id. Use this to ' +
       'pre-validate a recipient before sending. Only the digits of `number` are queried, so a `+`, spaces ' +
-      'or an `@c.us` suffix are tolerated. Baileys also checks unmapped phone destinations before ' +
+      'or an `@c.us` suffix are tolerated. Write the number with its country code. On whatsapp-web.js, digits ' +
+      'that can be no phone number in that form (a leading 0 or 10, fewer than 5 digits or more than 20) answer ' +
+      '`exists: false` without a query, as WhatsApp Web builds no id from them; Baileys asks WhatsApp about them ' +
+      'as typed. Baileys also checks unmapped phone destinations before ' +
       'sending: a number reported as unregistered is rejected with 400. A successful check does not ' +
       'confirm message delivery. Requires an OPERATOR key.',
   })
@@ -166,8 +184,8 @@ export class ContactController {
   @ApiResponse({
     status: 400,
     description:
-      'Session is not started, or `number` is an id of another kind (a privacy id, a group or a channel) or holds ' +
-      'no digits, so it names no phone number',
+      'Session is not started, or `number` is an id of another kind (a privacy id, a group or a channel), holds ' +
+      'no digits, or names an agent other than `.0` (`<n>.1@c.us` or `<n>_1@c.us`), so it names no phone number',
   })
   @ApiResponse({
     status: 503,
@@ -198,7 +216,9 @@ export class ContactController {
     description:
       'Returns the `<lid>@lid` WhatsApp holds for a phone number, the reverse of `GET /contacts/{contactId}/phone`, ' +
       'without sending a message. A number WhatsApp holds no LID for answers `lid: null`, as does an unregistered ' +
-      'one; use `check/{number}` to tell them apart. The gateway stores nothing from the lookup. Both engines ' +
+      'one; use `check/{number}` to tell them apart. Digits that can be no phone number written with its country ' +
+      'code (a leading 0 or 10, fewer than 5 digits or more than 20) answer `lid: null` without a query. The ' +
+      'gateway stores nothing from the lookup. Both engines ' +
       'may send a query to WhatsApp, so bulk lookups put the linked account at risk. Requires an OPERATOR key.',
   })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })

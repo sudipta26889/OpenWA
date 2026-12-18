@@ -24,6 +24,8 @@ import { runBootstrapOrExit } from './config/bootstrap-fatal';
 import { installStopSignalHandlers } from './config/stop-signals';
 import { s3EndpointError, validateEnv } from './config/env.validation';
 import { warnUnusableAllowedHosts } from './common/security/ssrf-guard';
+import { collectPaddedEnvWarnings } from './common/utils/env-path';
+import { isEnvPinned, isOsProvidedEnv } from './config/env-precedence';
 import { resolveStorageRoot } from './config/storage-root';
 import { applyHttpTimeouts, HttpTimeoutConfig, HttpTimeoutSink } from './config/http-timeouts';
 import { applyGlobalValidation } from './config/app-validation';
@@ -149,6 +151,8 @@ async function bootstrap() {
     );
   }
 
+  const nonBlank = (value?: string): string | undefined => (value?.trim() ? value : undefined);
+
   // Fail fast: never start production with default/placeholder secrets.
   assertNoDefaultSecretsInProduction({
     nodeEnv: process.env.NODE_ENV,
@@ -156,13 +160,16 @@ async function bootstrap() {
     databasePassword: process.env.DATABASE_PASSWORD,
     postgresBuiltIn: process.env.POSTGRES_BUILTIN,
     databaseHost: process.env.DATABASE_HOST,
+    mainDatabaseType: process.env.MAIN_DATABASE_TYPE,
+    mainDatabaseHost: process.env.MAIN_DATABASE_HOST,
+    mainDatabasePassword: process.env.MAIN_DATABASE_PASSWORD,
     storageType: process.env.STORAGE_TYPE,
     minioBuiltIn: process.env.MINIO_BUILTIN,
     s3Endpoint: process.env.S3_ENDPOINT,
     // Mirror storage.service's canonical-with-legacy fallback so the guard inspects the var the app
     // actually uses (it reads S3_ACCESS_KEY_ID/S3_SECRET_ACCESS_KEY first).
-    s3AccessKey: process.env.S3_ACCESS_KEY_ID || process.env.S3_ACCESS_KEY,
-    s3SecretKey: process.env.S3_SECRET_ACCESS_KEY || process.env.S3_SECRET_KEY,
+    s3AccessKey: nonBlank(process.env.S3_ACCESS_KEY_ID) || nonBlank(process.env.S3_ACCESS_KEY),
+    s3SecretKey: nonBlank(process.env.S3_SECRET_ACCESS_KEY) || nonBlank(process.env.S3_SECRET_KEY),
     apiMasterKey: process.env.API_MASTER_KEY,
     allowDevApiKey: process.env.ALLOW_DEV_API_KEY,
     redisPassword: process.env.REDIS_PASSWORD,
@@ -205,6 +212,13 @@ async function bootstrap() {
     bootstrapLogger.warn(
       `CORS_ORIGINS entries are used as an origin, without their path or trailing slash: ${rewrittenOrigins.join(', ')}`,
     );
+  }
+
+  // Advisory: report settings with surrounding blanks before resolveStorageRoot normalises STORAGE_LOCAL_PATH.
+  for (const note of collectPaddedEnvWarnings(process.env, key =>
+    isOsProvidedEnv(key) ? 'the environment' : isEnvPinned(key) ? './.env' : 'data/.env.generated',
+  )) {
+    bootstrapLogger.warn(note);
   }
 
   // Fail fast on a media storage root the app cannot write to, BEFORE Nest builds the module graph:
@@ -325,7 +339,7 @@ async function bootstrap() {
   // Advertise the configured public URL, matching the AuthService banner (auth.service.ts). A bare
   // `localhost` literal here contradicted that banner and read as "the UI is pinned to localhost",
   // sending #731 chasing BASE_URL/BIND_HOST/API_PORT instead of the real cause.
-  const publicUrl = process.env.BASE_URL || `http://localhost:${port}`;
+  const publicUrl = process.env.BASE_URL?.trim() || `http://localhost:${port}`;
 
   bootstrapLogger.log(`OpenWA is running on: ${publicUrl}`);
   if (swaggerEnabled) {

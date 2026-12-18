@@ -47,6 +47,10 @@ describe('RecoveryJournal', () => {
     expect(resolveRecoveryJournalPath()).toBe('./data/recovery-journal.jsonl');
     process.env.RECOVERY_JOURNAL_PATH = '/var/lib/openwa/journal.jsonl';
     expect(resolveRecoveryJournalPath()).toBe('/var/lib/openwa/journal.jsonl');
+    process.env.RECOVERY_JOURNAL_PATH = '  /var/lib/openwa/padded.jsonl  ';
+    expect(resolveRecoveryJournalPath()).toBe('/var/lib/openwa/padded.jsonl');
+    process.env.RECOVERY_JOURNAL_PATH = '   \t ';
+    expect(resolveRecoveryJournalPath()).toBe('./data/recovery-journal.jsonl');
     if (saved === undefined) delete process.env.RECOVERY_JOURNAL_PATH;
     else process.env.RECOVERY_JOURNAL_PATH = saved;
   });
@@ -282,5 +286,369 @@ describe('RecoveryJournal', () => {
     expect(actions(error)).toEqual(['recovery_journal_unclaimed']);
     journal.close();
     journal.close();
+  });
+
+  it('preserves the on-disk journal and live state when the boot rewrite fails with ENOSPC', () => {
+    const first = new RecoveryJournal(path);
+    first.put('change', 'a', { n: 1 });
+    first.put('dispatch', 'b', { n: 2 });
+    first.close();
+
+    writeSync.mockImplementationOnce(() => {
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    });
+
+    const loaded = new RecoveryJournal(path);
+    expect(readFileSync(path, 'utf8').length).toBeGreaterThan(0);
+    expect(loaded.has('change', 'a')).toBe(true);
+    expect(loaded.has('dispatch', 'b')).toBe(true);
+    expect(loaded.take('change')).toEqual([['a', { n: 1 }]]);
+    expect(loaded.take('dispatch')).toEqual([['b', { n: 2 }]]);
+    expect(actions(warn)).toContain('recovery_journal_load_rewrite_failed');
+    expect(actions(error)).not.toContain('recovery_journal_write_failed');
+
+    // Re-putting an unchanged restored record should hit the populated digest cache and skip writing.
+    writeSync.mockClear();
+    expect(loaded.put('change', 'a', { n: 1 })).toBe(true);
+    expect(writeSync).not.toHaveBeenCalled();
+    loaded.close();
+
+    // A subsequent boot must still restore every record from the intact file.
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([['a', { n: 1 }]]);
+    expect(next.take('dispatch')).toEqual([['b', { n: 2 }]]);
+    next.close();
+  });
+
+  it('preserves the on-disk journal when the boot rewrite fails with EACCES in a read-only directory', () => {
+    const first = new RecoveryJournal(path);
+    first.put('change', 'a', { n: 1 });
+    first.put('copy', 'b', { n: 2 });
+    first.close();
+
+    const nestedDir = join(dir, 'nested');
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (isRoot) {
+      openSync.mockImplementationOnce(() => {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' });
+      });
+    } else {
+      fs.chmodSync(nestedDir, 0o500);
+    }
+
+    try {
+      const loaded = new RecoveryJournal(path);
+      expect(readFileSync(path, 'utf8').length).toBeGreaterThan(0);
+      expect(loaded.has('change', 'a')).toBe(true);
+      expect(loaded.has('copy', 'b')).toBe(true);
+      expect(loaded.take('change')).toEqual([['a', { n: 1 }]]);
+      expect(loaded.take('copy')).toEqual([['b', { n: 2 }]]);
+      expect(actions(warn)).toContain('recovery_journal_load_rewrite_failed');
+      expect(actions(error)).not.toContain('recovery_journal_write_failed');
+      loaded.close();
+    } finally {
+      if (!isRoot) {
+        fs.chmodSync(nestedDir, 0o700);
+      }
+    }
+
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([['a', { n: 1 }]]);
+    expect(next.take('copy')).toEqual([['b', { n: 2 }]]);
+    next.close();
+  });
+
+  it('prepends a newline on the next append after a failed boot rewrite over a torn last line', () => {
+    const first = new RecoveryJournal(path);
+    first.put('change', 'a', { n: 1 });
+    first.close();
+    fs.appendFileSync(path, '{"l":"change","k":"torn","v":{"n');
+
+    writeSync.mockImplementationOnce(() => {
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    });
+
+    const loaded = new RecoveryJournal(path);
+    expect(loaded.has('change', 'a')).toBe(true);
+    expect(loaded.put('change', 'c', { n: 3 })).toBe(true);
+    loaded.close();
+
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([
+      ['a', { n: 1 }],
+      ['c', { n: 3 }],
+    ]);
+    next.close();
+  });
+
+  it('preserves the on-disk journal and in-memory live state when compaction fails during put()', () => {
+    const journal = new RecoveryJournal(path);
+    let held: Record<string, unknown> = {};
+    journal.snapshot('change', () => [['a', held]]);
+
+    let tmpOpenAttempts = 0;
+    openSync.mockImplementation((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+      if (String(target).endsWith('.tmp')) {
+        tmpOpenAttempts++;
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      }
+      return real.openSync(target, flags, mode);
+    });
+
+    for (let i = 0; i < 300; i++) {
+      held = { n: i, pad: 'x'.repeat(4096) };
+      expect(journal.put('change', 'a', held)).toBe(true);
+    }
+
+    expect(tmpOpenAttempts).toBe(1);
+    expect(statSync(path).size).toBeGreaterThan(1024 * 1024);
+    expect(journal.has('change', 'a')).toBe(true);
+    expect(actions(error)).toContain('recovery_journal_write_failed');
+
+    // A subsequent small put() stays below the raised compaction watermark and appends cleanly.
+    expect(journal.put('change', 'b', { n: 999 })).toBe(true);
+    expect(tmpOpenAttempts).toBe(1);
+    expect(journal.has('change', 'b')).toBe(true);
+    journal.close();
+
+    openSync.mockReset().mockImplementation(real.openSync);
+    const restored = new RecoveryJournal(path);
+    expect(restored.take('change')).toEqual([
+      ['a', held],
+      ['b', { n: 999 }],
+    ]);
+    restored.close();
+  });
+
+  it('does not truncate the preserved journal on subsequent put() after failed boot compaction', () => {
+    mkdirSync(join(dir, 'nested'), { recursive: true });
+    const pad = 'x'.repeat(4096);
+    const deadLines = Array.from({ length: 300 }, (_, i) => JSON.stringify({ l: 'change', k: 'a', v: { n: i, pad } }));
+    deadLines.push(JSON.stringify({ l: 'change', k: 'keep', v: { n: 1 } }));
+    writeFileSync(path, `${deadLines.join('\n')}\n`);
+
+    let tmpOpenAttempts = 0;
+    openSync.mockImplementation((target: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+      if (String(target).endsWith('.tmp')) {
+        tmpOpenAttempts++;
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+      }
+      return real.openSync(target, flags, mode);
+    });
+
+    const loaded = new RecoveryJournal(path);
+    expect(tmpOpenAttempts).toBe(1);
+    expect(actions(warn)).toContain('recovery_journal_load_rewrite_failed');
+    expect(loaded.has('change', 'a')).toBe(true);
+    expect(loaded.has('change', 'keep')).toBe(true);
+    const sizeBeforePut = statSync(path).size;
+    expect(sizeBeforePut).toBeGreaterThan(1024 * 1024);
+
+    // Appending after failed boot compaction must stay under the raised watermark and keep the file intact.
+    expect(loaded.put('change', 'c', { n: 3 })).toBe(true);
+    expect(tmpOpenAttempts).toBe(1);
+    expect(statSync(path).size).toBeGreaterThan(sizeBeforePut);
+    expect(loaded.has('change', 'a')).toBe(true);
+    expect(loaded.has('change', 'keep')).toBe(true);
+    expect(loaded.has('change', 'c')).toBe(true);
+    loaded.close();
+
+    openSync.mockReset().mockImplementation(real.openSync);
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([
+      ['a', { n: 299, pad }],
+      ['keep', { n: 1 }],
+      ['c', { n: 3 }],
+    ]);
+    next.close();
+  });
+
+  it('tightens a pre-existing .tmp file with mode 0o644 to 0o600 after snapshot rename', () => {
+    mkdirSync(join(dir, 'nested'), { recursive: true });
+    writeFileSync(path, `${JSON.stringify({ l: 'change', k: 'a', v: { n: 1 } })}\n`, { mode: 0o600 });
+    const temp = `${path}.tmp`;
+    writeFileSync(temp, 'stale temp');
+    fs.chmodSync(temp, 0o644);
+    expect(statSync(temp).mode & 0o777).toBe(0o644);
+
+    const journal = new RecoveryJournal(path);
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(existsSync(temp)).toBe(false);
+    expect(journal.take('change')).toEqual([['a', { n: 1 }]]);
+    journal.close();
+  });
+
+  it('marks journal stale when emptying the last deleted record fails so a later put empties before appending', () => {
+    const journal = new RecoveryJournal(path);
+    expect(journal.put('change', 'a', { n: 1 })).toBe(true);
+
+    // Deleting the last record attempts to empty the file; simulate a transient open error.
+    openSync.mockImplementationOnce(() => {
+      throw Object.assign(new Error('read-only file system'), { code: 'EROFS' });
+    });
+    journal.del('change', 'a');
+
+    // While emptying still fails, put() refuses to append onto the stale file containing deleted record 'a'.
+    openSync.mockImplementationOnce(() => {
+      throw Object.assign(new Error('read-only file system'), { code: 'EROFS' });
+    });
+    expect(journal.put('change', 'b', { n: 2 })).toBe(false);
+
+    // Once the filesystem recovers, put() empties the stale file first before writing 'b'.
+    expect(journal.put('change', 'b', { n: 2 })).toBe(true);
+    expect(lines()).toEqual([{ l: 'change', k: 'b', v: { n: 2 } }]);
+    journal.close();
+
+    // Restarting must only restore 'b' and never resurrect deleted record 'a'.
+    const restored = new RecoveryJournal(path);
+    expect(restored.take('change')).toEqual([['b', { n: 2 }]]);
+    restored.close();
+  });
+
+  const shortWriteImpl =
+    (limit: number) =>
+    (fd: number, buf: Buffer | string, off?: number, len?: number): number => {
+      if (typeof buf === 'string') {
+        const slice = Buffer.from(buf, 'utf8').subarray(0, limit);
+        return real.writeSync(fd, slice, 0, slice.length);
+      }
+      return real.writeSync(fd, buf, off ?? 0, Math.min(len ?? buf.length, limit));
+    };
+
+  it('finishes a short write across multiple writeSync calls', () => {
+    const journal = new RecoveryJournal(path);
+    expect(journal.put('change', 'a', { n: 1 })).toBe(true);
+
+    writeSync.mockImplementationOnce(shortWriteImpl(5));
+    expect(journal.put('change', 'b', { n: 1 })).toBe(true);
+    expect(journal.put('change', 'c', { n: 1 })).toBe(true);
+    journal.close();
+
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([
+      ['a', { n: 1 }],
+      ['b', { n: 1 }],
+      ['c', { n: 1 }],
+    ]);
+    next.close();
+  });
+
+  it('finishes short writes with multibyte UTF-8 characters using byte offsets', () => {
+    const journal = new RecoveryJournal(path);
+    expect(journal.put('change', 'a', { n: 1 })).toBe(true);
+
+    const utf8Value = { msg: '日本語🎉🚀テスト' };
+    const line = `${JSON.stringify({ l: 'change', k: 'b', v: utf8Value })}\n`;
+    expect(Buffer.byteLength(line, 'utf8')).toBeGreaterThan(line.length);
+
+    writeSync.mockImplementation(shortWriteImpl(5));
+    expect(journal.put('change', 'b', utf8Value)).toBe(true);
+    const callsDuringPut = writeSync.mock.calls.length;
+    expect(callsDuringPut).toBeGreaterThan(2);
+
+    writeSync.mockImplementation(real.writeSync);
+    expect(journal.put('change', 'c', { n: 3 })).toBe(true);
+    journal.close();
+
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([
+      ['a', { n: 1 }],
+      ['b', utf8Value],
+      ['c', { n: 3 }],
+    ]);
+    next.close();
+  });
+
+  it('empties the file when the remainder of a short write throws', () => {
+    const journal = new RecoveryJournal(path);
+    expect(journal.put('change', 'a', { n: 1 })).toBe(true);
+
+    writeSync.mockImplementationOnce(shortWriteImpl(5)).mockImplementationOnce(() => {
+      throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    });
+
+    expect(journal.put('change', 'b', { n: 1 })).toBe(false);
+    expect(journal.has('change', 'a')).toBe(false);
+    expect(journal.has('change', 'b')).toBe(false);
+    expect(readFileSync(path, 'utf8')).toBe('');
+    expect(actions(error)).toContain('recovery_journal_write_failed');
+
+    expect(journal.put('change', 'c', { n: 1 })).toBe(true);
+    journal.close();
+
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([['c', { n: 1 }]]);
+    next.close();
+  });
+
+  it('treats a zero-byte write as a failure and empties the file', () => {
+    const journal = new RecoveryJournal(path);
+    expect(journal.put('change', 'a', { n: 1 })).toBe(true);
+
+    writeSync.mockImplementationOnce(() => 0);
+
+    expect(journal.put('change', 'b', { n: 1 })).toBe(false);
+    expect(journal.has('change', 'a')).toBe(false);
+    expect(journal.has('change', 'b')).toBe(false);
+    expect(readFileSync(path, 'utf8')).toBe('');
+    expect(actions(error)).toContain('recovery_journal_write_failed');
+
+    expect(journal.put('change', 'c', { n: 1 })).toBe(true);
+    journal.close();
+
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([['c', { n: 1 }]]);
+    next.close();
+  });
+
+  it('finishes a short write during snapshot rewrite across multiple writeSync calls', () => {
+    const first = new RecoveryJournal(path);
+    expect(first.put('change', 'a', { n: 1 })).toBe(true);
+    expect(first.put('change', 'b', { text: '東京🗼' })).toBe(true);
+    first.close();
+
+    writeSync.mockClear();
+    writeSync.mockImplementation(shortWriteImpl(5));
+
+    const loaded = new RecoveryJournal(path);
+    expect(writeSync.mock.calls.length).toBeGreaterThan(1);
+    expect(existsSync(`${path}.tmp`)).toBe(false);
+    expect(actions(warn)).not.toContain('recovery_journal_load_rewrite_failed');
+    expect(loaded.take('change')).toEqual([
+      ['a', { n: 1 }],
+      ['b', { text: '東京🗼' }],
+    ]);
+    loaded.close();
+
+    writeSync.mockImplementation(real.writeSync);
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([
+      ['a', { n: 1 }],
+      ['b', { text: '東京🗼' }],
+    ]);
+    next.close();
+  });
+
+  it('preserves the existing journal and unlinks temp when a snapshot write accepts no bytes', () => {
+    const first = new RecoveryJournal(path);
+    expect(first.put('change', 'a', { n: 1 })).toBe(true);
+    expect(first.put('dispatch', 'b', { n: 2 })).toBe(true);
+    first.close();
+    const before = readFileSync(path, 'utf8');
+
+    writeSync.mockImplementationOnce(() => 0);
+
+    const loaded = new RecoveryJournal(path);
+    expect(readFileSync(path, 'utf8')).toBe(before);
+    expect(existsSync(`${path}.tmp`)).toBe(false);
+    expect(actions(warn)).toContain('recovery_journal_load_rewrite_failed');
+    expect(loaded.take('change')).toEqual([['a', { n: 1 }]]);
+    expect(loaded.take('dispatch')).toEqual([['b', { n: 2 }]]);
+    loaded.close();
+
+    const next = new RecoveryJournal(path);
+    expect(next.take('change')).toEqual([['a', { n: 1 }]]);
+    expect(next.take('dispatch')).toEqual([['b', { n: 2 }]]);
+    next.close();
   });
 });

@@ -54,9 +54,9 @@ correctness properties (its own pending map, a bounded timeout, and a drain in t
 come for free. A timeout resolves `504` and a mid-dispatch crash resolves `502`; the ingress job treats
 either as a failed delivery and retries or dead-letters it.
 
-The status a handler returns is not read on this path. Only a handler that throws, a timeout or a worker
-crash fails a delivery, so a handler that wants a retry has to throw; returning `{ status: 500 }` completes
-the job.
+The status, headers and body a handler returns are not read on this path; a value of another type is
+ignored. Only a handler that throws, a timeout or a worker crash fails a delivery, so a handler that wants
+a retry has to throw; returning `{ status: 500 }` completes the job.
 
 ## 25.3 Architecture
 
@@ -168,7 +168,7 @@ Four tables live on the data connection, each created by a hand-authored dual-di
 - **`conversation_mappings`** — the WhatsApp-chat ↔ external-conversation identity map, indexed in both
   directions, plus a `handoverState` column (`bot | human | closed`) the core reads before dispatching so
   a human-handled conversation deterministically stops the bot. `sessionId` is non-foreign-key provenance
-  because a mapping outlives a session.
+  because a mapping outlives a session. Uninstalling the plugin deletes its rows.
 - **`ingress_events`** — the persist-before-acknowledge row and the inbound deduplication oracle
   (`UNIQUE(pluginId, instanceId, providerDeliveryId)`, insert-or-skip). It also carries the dispatch-lifecycle
   markers the reconciler sweeps on: `dispatchState` (`pending | dispatched | failed`, `NULL` on rows

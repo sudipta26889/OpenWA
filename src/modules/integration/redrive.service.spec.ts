@@ -2,9 +2,10 @@ import { RedriveService } from './redrive.service';
 import { IngressEnqueueService } from './ingress-enqueue.service';
 import { IntegrationDeliveryFailure } from './entities/integration-delivery-failure.entity';
 import { IngressEvent } from './entities/ingress-event.entity';
-import { Repository } from 'typeorm';
+import { In, IsNull, Not, Repository } from 'typeorm';
 import { INGRESS_SHUTDOWN_WAIT_MS } from './integration.constants';
 import { LoggerService } from '../../common/services/logger.service';
+import * as offThreadReads from '../../database/off-thread-reads';
 
 describe('RedriveService', () => {
   let repo: jest.Mocked<Partial<Repository<IntegrationDeliveryFailure>>>;
@@ -19,8 +20,15 @@ describe('RedriveService', () => {
       increment: jest.fn().mockResolvedValue(undefined),
       count: jest.fn().mockResolvedValue(0),
     };
-    events = { update: jest.fn().mockResolvedValue({ affected: 1 }) };
-    ingressEnqueue = { enqueue: jest.fn().mockResolvedValue({ outcome: 'queued' }) };
+    events = {
+      update: jest.fn().mockResolvedValue({ affected: 1 }),
+      findOne: jest.fn().mockResolvedValue(null),
+      count: jest.fn().mockResolvedValue(0),
+    };
+    ingressEnqueue = {
+      enqueue: jest.fn().mockResolvedValue({ outcome: 'queued' }),
+      existingJobState: jest.fn().mockResolvedValue(undefined),
+    };
   });
 
   function setRows(rows: Array<{ id: string }>): void {
@@ -153,9 +161,15 @@ describe('RedriveService', () => {
       Record<string, unknown>,
     ][];
     expect(held).toEqual({ pluginId: 'p', instanceId: 'i', providerDeliveryId: 'd1', dispatchState: 'pending' });
-    expect(hold).toEqual({ dispatchState: 'dispatched', lastDispatchAt: expect.any(Date) as Date });
-    expect(dropped).toEqual({ pluginId: 'p', instanceId: 'i', providerDeliveryId: 'd1', dispatchState: 'dispatched' });
-    expect(drop).toEqual({ payload: null });
+    expect(hold).toEqual({ dispatchState: 'dispatched' });
+    expect(dropped).toEqual({
+      pluginId: 'p',
+      instanceId: 'i',
+      providerDeliveryId: 'd1',
+      dispatchState: 'dispatched',
+      payload: Not(IsNull()),
+    });
+    expect(drop).toEqual({ dispatchState: 'failed', payload: null });
     expect((repo.update as jest.Mock).mock.calls).toEqual([claim('f1'), retire('f1')]);
     const [holdOrder] = (events.update as jest.Mock).mock.invocationCallOrder;
     const [claimOrder, retireOrder] = (repo.update as jest.Mock).mock.invocationCallOrder;
@@ -217,7 +231,13 @@ describe('RedriveService', () => {
       { claimedAt: null, attempts: 1, lastError: 'redrive dispatch failed' },
     );
     expect(events.update).toHaveBeenLastCalledWith(
-      { pluginId: 'p', instanceId: 'i', providerDeliveryId: 'd9', dispatchState: 'dispatched' },
+      {
+        pluginId: 'p',
+        instanceId: 'i',
+        providerDeliveryId: 'd9',
+        dispatchState: 'dispatched',
+        payload: Not(IsNull()),
+      },
       { dispatchState: 'pending' },
     );
   });
@@ -549,6 +569,28 @@ describe('RedriveService', () => {
       expect((repo.update as jest.Mock).mock.calls).toEqual([claim('f1'), retire('f1')]);
     });
 
+    // As when shutdown begins while a reader thread reads the row ahead of its read.
+    it('reads no row once shutdown began during its read ahead', async () => {
+      setRows([failure('f1', 'd1'), failure('f2', 'd2')]);
+      (repo.count as jest.Mock).mockResolvedValue(2);
+      const svc = makeSvc();
+      let destroyed: Promise<void> | undefined;
+      const warm = jest.spyOn(offThreadReads, 'warmFind').mockImplementation(() => {
+        destroyed ??= svc.onModuleDestroy();
+        return Promise.resolve();
+      });
+      try {
+        expect(await svc.redriveInstance('p', 'i', null)).toEqual({ redriven: 0, remaining: 2, batchSize: 100 });
+        await destroyed;
+        expect(warm).toHaveBeenCalledTimes(1);
+        expect(repo.findOneBy).not.toHaveBeenCalled();
+        expect(repo.update).not.toHaveBeenCalled();
+        expect(ingressEnqueue.enqueue).not.toHaveBeenCalled();
+      } finally {
+        warm.mockRestore();
+      }
+    });
+
     it('puts back the row and event it took when its enqueue is refused because shutdown began', async () => {
       setRows([failure('f1', 'd1'), failure('f2', 'd2')]);
       (repo.count as jest.Mock).mockResolvedValue(2);
@@ -565,16 +607,34 @@ describe('RedriveService', () => {
       // Nothing went out, so nothing is counted as an attempt either.
       expect((repo.update as jest.Mock).mock.calls).toEqual([claim('f1'), [{ id: 'f1' }, { claimedAt: null }]]);
       expect(events.update).toHaveBeenLastCalledWith(
-        { pluginId: 'p', instanceId: 'i', providerDeliveryId: 'd1', dispatchState: 'dispatched' },
+        {
+          pluginId: 'p',
+          instanceId: 'i',
+          providerDeliveryId: 'd1',
+          dispatchState: 'dispatched',
+          payload: Not(IsNull()),
+        },
         { dispatchState: 'pending' },
       );
     });
 
-    it('still surfaces an enqueue failure that is not a shutdown', async () => {
+    it('puts back the row and event before surfacing an enqueue failure that is not a shutdown', async () => {
       setRows([failure('f1', 'd1')]);
       (ingressEnqueue.enqueue as jest.Mock).mockRejectedValueOnce(new Error('database is gone'));
 
       await expect(makeSvc().redriveInstance('p', 'i', null)).rejects.toThrow('database is gone');
+
+      expect((repo.update as jest.Mock).mock.calls).toEqual([claim('f1'), [{ id: 'f1' }, { claimedAt: null }]]);
+      expect(events.update).toHaveBeenLastCalledWith(
+        {
+          pluginId: 'p',
+          instanceId: 'i',
+          providerDeliveryId: 'd1',
+          dispatchState: 'dispatched',
+          payload: Not(IsNull()),
+        },
+        { dispatchState: 'pending' },
+      );
     });
 
     it('settles its teardown when the redrive it waits for fails', async () => {
@@ -621,6 +681,325 @@ describe('RedriveService', () => {
 
     it('has nothing to wait for when no redrive is running', async () => {
       await expect(makeSvc().onModuleDestroy()).resolves.toBeUndefined();
+    });
+
+    it.each([
+      ['ingress is null', { route: 'chatwoot', ingress: null }],
+      ['ingress is an array', { route: 'chatwoot', ingress: [] }],
+      ['rawBody is not a string', { route: 'chatwoot', ingress: { headers: {}, query: {}, rawBody: 123 } }],
+      ['headers is missing', { route: 'chatwoot', ingress: { query: {}, rawBody: '{}' } }],
+      ['headers is an array', { route: 'chatwoot', ingress: { headers: [], query: {}, rawBody: '{}' } }],
+      ['query is null', { route: 'chatwoot', ingress: { headers: {}, query: null, rawBody: '{}' } }],
+      ['row payload is not a plain object', 'not-an-object'],
+    ] as const)(
+      'permanently retires dead letters whose stored ingress payload is malformed (%s) without claiming or enqueueing',
+      async (_label, payload) => {
+        const malformed = {
+          id: 'f-bad',
+          direction: 'inbound',
+          pluginId: 'p',
+          instanceId: 'i',
+          deliveryId: 'd-bad',
+          payload,
+          redriven: false,
+          claimedAt: null,
+          attempts: 0,
+        };
+        const localRepo = {
+          find: jest.fn().mockResolvedValueOnce([{ id: 'f-bad' }]),
+          findOneBy: jest.fn().mockResolvedValue(malformed),
+          update: jest.fn().mockResolvedValue({ affected: 1 }),
+          increment: jest.fn().mockResolvedValue({ affected: 1 }),
+          count: jest.fn().mockResolvedValue(0),
+        };
+        const localEvents = { update: jest.fn().mockResolvedValue({ affected: 1 }) };
+        const localEnqueue = { enqueue: jest.fn() };
+        const svc = new RedriveService(localRepo as never, localEvents as never, localEnqueue as never);
+        const logged = jest.spyOn(LoggerService.prototype, 'error').mockImplementation(() => undefined);
+
+        try {
+          const res = await svc.redriveInstance('p', 'i', null);
+
+          expect(res).toEqual({ redriven: 0, remaining: 0, batchSize: 100 });
+          expect(localEnqueue.enqueue).not.toHaveBeenCalled();
+          expect(localRepo.increment).not.toHaveBeenCalled();
+          expect(localRepo.update).toHaveBeenCalledWith(
+            { id: 'f-bad', redriven: false },
+            { redriven: true, claimedAt: null, lastError: 'malformed stored ingress payload' },
+          );
+        } finally {
+          logged.mockRestore();
+        }
+      },
+    );
+
+    it('lets while (remaining > 0) drain callers terminate when malformed rows exist beside healthy rows', async () => {
+      const store = [
+        {
+          id: 'f-bad',
+          direction: 'inbound',
+          pluginId: 'p',
+          instanceId: 'i',
+          deliveryId: 'd-bad',
+          payload: { route: 'chatwoot', ingress: { headers: {}, query: {} } },
+          redriven: false,
+          claimedAt: null as Date | null,
+          attempts: 0,
+          lastError: 'prior error',
+        },
+        {
+          id: 'f-ok',
+          direction: 'inbound',
+          pluginId: 'p',
+          instanceId: 'i',
+          deliveryId: 'd-ok',
+          payload: { route: 'chatwoot', ingress: { headers: {}, query: {}, rawBody: '{"ok":true}' } },
+          redriven: false,
+          claimedAt: null as Date | null,
+          attempts: 0,
+          lastError: 'prior error',
+        },
+      ];
+      const statefulRepo = {
+        find: jest.fn(() => Promise.resolve(store.filter(r => !r.redriven).map(({ id }) => ({ id })))),
+        findOneBy: jest.fn((criteria: { id: string } | Array<{ id: string }>) => {
+          const targetId = Array.isArray(criteria) ? criteria[0].id : criteria.id;
+          return Promise.resolve(store.find(r => r.id === targetId && !r.redriven) ?? null);
+        }),
+        update: jest.fn((criteria: { id: string; redriven?: boolean }, patch: Record<string, unknown>) => {
+          const target = store.find(
+            r => r.id === criteria.id && (criteria.redriven === undefined || r.redriven === criteria.redriven),
+          );
+          if (!target) return Promise.resolve({ affected: 0 });
+          Object.assign(target, patch);
+          return Promise.resolve({ affected: 1 });
+        }),
+        increment: jest.fn(),
+        count: jest.fn(() => Promise.resolve(store.filter(r => !r.redriven).length)),
+      };
+      const localEvents = { update: jest.fn().mockResolvedValue({ affected: 1 }) };
+      const localEnqueue = { enqueue: jest.fn().mockResolvedValue({ outcome: 'queued' }) };
+      const svc = new RedriveService(statefulRepo as never, localEvents as never, localEnqueue as never);
+      const logged = jest.spyOn(LoggerService.prototype, 'error').mockImplementation(() => undefined);
+
+      try {
+        let iterations = 0;
+        let remaining = 1;
+        let totalRedriven = 0;
+        while (remaining > 0 && iterations < 5) {
+          iterations++;
+          const res = await svc.redriveInstance('p', 'i', null);
+          totalRedriven += res.redriven;
+          remaining = res.remaining;
+        }
+
+        expect(iterations).toBe(1);
+        expect(remaining).toBe(0);
+        expect(totalRedriven).toBe(1);
+        expect(localEnqueue.enqueue).toHaveBeenCalledTimes(1);
+        expect(store[0]).toMatchObject({
+          redriven: true,
+          claimedAt: null,
+          lastError: 'malformed stored ingress payload',
+        });
+        expect(store[1]).toMatchObject({ redriven: true, claimedAt: null });
+      } finally {
+        logged.mockRestore();
+      }
+    });
+  });
+
+  describe('already-dispatched and queued-job guards', () => {
+    const makeRow = (overrides: Record<string, unknown> = {}) => ({
+      id: 'f-guard',
+      direction: 'inbound',
+      pluginId: 'p',
+      instanceId: 'i',
+      deliveryId: 'd-guard',
+      payload: { route: 'chatwoot', ingress: { headers: {}, query: {}, body: '{}', rawBody: '{}' } },
+      sessionId: 's',
+      redriven: false,
+      claimedAt: null,
+      attempts: 0,
+      createdAt: new Date('2026-01-01T00:01:00.000Z'),
+      ...overrides,
+    });
+
+    it('redrives a pre-upgrade row whose dispatched event has null lastDispatchAt', async () => {
+      setRows([makeRow()]);
+      (events.update as jest.Mock).mockResolvedValueOnce({ affected: 0 });
+      (events.findOne as jest.Mock).mockResolvedValueOnce({ lastDispatchAt: null });
+
+      const res = await makeSvc().redriveInstance('p', 'i', null);
+
+      expect(res.redriven).toBe(1);
+      expect(ingressEnqueue.enqueue).toHaveBeenCalledTimes(1);
+    });
+
+    it('redrives a row whose event was dispatched before the dead letter was created', async () => {
+      setRows([makeRow({ createdAt: new Date('2026-01-01T00:02:00.000Z') })]);
+      (events.update as jest.Mock).mockResolvedValueOnce({ affected: 0 });
+      (events.findOne as jest.Mock).mockResolvedValueOnce({ lastDispatchAt: new Date('2026-01-01T00:01:00.000Z') });
+
+      const res = await makeSvc().redriveInstance('p', 'i', null);
+
+      expect(res.redriven).toBe(1);
+      expect(ingressEnqueue.enqueue).toHaveBeenCalledTimes(1);
+    });
+
+    it('retires without enqueueing when the event was dispatched at or after dead-letter creation', async () => {
+      setRows([makeRow({ createdAt: new Date('2026-01-01T00:01:00.000Z') })]);
+      (events.update as jest.Mock).mockResolvedValueOnce({ affected: 0 });
+      (events.findOne as jest.Mock).mockResolvedValueOnce({ lastDispatchAt: new Date('2026-01-01T00:01:05.000Z') });
+
+      const res = await makeSvc().redriveInstance('p', 'i', null);
+
+      expect(res.redriven).toBe(0);
+      expect(ingressEnqueue.enqueue).not.toHaveBeenCalled();
+      expect(repo.update).toHaveBeenLastCalledWith({ id: 'f-guard' }, { redriven: true, claimedAt: null });
+    });
+
+    it('retires and clears event payload without enqueueing when a reconciler job already completed', async () => {
+      setRows([makeRow()]);
+      (ingressEnqueue.existingJobState as jest.Mock).mockResolvedValueOnce('completed');
+
+      const res = await makeSvc().redriveInstance('p', 'i', null);
+
+      expect(res.redriven).toBe(0);
+      expect(ingressEnqueue.enqueue).not.toHaveBeenCalled();
+      expect(repo.update).toHaveBeenLastCalledWith({ id: 'f-guard' }, { redriven: true, claimedAt: null });
+      expect(events.update).toHaveBeenLastCalledWith(
+        {
+          pluginId: 'p',
+          instanceId: 'i',
+          providerDeliveryId: 'd-guard',
+          dispatchState: 'dispatched',
+          payload: Not(IsNull()),
+        },
+        { payload: null, lastDispatchAt: expect.any(Date) as Date },
+      );
+    });
+
+    it.each(['waiting', 'active', 'delayed', 'prioritized', 'waiting-children'] as const)(
+      'restores event to pending and retires DLQ row without enqueueing when an existing job is %s',
+      async state => {
+        setRows([makeRow()]);
+        (ingressEnqueue.existingJobState as jest.Mock).mockResolvedValueOnce(state);
+
+        const res = await makeSvc().redriveInstance('p', 'i', null);
+
+        expect(res.redriven).toBe(0);
+        expect(ingressEnqueue.enqueue).not.toHaveBeenCalled();
+        expect(events.update).toHaveBeenLastCalledWith(
+          {
+            pluginId: 'p',
+            instanceId: 'i',
+            providerDeliveryId: 'd-guard',
+            dispatchState: 'dispatched',
+            payload: Not(IsNull()),
+          },
+          { dispatchState: 'pending' },
+        );
+        expect(repo.update).toHaveBeenLastCalledWith({ id: 'f-guard' }, { redriven: true, claimedAt: null });
+      },
+    );
+
+    it('puts back the row and event and skips enqueueing when existingJobState returns unreachable', async () => {
+      const unreachableRow = makeRow({ id: 'f-unreach', deliveryId: 'd-unreach' });
+      const healthyRow = makeRow({ id: 'f-next', deliveryId: 'd-next' });
+      setRows([unreachableRow, healthyRow]);
+      (ingressEnqueue.existingJobState as jest.Mock)
+        .mockResolvedValueOnce('unreachable')
+        .mockResolvedValueOnce(undefined);
+      const warned = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation(() => undefined);
+
+      try {
+        const res = await makeSvc().redriveInstance('p', 'i', null);
+
+        expect(res.redriven).toBe(1);
+        expect(ingressEnqueue.enqueue).toHaveBeenCalledTimes(1);
+        expect(ingressEnqueue.enqueue).toHaveBeenCalledWith(
+          expect.objectContaining({ deliveryId: 'd-next' }),
+          expect.stringMatching(/^redrive:f-next:0:.+/),
+          expect.any(AbortSignal),
+        );
+        expect(repo.update).toHaveBeenCalledWith({ id: 'f-unreach' }, { claimedAt: null });
+        expect(events.update).toHaveBeenCalledWith(
+          {
+            pluginId: 'p',
+            instanceId: 'i',
+            providerDeliveryId: 'd-unreach',
+            dispatchState: 'dispatched',
+            payload: Not(IsNull()),
+          },
+          { dispatchState: 'pending' },
+        );
+        expect(warned).toHaveBeenCalledWith(
+          expect.stringContaining('unreachable'),
+          expect.objectContaining({
+            id: 'f-unreach',
+            deliveryId: 'd-unreach',
+            action: 'ingress_redrive_queue_unreachable',
+          }),
+        );
+      } finally {
+        warned.mockRestore();
+      }
+    });
+
+    it('puts back the row and held event before rethrowing when existingJobState rejects', async () => {
+      const lookupErr = new Error('redis socket closed');
+      setRows([makeRow()]);
+      (ingressEnqueue.existingJobState as jest.Mock).mockRejectedValueOnce(lookupErr);
+
+      await expect(makeSvc().redriveInstance('p', 'i', null)).rejects.toBe(lookupErr);
+
+      expect(ingressEnqueue.enqueue).not.toHaveBeenCalled();
+      expect((repo.update as jest.Mock).mock.calls).toEqual([
+        claim('f-guard'),
+        [{ id: 'f-guard' }, { claimedAt: null }],
+      ]);
+      expect(events.update).toHaveBeenLastCalledWith(
+        {
+          pluginId: 'p',
+          instanceId: 'i',
+          providerDeliveryId: 'd-guard',
+          dispatchState: 'dispatched',
+          payload: Not(IsNull()),
+        },
+        { dispatchState: 'pending' },
+      );
+    });
+
+    it('stamps dispatched and lastDispatchAt on ingress_events when inline redrive succeeds', async () => {
+      setRows([makeRow()]);
+      (ingressEnqueue.enqueue as jest.Mock).mockResolvedValueOnce({ outcome: 'dispatched' });
+
+      const res = await makeSvc().redriveInstance('p', 'i', null);
+
+      expect(res.redriven).toBe(1);
+      expect(events.update).toHaveBeenLastCalledWith(
+        {
+          pluginId: 'p',
+          instanceId: 'i',
+          providerDeliveryId: 'd-guard',
+          dispatchState: In(['pending', 'dispatched', 'failed']),
+        },
+        { dispatchState: 'dispatched', lastDispatchAt: expect.any(Date) as Date, payload: null },
+      );
+    });
+
+    it('tolerates sub-second clock skew when detecting an already-dispatched event', async () => {
+      setRows([makeRow({ createdAt: new Date('2026-01-01T00:01:00.500Z') })]);
+      (events.update as jest.Mock).mockResolvedValueOnce({ affected: 0 });
+      // Node clock 400ms behind database server clock: still within the 1s skew window.
+      (events.findOne as jest.Mock).mockResolvedValueOnce({ lastDispatchAt: new Date('2026-01-01T00:01:00.100Z') });
+
+      const res = await makeSvc().redriveInstance('p', 'i', null);
+
+      expect(res.redriven).toBe(0);
+      expect(ingressEnqueue.enqueue).not.toHaveBeenCalled();
+      expect(repo.update).toHaveBeenLastCalledWith({ id: 'f-guard' }, { redriven: true, claimedAt: null });
     });
   });
 });

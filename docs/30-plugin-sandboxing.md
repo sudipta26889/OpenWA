@@ -32,9 +32,25 @@ from disk is user-installed and sandboxed.
   access — see the limits below). Verbs are allowlisted — a worker cannot invoke an arbitrary host
   method — and the router validates the string and mapping-key args before they reach a host service
   (other positional args are passed through as declared types, not re-checked). `ctx.net.fetch` is
-  additionally bounded by the host SSRF guard and the manifest `net.allow` host list, so outbound
-  HTTP through `ctx.net.fetch` is neither ambient nor unrestricted; a direct Node socket opened by
-  the worker is not covered (see the limits below).
+  additionally bounded by the host SSRF guard, the effective host allowlist (`net.allow` plus the
+  `https` origins of `net.allowConfigHosts` config keys across base config, active session
+  overrides, and enabled integration instances), and concurrency caps (at most **8** concurrent
+  fetches per plugin within a global cap of **16** across all plugins, each response body capped at
+  10 MiB), so outbound HTTP through `ctx.net.fetch` is neither ambient nor unrestricted; a direct
+  Node socket opened by the worker is not covered (see the limits below). `ctx.storage.set`
+  serializes plain JSON-serializable values host-side as compact JSON, rejecting binary payloads
+  (`TypedArray`, `Buffer`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`) and enforcing the
+  per-plugin byte quota (`PLUGIN_STORAGE_MAX_BYTES`, default 50 MiB) before `JSON.stringify` runs.
+- **Capability argument limits.** Before routing any `ctx.*` call, the host checks its arguments against
+  expanded value, nesting-depth, and expanded-byte budgets (`capability arguments rejected: ...` on
+  refusal; results returned to the worker are not checked): every capability call except `ctx.storage.set`
+  is capped at **50,000** expanded values (every visit to a shared reference counts; property keys do not),
+  depth **32**, and **4 MiB** (**128 MiB** for `ctx.net.fetch` and `ctx.conversations.send`).
+  `ctx.storage.set` admits up to **100,000** expanded values and depth **32**, with bytes bounded by
+  `PLUGIN_STORAGE_MAX_BYTES` instead of the IPC byte cap. The value budget bounds how wide a stored value
+  can be; how long one write can hold the gateway is bounded by the storage size estimate against
+  `PLUGIN_STORAGE_MAX_BYTES` (the estimate can undercount strings that grow when escaped or UTF-8 encoded),
+  since one long string is a single value.
 - **Host-initiated dispatches are mediated too.** Besides hooks, the host drives two other bridges into
   the worker over the same request/reply channel: inbound webhooks
   (`ctx.registerWebhook`, gated by the `webhook:ingress` permission and dropped for any route the
@@ -44,9 +60,13 @@ from disk is user-installed and sandboxed.
   the plugin no listening socket and no route of its own — there is no `ctx.api` or `ctx.router`; the
   host terminates, authenticates and enqueues the delivery first.
 - **Hook safety.** Hook handlers run in the worker and are dispatched with a **time budget**
-  (`SANDBOX_HOOK_TIMEOUT_MS`, a hardcoded 5s). A slow or wedged handler is skipped (`continue: true`)
-  once the budget runs out, so each sandboxed subscriber can delay the hook chain by at most 5 s per
-  event, never indefinitely, but for a chat clear's deletions (below). `message:persisted` and
+  (`SANDBOX_HOOK_TIMEOUT_MS`, a hardcoded 5s). By default, a slow, throwing, or wedged handler is
+  skipped (`continue: true`, fail-open) once the budget runs out, so each sandboxed subscriber can
+  delay the hook chain by at most 5 s per event, never indefinitely, but for a chat clear's deletions
+  (below). Set `HOOK_PRE_EGRESS_FAIL_CLOSED=true` to fail closed on pre-egress hooks
+  (`message:sending` and `webhook:before`): when enabled, a hook throw, timeout, or worker crash
+  aborts the outbound send (`400`) or cancels that webhook delivery instead of letting unscreened
+  traffic proceed. `message:persisted` and
   `message:deleted`, which the gateway fires for every message it stores or removes, never hold it for their
   handlers: the worker receives at most `SANDBOX_PACED_HOOK_LANES` (16) of them at a time, those of one
   message in the order they were fired, each with its own budget, and their result neither stops nor changes
@@ -143,7 +163,7 @@ process can do to the host; it does not confine a plugin away from anything that
   - the data volume: the SQLite database, session auth state and `data/.env.generated`;
   - in the bundled compose stack, the `docker-proxy` sidecar at `tcp://docker-proxy:2375`, which can
     create a container with a host bind-mount (see
-    [SECURITY.md](../SECURITY.md#docker-socket-proxy--scope-and-residual-risk)). If you do not use the
+    [SECURITY.md](../SECURITY.md#docker-socket-proxy---scope-and-residual-risk)). If you do not use the
     built-in datastore orchestration, disable the proxy with the `docker-compose.override.yml` recipe
     in the `docker-proxy` comments of `docker-compose.yml`. The Helm chart ships no proxy.
 - **Plugins you do not fully trust** do not belong in the OpenWA process: run them in a separate
@@ -166,14 +186,20 @@ in-process plugin that calls it fails loud rather than silently never firing —
 1. **Capability calls are remote.** They were already `async`; they now genuinely cross a thread
    boundary. Nothing to change in usage.
 2. **Only serializable data crosses.** Hook payloads and capability args/results must be
-   structured-clone-safe — plain objects, arrays, primitives, `Date`, typed arrays. **No functions,
-   no class instances with methods, no live references.**
+   structured-clone-safe (plain objects, arrays, primitives, `Date`, typed arrays for `ctx.net.fetch`
+   request bodies). **No functions, no class instances with methods, no live references.** For
+   `ctx.storage.set`, values must be plain JSON-serializable data (stored host-side as compact JSON):
+   binary payloads (`TypedArray`, `Buffer`, `ArrayBuffer`, `SharedArrayBuffer`, `DataView`) are
+   rejected before `JSON.stringify`, and the per-plugin storage byte cap is checked prior to
+   stringification.
 3. **No ambient host access.** `require('fs')`/`process` etc. still exist in the worker but must not
-   be relied on as a capability — anything the plugin legitimately needs should be a declared
+   be relied on as a capability: anything the plugin legitimately needs should be a declared
    capability.
 4. **Declare your permissions.** A capability call is denied unless the manifest declares it:
    `messages:send` for `ctx.messages`, `engine:read` for `ctx.engine`, `net:fetch` for `ctx.net.fetch`
-   (plus a `net.allow` host list), `conversation:send` for `ctx.conversations` / `ctx.handover` /
+   (plus `net.allow` and/or `net.allowConfigHosts`, subject to a fair-share cap of 8 concurrent
+   fetches per plugin within the global cap of 16), `conversation:send` for `ctx.conversations` /
+   `ctx.handover` /
    `ctx.mappings`, `webhook:ingress` for `ctx.registerWebhook` (enforced at load and again at route
    subscription), `search:provide` for `ctx.registerSearchProvider` (enforced when the declaration
    reaches the host), and `storage:use` for `ctx.storage`. Storage was already confined to a
@@ -186,15 +212,24 @@ Built-in plugins were unaffected and still run in-process.
 
 ## Configuration
 
-| Constant                                                   | Value   | Purpose                                                                                                                                    |
-| ---------------------------------------------------------- | ------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `SANDBOX_MAX_OLD_GEN_MB` (worker `maxOldGenerationSizeMb`) | 256     | per-plugin V8-heap cap; a heap OOM kills the worker, not the host (native/Buffer memory is outside it, see the memory-kind boundary above) |
-| `SANDBOX_HOOK_TIMEOUT_MS`                                  | 5000 ms | budget before a sandboxed hook handler is skipped                                                                                          |
-| `SANDBOX_PACED_HOOK_LANES`                                 | 16      | `message:persisted` and `message:deleted` dispatches one plugin runs at once, half of `SANDBOX_MAX_INFLIGHT_CAPS`; per message in order    |
-| `SANDBOX_MAX_QUEUED_HOOKS`                                 | 10000   | waiting `message:persisted`, `message:deleted` or a purge's deletions per plugin, counted apart; past it one is refused (a purge waits)    |
-| `SANDBOX_MAX_QUEUED_HOOK_BYTES`                            | 64 MiB  | serialized bytes of each count's waiting dispatches (inline media included); one past it is refused unless none of its count waits         |
+| Constant                                                   | Value           | Purpose                                                                                                                                    |
+| ---------------------------------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `SANDBOX_MAX_OLD_GEN_MB` (worker `maxOldGenerationSizeMb`) | 256             | per-plugin V8-heap cap; a heap OOM kills the worker, not the host (native/Buffer memory is outside it, see the memory-kind boundary above) |
+| `SANDBOX_HOOK_TIMEOUT_MS`                                  | 5000 ms         | budget before a sandboxed hook handler is skipped                                                                                          |
+| `SANDBOX_PACED_HOOK_LANES`                                 | 16              | `message:persisted` and `message:deleted` dispatches one plugin runs at once, half of `SANDBOX_MAX_INFLIGHT_CAPS`; per message in order    |
+| `SANDBOX_MAX_QUEUED_HOOKS`                                 | 10000           | waiting `message:persisted`, `message:deleted` or a purge's deletions per plugin, counted apart; past it one is refused (a purge waits)    |
+| `SANDBOX_MAX_QUEUED_HOOK_BYTES`                            | 64 MiB          | serialized bytes of each count's waiting dispatches (inline media included); one past it is refused unless none of its count waits         |
+| `MAX_INFLIGHT_FETCHES` / `MAX_INFLIGHT_FETCHES_PER_PLUGIN` | 16 / 8          | global and per-plugin fair-share concurrency caps on `ctx.net.fetch` (10 MiB max buffered response body per request)                       |
+| `MAX_CAP_ARGS_NODES` / `MAX_STORAGE_SET_ARGS_NODES`        | 50000 / 100000  | expanded value-count caps for worker capability arguments (`100000` for `ctx.storage.set`, `50000` for all other verbs)                    |
+| `MAX_CAP_ARGS_DEPTH`                                       | 32              | maximum nesting depth for worker capability arguments                                                                                      |
+| `MAX_CAP_ARGS_BYTES` / `MAX_CAP_MEDIA_ARGS_BYTES`          | 4 MiB / 128 MiB | expanded IPC byte ceilings for capability arguments (`128 MiB` for `ctx.net.fetch` and `ctx.conversations.send`)                           |
 
-All are hardcoded constants (`SANDBOX_MAX_OLD_GEN_MB` in `plugin-loader.service.ts`, `SANDBOX_HOOK_TIMEOUT_MS`
-in `plugin-sandbox-bridge.ts`, `SANDBOX_PACED_HOOK_LANES`, `SANDBOX_MAX_QUEUED_HOOKS` and
-`SANDBOX_MAX_QUEUED_HOOK_BYTES` in `sandbox/plugin-worker-host.ts`) — **none
-is an environment variable**, so changing one requires a code change.
+All of the constants above are hardcoded (`SANDBOX_MAX_OLD_GEN_MB` in `plugin-loader.service.ts`,
+`SANDBOX_HOOK_TIMEOUT_MS` in `plugin-sandbox-bridge.ts`, `SANDBOX_PACED_HOOK_LANES`,
+`SANDBOX_MAX_QUEUED_HOOKS`, `SANDBOX_MAX_QUEUED_HOOK_BYTES`, `MAX_CAP_ARGS_NODES`,
+`MAX_STORAGE_SET_ARGS_NODES`, `MAX_CAP_ARGS_DEPTH`, `MAX_CAP_ARGS_BYTES`, and
+`MAX_CAP_MEDIA_ARGS_BYTES` in `sandbox/plugin-worker-host.ts`, and the `ctx.net.fetch` concurrency caps
+in `plugin-net.ts`). Operator-configurable environment
+variables for plugin execution include `HOOK_PRE_EGRESS_FAIL_CLOSED` (default `false`; set `true` to
+block `message:sending` and `webhook:before` when a hook fails, times out, or crashes),
+`PLUGIN_STORAGE_MAX_BYTES` (default 50 MiB), and `PLUGIN_CAP_TIMEOUT_MS`.

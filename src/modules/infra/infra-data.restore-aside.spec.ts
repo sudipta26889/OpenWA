@@ -7,6 +7,7 @@ import { DataSource, type QueryRunner } from 'typeorm';
 import { BetterSqlite3QueryRunner } from 'typeorm/driver/better-sqlite3/BetterSqlite3QueryRunner';
 import { InfraDataService, type InfraExportDataResult } from './infra-data.service';
 import { readExport } from '../../../test/helpers/read-export';
+import { mainThreadStatements } from '../../../test/helpers/main-thread-statements';
 import { createSqlitePrepareDatabase, type SqliteJournalMode } from '../../database/sqlite-pragmas';
 import * as sqliteCheckpoint from '../../database/sqlite-checkpoint';
 import { LoggerService } from '../../common/services/logger.service';
@@ -15,6 +16,7 @@ import { Session, SessionStatus } from '../session/entities/session.entity';
 import { Webhook } from '../webhook/entities/webhook.entity';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
 import { MessageBatch } from '../message/entities/message-batch.entity';
+import { MessageBatchResult } from '../message/entities/message-batch-result.entity';
 import { Template } from '../template/entities/template.entity';
 import { BaileysStoredMessage } from '../../engine/adapters/baileys-stored-message.entity';
 import { LidMapping } from '../../engine/identity/lid-mapping.entity';
@@ -28,12 +30,14 @@ import { IntegrationDeliveryFailure } from '../integration/entities/integration-
 import { StatusUpdate } from '../status-store/entities/status-update.entity';
 import { SendIdempotencyKey } from '../message/entities/send-idempotency-key.entity';
 import { AutomationRule } from '../automation/entities/automation-rule.entity';
+import { PacingChatSpelling } from '../message/entities/pacing-chat-spelling.entity';
 
 const ENTITIES = [
   Session,
   Webhook,
   Message,
   MessageBatch,
+  MessageBatchResult,
   Template,
   BaileysStoredMessage,
   LidMapping,
@@ -46,6 +50,7 @@ const ENTITIES = [
   IntegrationDeliveryFailure,
   StatusUpdate,
   AutomationRule,
+  PacingChatSpelling,
   SendIdempotencyKey,
 ];
 
@@ -263,6 +268,22 @@ describe.each<SqliteJournalMode>(['WAL', 'DELETE'])('a SQLite file restore (%s j
   });
 
   if (journal === 'WAL') {
+    // A message that keeps its media inline stores it ahead of most of its columns, and a statement that removes the row
+    // reads all of it on the event loop: a reader thread reads the rows of each statement first.
+    it('has a reader thread read the rows it clears ahead of the statements that clear them', async () => {
+      await ds.getRepository(Message).update({ id: 'old' }, { metadata: { media: { data: 'QUFB'.repeat(200_000) } } });
+
+      const { result, timeline } = await mainThreadStatements(ds, () => service().importData({ tables: archive }), {
+        allConnections: true,
+      });
+
+      expect(result).toMatchObject({ imported: true });
+      const events = timeline.filter(event => /\bmessages\b/.test(event.sql));
+      const removal = events.findIndex(event => !event.op && /^DELETE FROM messages\b/.test(event.sql));
+      expect(removal).toBeGreaterThan(0);
+      expect(events[removal - 1]).toMatchObject({ op: 'drain' });
+    });
+
     it('leaves its WAL to a checkpoint off the main thread, done before the callers it held go on', async () => {
       // Bodies large enough that the restore's WAL passes SQLite's automatic checkpoint threshold of 1000 pages.
       const tables = { ...archive, messages: archive.messages?.map(row => ({ ...row, body: 'x'.repeat(8_000) })) };

@@ -10,6 +10,7 @@ import { RedriveService } from './redrive.service';
 import { INGRESS_SHUTDOWN_WAIT_MS } from './integration.constants';
 import { IngressJobData } from '../queue/processors/ingress.processor';
 import { ConfigService } from '@nestjs/config';
+import * as offThreadReads from '../../database/off-thread-reads';
 
 const OPTS: IngressReconcilerOptions = { intervalMs: 60_000, graceMs: 60_000, batchSize: 50, maxAttempts: 5 };
 
@@ -514,6 +515,52 @@ describe('IngressReconcilerService.sweep', () => {
     expect(await failures.count({ where: { deliveryId: 'd-1', redriven: false } })).toBe(0);
   });
 
+  // As when shutdown begins while a reader thread reads a row ahead of its read: the row is not read, as one the pass
+  // had not reached yet.
+  describe('when shutdown begins during the read ahead of a row', () => {
+    const shutDownDuringReadAhead = () => {
+      let destroyed: Promise<void> | undefined;
+      const warm = jest.spyOn(offThreadReads, 'warmFind').mockImplementation(() => {
+        destroyed ??= service.onModuleDestroy();
+        return Promise.resolve();
+      });
+      return { warm, destroyed: () => destroyed };
+    };
+
+    it('reads no row of the sweep', async () => {
+      await insertEvent();
+      const read = jest.spyOn(events, 'findOneBy');
+      const { warm, destroyed } = shutDownDuringReadAhead();
+      try {
+        await service.sweep(OPTS);
+        await destroyed();
+        expect(warm).toHaveBeenCalledTimes(1);
+        expect(read).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect((await stored('ev-1')).dispatchState).toBe('pending');
+      } finally {
+        warm.mockRestore();
+        read.mockRestore();
+      }
+    });
+
+    it('reads no row of the hand-off of aged pending events', async () => {
+      await insertEvent();
+      const read = jest.spyOn(events, 'findOneBy');
+      const { warm, destroyed } = shutDownDuringReadAhead();
+      try {
+        expect(await service.deadLetterAgedPending(new Date())).toBe(0);
+        await destroyed();
+        expect(warm).toHaveBeenCalledTimes(1);
+        expect(read).not.toHaveBeenCalled();
+        expect(await failures.count()).toBe(0);
+      } finally {
+        warm.mockRestore();
+        read.mockRestore();
+      }
+    });
+  });
+
   describe('when another writer dead-letters the same event concurrently', () => {
     // Below any random UUID, so the sweep's own row always holds the higher id.
     const LOW_ID = '00000000-0000-4000-8000-000000000000';
@@ -931,6 +978,24 @@ describe('IngressReconcilerService.sweep', () => {
       await service.sweep(OPTS);
 
       expect(await stored(id)).toMatchObject({ dispatchState: 'dispatched', dispatchAttempts: 0, payload: null });
+    });
+
+    it('does not retire a fresh DLQ row when the worker already settled the event as failed before the CAS update', async () => {
+      const id = await insertEvent();
+      queue.getJobState.mockResolvedValue('unknown');
+      let freshDlqId = '';
+      queue.add.mockImplementation(async () => {
+        // Worker runs the newly added job immediately, exhausts attempts, marks event 'failed',
+        // and inserts a fresh open DLQ row before enqueue() returns to the reconciler.
+        await events.update({ id }, { dispatchState: 'failed', payload: null });
+        const fresh = await processorDeadLetter();
+        freshDlqId = fresh.id;
+      });
+
+      await service.sweep(OPTS);
+
+      expect(await stored(id)).toMatchObject({ dispatchState: 'failed', dispatchAttempts: 0, payload: null });
+      expect((await failures.findOneByOrFail({ id: freshDlqId })).redriven).toBe(false);
     });
 
     it('spends one attempt of the budget per replay of a job that keeps vanishing, then dead-letters it', async () => {
@@ -1354,6 +1419,24 @@ describe('IngressReconcilerService.sweep', () => {
     expect(await stored(id)).toMatchObject({ dispatchState: 'pending', dispatchAttempts: 4 });
     expect((await stored(id)).payload).not.toBeNull();
     expect(await failures.count()).toBe(0);
+  });
+
+  it('does not clobber a concurrently settled row when a non-terminal inline replay fails', async () => {
+    const id = await insertEvent({ dispatchAttempts: 1 });
+    enqueue.mockImplementationOnce(async () => {
+      // Simulate another replica or redrive settling the row while this inline replay was in flight.
+      await events.update({ id }, { dispatchState: 'dispatched', payload: null, dispatchAttempts: 2 });
+      return { outcome: 'failed', error: 'handler failed' };
+    });
+
+    const stats = await service.sweep(OPTS);
+
+    expect(stats).toMatchObject({ scanned: 1, failed: 1 });
+    expect(await stored(id)).toMatchObject({
+      dispatchState: 'dispatched',
+      dispatchAttempts: 2,
+      payload: null,
+    });
   });
 });
 

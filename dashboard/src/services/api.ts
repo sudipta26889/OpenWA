@@ -405,6 +405,30 @@ export interface ChatMessage {
     call?: { video: boolean; missed: boolean };
     /** Business prompt choices (Baileys). Present on inbound prompts that offer buttons. */
     buttons?: Array<{ id: string; text: string }>;
+    /** The album a photo or video belongs to (Baileys); `index` only on an album this gateway sent. */
+    album?: { id: string; index?: number };
+    /** On an HD copy (Baileys): the id of the standard-quality message it copies. */
+    hdCopyOf?: string;
+    /** The Click-to-WhatsApp ad a message was sent from (Baileys), as its sender's client reported it. */
+    adReferral?: {
+      sourceType?: string;
+      sourceId?: string;
+      sourceUrl?: string;
+      sourceApp?: string;
+      title?: string;
+      body?: string;
+      mediaType?: 'image' | 'video';
+      thumbnailUrl?: string;
+      ctwaClid?: string;
+      greetingMessageBody?: string;
+      automatedGreetingMessageShown?: boolean;
+      showAdAttribution?: boolean;
+      conversionSource?: string;
+      entryPointConversionSource?: string;
+      entryPointConversionApp?: string;
+      entryPointConversionExternalSource?: string;
+      entryPointConversionExternalMedium?: string;
+    };
   };
 }
 
@@ -913,19 +937,103 @@ async function handleErrorResponse<T>(response: Response, sentActorId: string | 
   throw err;
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const LONG_REQUEST_TIMEOUT_MS = 120_000;
+export const DATA_MIGRATION_TIMEOUT_MS = 300_000;
+// The hour the gateway gives an export (EXPORT_MAX_DURATION_MS). A restore answers once, when it has finished, and an
+// export's keepalive spaces can be held by a buffering proxy, so neither is given up on sooner.
+export const DATA_BACKUP_TIMEOUT_MS = 60 * 60_000;
+
+/** What a request that got no answer in time is rejected with; the toast shows its own text for it. */
+export const REQUEST_TIMEOUT_MESSAGE = 'The gateway did not answer in time';
+
+// fetch(), given up once nothing has arrived for `timeoutMs`: no response yet, or no further piece of its body.
+// A response that keeps arriving is never cut, however long it takes. 0 means no bound.
+async function fetchWithin(
+  url: string,
+  init: RequestInit,
+  callerSignal: AbortSignal | null | undefined,
+  timeoutMs: number,
+): Promise<Response> {
+  if (!(timeoutMs > 0)) return fetch(url, { ...init, signal: callerSignal ?? undefined });
+  const quiet = new AbortController();
+  const timeout = new DOMException(REQUEST_TIMEOUT_MESSAGE, 'TimeoutError');
+  let timedOut = false;
+  // The timer runs only while this waits on the network, so none is left behind when the body ends.
+  const waitFor = async <T>(arrival: Promise<T>): Promise<T> => {
+    const timer = setTimeout(() => {
+      timedOut = true;
+      quiet.abort(timeout);
+    }, timeoutMs);
+    try {
+      return await arrival;
+    } catch (error) {
+      throw timedOut ? timeout : error;
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  const leave = () => quiet.abort(callerSignal?.reason);
+  const settled = () => callerSignal?.removeEventListener('abort', leave);
+  if (callerSignal?.aborted) leave();
+  else callerSignal?.addEventListener('abort', leave, { once: true });
+  let response: Response;
+  try {
+    response = await waitFor(fetch(url, { ...init, signal: quiet.signal }));
+  } catch (error) {
+    settled();
+    throw error;
+  }
+  // Bodiless responses (204/205/304) have nothing left for the caller's abort to stop.
+  if (!response.body) {
+    if (response.status === 204 || response.status === 205 || response.status === 304) settled();
+    return response;
+  }
+  // Keep custom response readers intact when a caller/double overrides json/text/blob directly.
+  if (Object.hasOwn(response, 'json') || Object.hasOwn(response, 'text') || Object.hasOwn(response, 'blob')) {
+    return response;
+  }
+  const reader = response.body.getReader();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await waitFor(reader.read());
+        if (done) {
+          settled();
+          controller.close();
+        } else controller.enqueue(value);
+      } catch (error) {
+        settled();
+        controller.error(error);
+      }
+    },
+    cancel: reason => {
+      settled();
+      return reader.cancel(reason);
+    },
+  });
+  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers });
+}
+
+async function request<T>(endpoint: string, options: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
   const url = `${API_BASE_URL}${endpoint}`;
   const sentActorId = getActiveApiKeyId();
+  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal: callerSignal, ...fetchOptions } = options;
 
   // For FormData (file uploads) let the browser set multipart/form-data + boundary itself.
-  const isFormData = options.body instanceof FormData;
+  const isFormData = fetchOptions.body instanceof FormData;
   const headers: HeadersInit = {
     ...(isFormData ? {} : { 'Content-Type': 'application/json' }),
     [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE,
-    ...options.headers,
+    ...fetchOptions.headers,
   };
 
-  const response = await fetch(url, { ...options, credentials: 'include', headers });
+  const response = await fetchWithin(
+    url,
+    { ...fetchOptions, credentials: 'include', headers },
+    callerSignal,
+    timeoutMs,
+  );
 
   if (!response.ok) {
     return handleErrorResponse<T>(response, sentActorId);
@@ -939,12 +1047,17 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 }
 
 /** Like {@link request} but returns the raw response text, e.g. a plugin's HTML config-UI bundle. */
-async function requestText(endpoint: string): Promise<string> {
+async function requestText(endpoint: string, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<string> {
   const sentActorId = getActiveApiKeyId();
-  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-    credentials: 'include',
-    headers: { [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE },
-  });
+  const response = await fetchWithin(
+    `${API_BASE_URL}${endpoint}`,
+    {
+      credentials: 'include',
+      headers: { [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE },
+    },
+    undefined,
+    timeoutMs,
+  );
 
   if (!response.ok) {
     return handleErrorResponse<string>(response, sentActorId);
@@ -954,7 +1067,11 @@ async function requestText(endpoint: string): Promise<string> {
 }
 
 /** Like {@link request} but returns a Blob, e.g. for status media downloads. */
-async function requestBlob(endpoint: string, signal?: AbortSignal): Promise<Blob> {
+async function requestBlob(
+  endpoint: string,
+  callerSignal?: AbortSignal,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+): Promise<Blob> {
   const url = `${API_BASE_URL}${endpoint}`;
   const sentActorId = getActiveApiKeyId();
 
@@ -962,7 +1079,7 @@ async function requestBlob(endpoint: string, signal?: AbortSignal): Promise<Blob
     [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE,
   };
 
-  const response = await fetch(url, { credentials: 'include', headers, signal });
+  const response = await fetchWithin(url, { credentials: 'include', headers }, callerSignal, timeoutMs);
 
   if (!response.ok) {
     return handleErrorResponse<Blob>(response, sentActorId);
@@ -971,45 +1088,127 @@ async function requestBlob(endpoint: string, signal?: AbortSignal): Promise<Blob
   return response.blob();
 }
 
+export const LOGOUT_TIMEOUT_MS = 5_000;
+const LOGOUT_RETRY_DELAY_MS = 150;
+
+export interface DeleteSessionResult {
+  ok: boolean;
+  status?: number;
+}
+
+function waitWithDeadline(promise: Promise<unknown>, timeoutMs: number): Promise<void> {
+  if (timeoutMs <= 0) return Promise.resolve();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return Promise.race([
+    promise.then(
+      () => undefined,
+      () => undefined,
+    ),
+    new Promise<void>(resolve => {
+      timer = setTimeout(resolve, timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer !== undefined) clearTimeout(timer);
+  });
+}
+
+function attemptDeleteSession(timeoutMs: number): Promise<DeleteSessionResult> {
+  const controller = new AbortController();
+  const req = fetch(`${API_BASE_URL}/auth/session`, {
+    method: 'DELETE',
+    credentials: 'include',
+    keepalive: true,
+    signal: controller.signal,
+    headers: {
+      [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE,
+    },
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(
+      () => {
+        controller.abort();
+        reject(new DOMException('Sign-out timed out', 'TimeoutError'));
+      },
+      Math.max(0, timeoutMs),
+    );
+  });
+  return Promise.race([req, timeout])
+    .then(async (response): Promise<DeleteSessionResult> => {
+      // Only the gateway's own answer signs out: when reached, it answers 200 with { ok: true }.
+      // A proxy's status or page does not revoke the cookie.
+      const body: unknown = response.ok ? await response.json().catch(() => null) : null;
+      return { ok: (body as { ok?: unknown } | null)?.ok === true, status: response.status };
+    })
+    .catch((): DeleteSessionResult => ({ ok: false }))
+    .finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    });
+}
+
+function isTransientDeleteFailure(result: DeleteSessionResult): boolean {
+  if (result.ok) return false;
+  return result.status === undefined || result.status >= 500 || result.status === 429 || result.status === 408;
+}
+
 let pendingLogout: Promise<void> = Promise.resolve();
 
 export const authApi = {
-  createSession: async (apiKey: string) => {
-    // Wait for any in-flight logout DELETE so a slow Set-Cookie Max-Age=0 response cannot clear
-    // the freshly created session cookie on rapid logout-then-relogin.
-    await pendingLogout;
-    return fetch(`${API_BASE_URL}/auth/session`, {
-      method: 'POST',
-      credentials: 'include',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-API-Key': apiKey,
-        [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE,
+  createSession: async (apiKey: string, options?: { logoutWaitMs?: number; timeoutMs?: number }) => {
+    // Wait for any in-flight logout DELETE (bounded so a hung network cannot block sign-in forever)
+    // so a slow Set-Cookie Max-Age=0 response cannot clear the freshly created session cookie on
+    // rapid logout-then-relogin.
+    await waitWithDeadline(pendingLogout, options?.logoutWaitMs ?? LOGOUT_TIMEOUT_MS);
+    return fetchWithin(
+      `${API_BASE_URL}/auth/session`,
+      {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Key': apiKey,
+          [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE,
+        },
       },
-    });
+      undefined,
+      options?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    );
   },
-  getSession: () =>
-    fetch(`${API_BASE_URL}/auth/session`, {
-      method: 'GET',
-      credentials: 'include',
-      headers: {
-        [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE,
+  getSession: (options?: { timeoutMs?: number }) =>
+    fetchWithin(
+      `${API_BASE_URL}/auth/session`,
+      {
+        method: 'GET',
+        credentials: 'include',
+        headers: {
+          [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE,
+        },
       },
-    }),
-  deleteSession: () => {
-    const req = fetch(`${API_BASE_URL}/auth/session`, {
-      method: 'DELETE',
-      credentials: 'include',
-      keepalive: true,
-      headers: {
-        [DASHBOARD_CSRF_HEADER]: DASHBOARD_CSRF_HEADER_VALUE,
-      },
-    });
-    pendingLogout = req.then(
+      undefined,
+      options?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    ),
+  deleteSession: (options?: { timeoutMs?: number; retryDelayMs?: number }): Promise<DeleteSessionResult> => {
+    const timeoutMs = options?.timeoutMs ?? LOGOUT_TIMEOUT_MS;
+    const retryDelayMs = options?.retryDelayMs ?? LOGOUT_RETRY_DELAY_MS;
+    const deadline = Date.now() + timeoutMs;
+    const first = attemptDeleteSession(timeoutMs);
+    const run = (async (): Promise<DeleteSessionResult> => {
+      const result = await first;
+      if (!isTransientDeleteFailure(result)) return result;
+      const remainingBeforeWait = deadline - Date.now();
+      if (remainingBeforeWait <= 0) return result;
+      if (retryDelayMs > 0 && remainingBeforeWait > retryDelayMs) {
+        await new Promise<void>(resolve => setTimeout(resolve, retryDelayMs));
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) return result;
+      return attemptDeleteSession(remaining);
+    })();
+    pendingLogout = run.then(
       () => undefined,
       () => undefined,
     );
-    return req;
+    return run;
   },
 };
 
@@ -1019,11 +1218,53 @@ export const authApi = {
 
 const enc = encodeURIComponent;
 
+const idempotencyHeaders = (idempotencyKey?: string): Record<string, string> | undefined =>
+  idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined;
+
 /** Safety cap on paginated chat and contact list walks so a non-terminating server cannot loop forever. */
 export const MAX_PAGINATED_LIST_ITEMS = 50_000;
 
+/** The rows each page of a list walk reads again from the page before (see requestAllPages). */
+const PAGE_OVERLAP = 100;
+
+/**
+ * Every row of a list route that answers at most 1000 rows, the first 1000 when no window is named: the first page
+ * goes out as the plain path, and a short page is the last one. A page still throttled after the retries fails the
+ * read with its 429, as a throttled first page does, so no caller shows a list cut short.
+ */
+async function requestAllPages<T extends { id: string }>(path: string): Promise<T[]> {
+  let lastError: unknown;
+  // Where the next page starts: a row deleted ahead of it while the walk runs moves the rows after it a place up, so
+  // each page after the first starts PAGE_OVERLAP rows back.
+  let from = 0;
+  // A row added while the walk runs moves the rows after it a place down, and the pages overlap: a row read again is
+  // left out of its page, so the walk's cap counts each row once.
+  const seen = new Set<string>();
+  const { items, throttled } = await fetchAllPages<T>(
+    async (limit, offset) => {
+      try {
+        const page = await request<T[]>(from === 0 ? path : `${path}?limit=${limit}&offset=${from}`);
+        const last = page.length < limit;
+        if (!last) from += limit - PAGE_OVERLAP;
+        const data = page.filter(row => {
+          if (seen.has(row.id)) return false;
+          seen.add(row.id);
+          return true;
+        });
+        return { data, total: last ? offset + data.length : Infinity };
+      } catch (err) {
+        lastError = err;
+        throw err;
+      }
+    },
+    { pageSize: 1000, maxItems: MAX_PAGINATED_LIST_ITEMS },
+  );
+  if (throttled) throw lastError;
+  return items;
+}
+
 export const sessionApi = {
-  list: () => request<Session[]>('/sessions'),
+  list: () => requestAllPages<Session>('/sessions'),
   get: (id: string) => request<Session>(`/sessions/${enc(id)}`),
   create: (name: string, options?: CreateSessionOptions) =>
     request<Session>('/sessions', {
@@ -1033,7 +1274,8 @@ export const sessionApi = {
         ...(options?.proxyUrl ? { proxyUrl: options.proxyUrl } : {}),
       }),
     }),
-  delete: (id: string) => request<void>(`/sessions/${enc(id)}`, { method: 'DELETE' }),
+  delete: (id: string) =>
+    request<void>(`/sessions/${enc(id)}`, { method: 'DELETE', timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
   getConfig: (id: string) => request<SessionConfig>(`/sessions/${enc(id)}/config`),
   // PATCH merges: only the keys sent are touched. Send null to clear one back to its default.
   updateConfig: (id: string, patch: Partial<Record<keyof SessionConfig, boolean | number | null>>) =>
@@ -1047,23 +1289,32 @@ export const sessionApi = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
-  start: (id: string) => request<Session>(`/sessions/${enc(id)}/start`, { method: 'POST' }),
-  stop: (id: string) => request<Session>(`/sessions/${enc(id)}/stop`, { method: 'POST' }),
-  logout: (id: string) => request<Session>(`/sessions/${enc(id)}/logout`, { method: 'POST' }),
-  forceKill: (id: string) => request<Session>(`/sessions/${enc(id)}/force-kill`, { method: 'POST' }),
+  start: (id: string, options?: { relink?: boolean }) =>
+    request<Session>(`/sessions/${enc(id)}/start${options?.relink ? '?relink=true' : ''}`, {
+      method: 'POST',
+      timeoutMs: DATA_MIGRATION_TIMEOUT_MS,
+    }),
+  stop: (id: string) =>
+    request<Session>(`/sessions/${enc(id)}/stop`, { method: 'POST', timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+  logout: (id: string) =>
+    request<Session>(`/sessions/${enc(id)}/logout`, { method: 'POST', timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
+  forceKill: (id: string) =>
+    request<Session>(`/sessions/${enc(id)}/force-kill`, { method: 'POST', timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
   getQR: (id: string) => request<{ qrCode: string; status: string }>(`/sessions/${enc(id)}/qr`),
   requestPairingCode: (id: string, phoneNumber: string) =>
     request<{ pairingCode: string; status: string }>(`/sessions/${enc(id)}/pairing-code`, {
       method: 'POST',
       body: JSON.stringify({ phoneNumber }),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
   getStats: () => request<SessionStats>('/sessions/stats/overview'),
   getGroups: (id: string) =>
-    request<{ id: string; name?: string; linkedParentJID?: string | null }[]>(`/sessions/${enc(id)}/groups`),
-  // Operator route, Baileys only: whatsapp-web.js answers 501. Participants are WhatsApp ids (`…@c.us`).
-  createGroup: (id: string, name: string, participants: string[]) =>
+    requestAllPages<{ id: string; name?: string; linkedParentJID?: string | null }>(`/sessions/${enc(id)}/groups`),
+  // Operator route, on both engines. Participants are WhatsApp ids (`…@c.us`).
+  createGroup: (id: string, name: string, participants: string[], idempotencyKey?: string) =>
     request<{ id: string; name: string }>(`/sessions/${enc(id)}/groups`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify({ name, participants }),
     }),
   getGroup: (id: string, groupId: string) => request<GroupInfo>(`/sessions/${enc(id)}/groups/${enc(groupId)}`),
@@ -1083,6 +1334,7 @@ export const sessionApi = {
     request<GroupAck>(`/sessions/${enc(id)}/groups/${enc(groupId)}/picture`, {
       method: 'PUT',
       body: JSON.stringify({ base64, mimetype }),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
   addGroupParticipants: (id: string, groupId: string, participants: string[]) =>
     request<GroupParticipantsAck>(`/sessions/${enc(id)}/groups/${enc(groupId)}/participants`, {
@@ -1182,27 +1434,35 @@ export const sessionApi = {
   getChatHistory: (id: string, chatId: string, limit = 100, includeMedia = false) =>
     request<EngineHistoryMessage[]>(
       `/sessions/${enc(id)}/messages/${enc(chatId)}/history?limit=${limit}${includeMedia ? '&includeMedia=true' : ''}`,
+      includeMedia ? { timeoutMs: LONG_REQUEST_TIMEOUT_MS } : undefined,
     ),
   // A message's stored media, fetched on demand. The message list carries its media inline only up to
   // MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES; past that budget the payload arrives as the
   // `{ omitted: true, sizeBytes }` marker and the bytes are only reachable here. Served as an
   // attachment (Content-Disposition), so callers download it rather than rendering it inline.
-  getMessageMediaBlob: (id: string, chatId: string, messageId: string, signal?: AbortSignal) =>
-    requestBlob(`/sessions/${enc(id)}/messages/${enc(chatId)}/${enc(messageId)}/media`, signal),
+  getMessageMediaBlob: (
+    id: string,
+    chatId: string,
+    messageId: string,
+    signal?: AbortSignal,
+    timeoutMs = LONG_REQUEST_TIMEOUT_MS,
+  ) => requestBlob(`/sessions/${enc(id)}/messages/${enc(chatId)}/${enc(messageId)}/media`, signal, timeoutMs),
   getSubscribedChannels: (id: string) => request<Channel[]>(`/sessions/${enc(id)}/channels`),
   getChannelMessages: (id: string, channelId: string, limit = 50) =>
     request<ChannelMessage[]>(`/sessions/${enc(id)}/channels/${enc(channelId)}/messages?limit=${limit}`),
   getContactStatuses: (id: string) => request<{ statuses: StatusUpdate[] }>(`/sessions/${enc(id)}/status`),
-  getStatusMediaBlob: (id: string, statusId: string, signal?: AbortSignal) =>
-    requestBlob(`/sessions/${enc(id)}/status/${enc(statusId)}/media`, signal),
+  getStatusMediaBlob: (id: string, statusId: string, signal?: AbortSignal, timeoutMs = LONG_REQUEST_TIMEOUT_MS) =>
+    requestBlob(`/sessions/${enc(id)}/status/${enc(statusId)}/media`, signal, timeoutMs),
   postTextStatus: (
     id: string,
     text: string,
     recipients?: string[],
     extra?: { backgroundColor?: string; font?: number },
+    idempotencyKey?: string,
   ) =>
     request(`/sessions/${enc(id)}/status/send-text`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify({ text, recipients, ...extra }),
     }),
   postImageStatus: (
@@ -1210,10 +1470,13 @@ export const sessionApi = {
     image: { url?: string; base64?: string; mimetype?: string },
     recipients?: string[],
     caption?: string,
+    idempotencyKey?: string,
   ) =>
     request(`/sessions/${enc(id)}/status/send-image`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify({ image, recipients, caption }),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
 };
 
@@ -1223,7 +1486,7 @@ export const sessionApi = {
 
 export const webhookApi = {
   listBySession: (sessionId: string) => request<Webhook[]>(`/sessions/${enc(sessionId)}/webhooks`),
-  listAll: () => request<Webhook[]>('/webhooks'),
+  listAll: () => requestAllPages<Webhook>('/webhooks'),
   create: (sessionId: string, data: CreateWebhookRequest) =>
     request<Webhook>(`/sessions/${enc(sessionId)}/webhooks`, {
       method: 'POST',
@@ -1339,6 +1602,7 @@ export const contactApi = {
   profilePictures: (sessionId: string, contactIds: string[]) =>
     request<{ pictures: Record<string, string | null> }>(
       `/sessions/${enc(sessionId)}/contacts/profile-pictures?ids=${contactIds.slice(0, 50).map(enc).join(',')}`,
+      { timeoutMs: LONG_REQUEST_TIMEOUT_MS },
     ),
 };
 
@@ -1403,9 +1667,10 @@ export const auditApi = {
 // =============================================================================
 
 export const messageApi = {
-  sendText: (sessionId: string, chatId: string, text: string) =>
+  sendText: (sessionId: string, chatId: string, text: string, idempotencyKey?: string) =>
     request<MessageResponse>(`/sessions/${enc(sessionId)}/messages/send-text`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify({ chatId, text }),
     }),
   sendMedia: (
@@ -1413,35 +1678,44 @@ export const messageApi = {
     chatId: string,
     mediaType: 'image' | 'video' | 'audio' | 'document',
     payload: SendMediaPayload,
+    idempotencyKey?: string,
   ) =>
     request<MessageResponse>(`/sessions/${enc(sessionId)}/messages/send-${enc(mediaType)}`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify({ chatId, ...payload }),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
-  sendLocation: (sessionId: string, data: SendLocationPayload) =>
+  sendLocation: (sessionId: string, data: SendLocationPayload, idempotencyKey?: string) =>
     request<MessageResponse>(`/sessions/${enc(sessionId)}/messages/send-location`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify(data),
     }),
-  sendContact: (sessionId: string, data: SendContactPayload) =>
+  sendContact: (sessionId: string, data: SendContactPayload, idempotencyKey?: string) =>
     request<MessageResponse>(`/sessions/${enc(sessionId)}/messages/send-contact`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify(data),
     }),
   // Stickers take the same media body as the other send-* endpoints (base64 XOR url + mimetype).
-  sendSticker: (sessionId: string, chatId: string, payload: SendMediaPayload) =>
+  sendSticker: (sessionId: string, chatId: string, payload: SendMediaPayload, idempotencyKey?: string) =>
     request<MessageResponse>(`/sessions/${enc(sessionId)}/messages/send-sticker`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify({ chatId, ...payload }),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
-  sendPoll: (sessionId: string, data: SendPollPayload) =>
+  sendPoll: (sessionId: string, data: SendPollPayload, idempotencyKey?: string) =>
     request<MessageResponse>(`/sessions/${enc(sessionId)}/messages/send-poll`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify(data),
     }),
-  forward: (sessionId: string, data: ForwardMessagePayload) =>
+  forward: (sessionId: string, data: ForwardMessagePayload, idempotencyKey?: string) =>
     request<MessageResponse>(`/sessions/${enc(sessionId)}/messages/forward`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify(data),
     }),
   // Async batch: returns 202 immediately; poll getBatchStatus until a terminal status.
@@ -1449,25 +1723,38 @@ export const messageApi = {
     request<BulkBatchResponse>(`/sessions/${enc(sessionId)}/messages/send-bulk`, {
       method: 'POST',
       body: JSON.stringify(data),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
-  getBatchStatus: (sessionId: string, batchId: string) =>
-    request<BatchStatusResponse>(`/sessions/${enc(sessionId)}/messages/batch/${enc(batchId)}`),
+  getBatchStatus: (sessionId: string, batchId: string, options?: { timeoutMs?: number }) =>
+    request<BatchStatusResponse>(`/sessions/${enc(sessionId)}/messages/batch/${enc(batchId)}`, {
+      timeoutMs: options?.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+    }),
   cancelBatch: (sessionId: string, batchId: string) =>
     request<BatchCancelResponse>(`/sessions/${enc(sessionId)}/messages/batch/${enc(batchId)}/cancel`, {
       method: 'POST',
     }),
-  reply: (sessionId: string, data: { chatId: string; quotedMessageId: string; text: string }) =>
+  reply: (
+    sessionId: string,
+    data: { chatId: string; quotedMessageId: string; text: string },
+    idempotencyKey?: string,
+  ) =>
     request<MessageResponse>(`/sessions/${enc(sessionId)}/messages/reply`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify(data),
     }),
   /**
    * Tap a choice on an inbound business button/list prompt (Baileys only).
    * `messageId` is the prompt's WhatsApp id; `buttonId` is `buttons[].id`.
    */
-  clickButton: (sessionId: string, data: { chatId: string; messageId: string; buttonId: string; text?: string }) =>
+  clickButton: (
+    sessionId: string,
+    data: { chatId: string; messageId: string; buttonId: string; text?: string },
+    idempotencyKey?: string,
+  ) =>
     request<MessageResponse>(`/sessions/${enc(sessionId)}/messages/click-button`, {
       method: 'POST',
+      headers: idempotencyHeaders(idempotencyKey),
       body: JSON.stringify(data),
     }),
   react: (sessionId: string, data: { chatId: string; messageId: string; emoji: string }) =>
@@ -1527,6 +1814,7 @@ export const infraApi = {
       method: 'POST',
       body: JSON.stringify({ profiles: profiles || [], profilesToRemove: profilesToRemove || [] }),
       signal,
+      timeoutMs: signal ? 0 : DATA_MIGRATION_TIMEOUT_MS,
     }),
   // Readiness, not the plain /infra/health ping. The restart poll must not be able to latch onto the
   // process it just asked to shut down: /infra/health answers 200 for the whole drain,
@@ -1542,13 +1830,18 @@ export const infraApi = {
   // their media is not, a state a restored archive cannot express, since the omitted marker is the
   // same one media skipped on the way in gets.
   exportData: (includePluginSecrets = false) =>
-    requestBlob(includePluginSecrets ? '/infra/export-data?includePluginSecrets=true' : '/infra/export-data'),
+    requestBlob(
+      includePluginSecrets ? '/infra/export-data?includePluginSecrets=true' : '/infra/export-data',
+      undefined,
+      DATA_BACKUP_TIMEOUT_MS,
+    ),
   // 200 contract includes the orphan-engine reconciliation result (restartRequired / notices /
   // stopped+failed ids). 409 has several causes and the error's `code` distinguishes them:
   // IMPORT_WOULD_ORPHAN_ENGINES (live engines exist for sessions the backup would remove; the
   // message lists them) is the only one the caller retries with stopOrphans=true to stop those
-  // engines inside the request. IMPORT_ALREADY_RUNNING (another restore is in flight) and
-  // IMPORT_NESTED_TRANSACTION (another transaction holds the connection) leave nothing to retry.
+  // engines inside the request. IMPORT_ALREADY_RUNNING (another restore is in flight),
+  // IMPORT_NESTED_TRANSACTION (another transaction holds the connection) and IMPORT_SESSION_DELETE_RUNNING (a session
+  // is being deleted on PostgreSQL) leave nothing to retry with stopOrphans.
   // 503 IMPORT_STOPPED: the gateway stopped during a SQLite restore and rolled it back.
   // force is deliberately NOT exposed: it leaves the engines writing into the restored tables until
   // a restart — the window stopOrphans exists to close.
@@ -1566,6 +1859,7 @@ export const infraApi = {
     }>('/infra/import-data', {
       method: 'POST',
       body: JSON.stringify({ tables, ...options }),
+      timeoutMs: DATA_BACKUP_TIMEOUT_MS,
     }),
 };
 
@@ -1675,10 +1969,12 @@ export const pluginsApi = {
   enable: (id: string) =>
     request<{ success: boolean; message: string }>(`/plugins/${enc(id)}/enable`, {
       method: 'POST',
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
   disable: (id: string) =>
     request<{ success: boolean; message: string }>(`/plugins/${enc(id)}/disable`, {
       method: 'POST',
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
     }),
   updateConfig: (id: string, config: Record<string, unknown>) =>
     request<{ success: boolean; message: string }>(`/plugins/${enc(id)}/config`, {
@@ -1698,17 +1994,32 @@ export const pluginsApi = {
   install: (file: File) => {
     const form = new FormData();
     form.append('file', file);
-    return request<Plugin>('/plugins/install', { method: 'POST', body: form });
+    return request<Plugin>('/plugins/install', {
+      method: 'POST',
+      body: form,
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    });
   },
   installFromUrl: (url: string) =>
-    request<Plugin>('/plugins/install-url', { method: 'POST', body: JSON.stringify({ url }) }),
+    request<Plugin>('/plugins/install-url', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
   updateFromUrl: (id: string, url: string) =>
-    request<Plugin>(`/plugins/${enc(id)}/update`, { method: 'POST', body: JSON.stringify({ url }) }),
-  catalog: () => request<CatalogPlugin[]>('/plugins/catalog'),
+    request<Plugin>(`/plugins/${enc(id)}/update`, {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
+  catalog: () => request<CatalogPlugin[]>('/plugins/catalog', { timeoutMs: LONG_REQUEST_TIMEOUT_MS }),
   /** Fetch a plugin's sandboxed config-UI entry HTML (the API key stays here, in the parent). */
   getConfigUi: (id: string) => requestText(`/plugins/${enc(id)}/config-ui`),
   uninstall: (id: string) =>
-    request<{ success: boolean; message: string }>(`/plugins/${enc(id)}`, { method: 'DELETE' }),
+    request<{ success: boolean; message: string }>(`/plugins/${enc(id)}`, {
+      method: 'DELETE',
+      timeoutMs: LONG_REQUEST_TIMEOUT_MS,
+    }),
   getEngines: () => request<Engine[]>('/infra/engines'),
   getCurrentEngine: () => request<{ engineType: string }>('/infra/engines/current'),
 };

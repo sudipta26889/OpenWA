@@ -13,7 +13,7 @@ import {
   resolvePluginConfig,
   sessionScopeKey,
 } from './plugin-activation';
-import { effectiveNetAllow, isNetHostAllowed, performPluginFetch } from './plugin-net';
+import { effectiveNetAllow, isNetHostAllowed, performPluginFetch, validatePluginNetInit } from './plugin-net';
 import { buildConversationSendFacade, type ConversationMediaType } from './conversation-send-facade';
 import { PluginHostServices } from './plugin-host-services';
 import type { PluginInstanceRecord, PluginMessagePort } from './plugin-host-ports';
@@ -120,6 +120,29 @@ export interface PluginDispatchContext {
   instanceId?: string;
 }
 
+/** Required manifest permission for each allowlisted sandbox capability verb. */
+const CAPABILITY_VERB_PERMISSION: ReadonlyMap<string, PluginCapabilityPermission> = new Map([
+  ['messages.sendText', PluginCapabilityPermission.MESSAGES_SEND],
+  ['messages.reply', PluginCapabilityPermission.MESSAGES_SEND],
+  ['engine.getGroupInfo', PluginCapabilityPermission.ENGINE_READ],
+  ['engine.getContacts', PluginCapabilityPermission.ENGINE_READ],
+  ['engine.getContactById', PluginCapabilityPermission.ENGINE_READ],
+  ['engine.checkNumberExists', PluginCapabilityPermission.ENGINE_READ],
+  ['engine.getChats', PluginCapabilityPermission.ENGINE_READ],
+  ['engine.getChatHistory', PluginCapabilityPermission.ENGINE_READ],
+  ['engine.canonicalChatId', PluginCapabilityPermission.ENGINE_READ],
+  ['storage.get', PluginCapabilityPermission.STORAGE_USE],
+  ['storage.set', PluginCapabilityPermission.STORAGE_USE],
+  ['storage.delete', PluginCapabilityPermission.STORAGE_USE],
+  ['storage.list', PluginCapabilityPermission.STORAGE_USE],
+  ['net.fetch', PluginCapabilityPermission.NET_FETCH],
+  ['conversation.send', PluginCapabilityPermission.CONVERSATION_SEND],
+  ['handover.set', PluginCapabilityPermission.CONVERSATION_SEND],
+  ['mappings.upsert', PluginCapabilityPermission.CONVERSATION_SEND],
+  ['mappings.get', PluginCapabilityPermission.CONVERSATION_SEND],
+  ['mappings.getByProvider', PluginCapabilityPermission.CONVERSATION_SEND],
+]);
+
 export class PluginCapabilityContext {
   // Carries the firing dispatch's sessionId (and ingress instanceId, when applicable) across hook and
   // sandboxed capability handlers so ctx.config and ctx.net.fetch resolve strictly for that dispatch.
@@ -163,6 +186,17 @@ export class PluginCapabilityContext {
         `Plugin ${manifest.id} is missing the '${permission}' permission required for this capability. ` +
           `Add "${permission}" to the "permissions" array in the plugin's manifest.json, then reload the plugin.`,
       );
+    }
+  }
+
+  /**
+   * Assert that `manifest` declares the permission required for a sandbox capability verb.
+   * Unknown verbs fall through to the capability router so it reports the standard unknown-verb error.
+   */
+  assertVerbPermission(manifest: PluginManifest, verb: string): void {
+    const permission = CAPABILITY_VERB_PERMISSION.get(verb);
+    if (permission) {
+      this.assertPermission(manifest, permission);
     }
   }
 
@@ -406,6 +440,9 @@ export class PluginCapabilityContext {
       },
       list: async (prefix?: string): Promise<string[]> => {
         gate();
+        if (prefix !== undefined && typeof prefix !== 'string') {
+          throw new PluginCapabilityError('Plugin storage.list prefix must be a string');
+        }
         return storage.list(prefix);
       },
     } satisfies PluginStorage;
@@ -440,21 +477,10 @@ export class PluginCapabilityContext {
   }
 
   /** Look up one specific enabled instance for an ingress dispatch. */
-  private async resolveEnabledInstance(
-    pluginId: string,
-    instanceId: string,
-    listedRows: PluginInstanceRecord[],
-  ): Promise<PluginInstanceRecord | null> {
+  private async resolveEnabledInstance(pluginId: string, instanceId: string): Promise<PluginInstanceRecord | null> {
     try {
-      const port = this.hostServices.getPluginInstancePort();
-      if (typeof port.resolve === 'function') {
-        const row = await port.resolve(pluginId, instanceId);
-        return row?.enabled ? row : null;
-      }
-      const found = listedRows.find(
-        row => (row as PluginInstanceRecord & { instanceId?: string }).instanceId === instanceId,
-      );
-      return found ?? null;
+      const row = await this.hostServices.getPluginInstancePort().resolve(pluginId, instanceId);
+      return row?.enabled ? row : null;
     } catch {
       return null;
     }
@@ -487,45 +513,57 @@ export class PluginCapabilityContext {
         // explicit concrete init.sessionId only after verifying manifest scope and operator activation;
         // otherwise restrict strictly to static manifest net.allow so tenants never leak across sessions.
         this.assertPermission(plugin.manifest, PluginCapabilityPermission.NET_FETCH);
+        if (typeof url !== 'string' || url.length === 0) {
+          throw new PluginCapabilityError(`Plugin ${plugin.manifest.id}: net.fetch url must be a non-empty string`);
+        }
+        validatePluginNetInit(init);
         const scoped = plugin.manifest.sessionScoped !== false;
         const store = this.hookSession.getStore();
+        const allowConfigHosts = plugin.manifest.net?.allowConfigHosts;
         const netConfigs: Record<string, unknown>[] = [];
 
-        if (store?.instanceId) {
-          const { rows, listed } = await this.enabledInstanceRows(plugin.manifest.id);
-          const sid = store.sessionId;
-          const hasConcreteSession = sid !== undefined && !isAllSessionsScope(sid);
-          const sessionActive = hasConcreteSession ? this.isSessionActiveForNet(plugin, sid) : true;
-          const match = await this.resolveEnabledInstance(plugin.manifest.id, store.instanceId, rows);
-          const matchValid =
-            match !== null &&
-            this.isInstanceRowScopeActive(plugin, match) &&
-            sessionScopeKey(match.sessionScope) === sessionScopeKey(sid);
-          if (sessionActive && matchValid) {
-            const scopeIsAttributable =
-              !hasConcreteSession || (listed && rows.filter(row => row.sessionScope === sid).length <= 1);
-            const resolvedBase =
-              hasConcreteSession && scopeIsAttributable
-                ? resolvePluginConfig(plugin.config ?? {}, plugin.sessionConfig, sid, scoped, plugin.manifest)
-                : (plugin.config ?? {});
-            netConfigs.push(resolveInstanceConfig(resolvedBase, match.config, plugin.manifest, plugin.config));
+        if (allowConfigHosts?.length) {
+          if (store?.instanceId) {
+            const { rows, listed } = await this.enabledInstanceRows(plugin.manifest.id);
+            const sid = store.sessionId;
+            const hasConcreteSession = sid !== undefined && !isAllSessionsScope(sid);
+            const sessionActive = hasConcreteSession ? this.isSessionActiveForNet(plugin, sid) : true;
+            const match = await this.resolveEnabledInstance(plugin.manifest.id, store.instanceId);
+            const matchValid =
+              match !== null &&
+              this.isInstanceRowScopeActive(plugin, match) &&
+              sessionScopeKey(match.sessionScope) === sessionScopeKey(sid);
+            if (sessionActive && matchValid) {
+              const targetScope = sessionScopeKey(sid);
+              const scopeIsAttributable =
+                listed && rows.filter(row => sessionScopeKey(row.sessionScope) === targetScope).length <= 1;
+              const hasEnabledWildcard = !listed || rows.some(row => isAllSessionsScope(row.sessionScope));
+              const withholdBase = hasConcreteSession ? hasEnabledWildcard : !scopeIsAttributable;
+              const baseConfig = withholdBase ? {} : (plugin.config ?? {});
+              const resolvedBase = hasConcreteSession
+                ? scopeIsAttributable
+                  ? resolvePluginConfig(baseConfig, plugin.sessionConfig, sid, scoped, plugin.manifest)
+                  : baseConfig
+                : baseConfig;
+              netConfigs.push(resolveInstanceConfig(resolvedBase, match.config, plugin.manifest, baseConfig));
+            }
+          } else if (store?.sessionId && !isAllSessionsScope(store.sessionId)) {
+            netConfigs.push(...(await this.collectConcreteSessionNetConfigs(plugin, store.sessionId, scoped)));
+          } else if (
+            !store &&
+            typeof init?.sessionId === 'string' &&
+            init.sessionId.trim().length > 0 &&
+            init.sessionId === init.sessionId.trim() &&
+            !isAllSessionsScope(init.sessionId)
+          ) {
+            netConfigs.push(...(await this.collectConcreteSessionNetConfigs(plugin, init.sessionId, scoped)));
           }
-        } else if (store?.sessionId && !isAllSessionsScope(store.sessionId)) {
-          netConfigs.push(...(await this.collectConcreteSessionNetConfigs(plugin, store.sessionId, scoped)));
-        } else if (
-          !store &&
-          typeof init?.sessionId === 'string' &&
-          init.sessionId.trim().length > 0 &&
-          init.sessionId === init.sessionId.trim() &&
-          !isAllSessionsScope(init.sessionId)
-        ) {
-          netConfigs.push(...(await this.collectConcreteSessionNetConfigs(plugin, init.sessionId, scoped)));
         }
 
         const allow = [
           ...new Set([
             ...(plugin.manifest.net?.allow ?? []),
-            ...netConfigs.flatMap(cfg => effectiveNetAllow(undefined, plugin.manifest.net?.allowConfigHosts, cfg)),
+            ...netConfigs.flatMap(cfg => effectiveNetAllow(undefined, allowConfigHosts, cfg)),
           ]),
         ];
         if (!isNetHostAllowed(allow, url)) {
@@ -533,7 +571,11 @@ export class PluginCapabilityContext {
             `Plugin ${plugin.manifest.id} may not fetch ${url} - add its host to net.allow or net.allowConfigHosts`,
           );
         }
-        return signal ? performPluginFetch(url, init, { signal }) : performPluginFetch(url, init);
+        return performPluginFetch(
+          url,
+          init,
+          signal ? { signal, pluginId: plugin.manifest.id } : { pluginId: plugin.manifest.id },
+        );
       },
     } satisfies PluginNetCapability;
   }

@@ -2,9 +2,9 @@
 #
 # OpenWA restore.
 #
-# Restores the always-SQLite auth/audit database, a SQLite data store, engine authentication, local
-# media, installed plugins, and bootstrap configuration from an archive produced by scripts/backup.sh.
-# PostgreSQL dumps are staged for the explicit psql import printed at the end of the restore.
+# Restores the SQLite auth/audit database (when present in the archive), a SQLite data store, engine
+# authentication, local media, installed plugins, and bootstrap configuration from an archive produced
+# by scripts/backup.sh. PostgreSQL dumps are staged for the explicit psql import printed at the end.
 #
 # Usage:
 #   ./scripts/restore.sh <backup-archive.tar.gz> [--strict] [--force]
@@ -186,6 +186,28 @@ refuse_directory_target() {
   fi
 }
 
+# refuse_dangling_symlink <path> <label>: a broken symlink in a target path does not resolve
+# through realpath, so replacing it by path would silently destroy the symlink and write a plain
+# file or directory in its place (or fail mid-apply on a dangling ancestor). Refuse before
+# snapshotting or writing anything so the operator can create or mount the target or remove the
+# broken link explicitly.
+refuse_dangling_symlink() {
+  local p="$1" parent
+  while [ "$p" != / ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  while [ ! -e "$p" ]; do
+    if [ -L "$p" ]; then
+      log "ERROR: refusing to replace $2 target through a dangling symlink: $1 ($p)"
+      log "       nothing has been restored yet; create or mount the symlink target or remove the broken symlink, then re-run"
+      exit 1
+    fi
+    parent="$(dirname "$p")"
+    [ "$parent" != "$p" ] || break
+    p="$parent"
+  done
+}
+
 replace_tree() {
   source_dir="$1"
   target_dir="$2"
@@ -220,6 +242,7 @@ replace_tree() {
       ;;
   esac
   if [ "$PHASE" = check ]; then
+    refuse_dangling_symlink "$target_dir" "$label"
     # An existing directory is emptied before it is refilled, which needs every directory in it.
     openwa_writable "$target_dir" || refuse_unwritable "$target_dir" "$label"
     if [ -d "$target_dir" ]; then
@@ -273,6 +296,7 @@ snapshot_external() {
   mkdir -p "$snapshot_dir"
   # -H for a symlinked target, copying its referent rather than leaving a dangling link copy.
   cp -pRH "$target" "$external_snapshot"
+  EXTERNAL_SNAPSHOTS+=("$external_snapshot")
 }
 
 # restore_db <staged file> <target> <label>
@@ -282,10 +306,16 @@ snapshot_external() {
 # removed before the copy, or the restored file reads back the old install's rows.
 restore_db() {
   resolved_db="$(resolve_path "$2")"
+  target_db="$2"
+  if [ -L "$2" ]; then
+    target_db="$resolved_db"
+  fi
   if [ "$PHASE" = check ]; then
     refuse_root_target "$2" "$3"
     refuse_directory_target "$2" "$3"
+    refuse_dangling_symlink "$2" "$3"
     openwa_writable "$2" || refuse_unwritable "$2" "$3"
+    openwa_writable "$(dirname "$target_db")" || refuse_unwritable "$(dirname "$target_db")" "$3"
     for db in "$2" "$resolved_db"; do
       for sfx in -wal -shm -journal; do
         if [ -e "$db$sfx" ] && [ ! -w "$(dirname "$db")" ]; then
@@ -309,13 +339,38 @@ restore_db() {
     fi
     return
   fi
+  if [ -L "$2" ] && [ ! -e "$2" ]; then
+    log "ERROR: refusing to write through dangling symlink: $2" >&2
+    return 1
+  fi
   log "Restoring $3 -> $2"
-  mkdir -p "$(dirname "$2")"
-  rm -f -- "$2-wal" "$2-shm" "$2-journal" "$resolved_db-wal" "$resolved_db-shm" "$resolved_db-journal"
-  cp "$1" "$2"
+  mkdir -p "$(dirname "$target_db")"
+  local tmp_db="$target_db.restore-tmp.$$"
+  register_tmp_file "$tmp_db"
+  rm -f -- "$tmp_db"
+  if ! (
+    umask 077
+    : >"$tmp_db"
+  ); then
+    rm -f -- "$tmp_db"
+    clear_tmp_file "$tmp_db"
+    return 1
+  fi
+  if ! cp "$1" "$tmp_db"; then
+    rm -f -- "$tmp_db"
+    clear_tmp_file "$tmp_db"
+    return 1
+  fi
   # Owner-only, matching what the app re-tightens on every boot (sqlite-file-permissions.ts);
   # cp preserves the staged mode, and a foreign-umask extraction may leave it broader.
-  chmod 0600 "$2" 2>/dev/null || true
+  chmod 0600 "$tmp_db" 2>/dev/null || true
+  rm -f -- "$2-wal" "$2-shm" "$2-journal" "$resolved_db-wal" "$resolved_db-shm" "$resolved_db-journal"
+  if ! mv -f -- "$tmp_db" "$target_db"; then
+    rm -f -- "$tmp_db"
+    clear_tmp_file "$tmp_db"
+    return 1
+  fi
+  clear_tmp_file "$tmp_db"
 }
 
 # A restore target that already holds a working install's tables is LIVE: overwriting it destroys
@@ -349,8 +404,40 @@ if [ -z "$ARCHIVE" ] || [ ! -f "$ARCHIVE" ]; then
   exit 1
 fi
 
+ACTIVE_TMP_FILES=()
+register_tmp_file() {
+  ACTIVE_TMP_FILES+=("$1")
+}
+clear_tmp_file() {
+  local target="$1" f
+  local -a kept=()
+  if [ "${#ACTIVE_TMP_FILES[@]}" -gt 0 ]; then
+    for f in "${ACTIVE_TMP_FILES[@]}"; do
+      if [ "$f" != "$target" ]; then
+        kept+=("$f")
+      fi
+    done
+  fi
+  if [ "${#kept[@]}" -gt 0 ]; then
+    ACTIVE_TMP_FILES=("${kept[@]}")
+  else
+    ACTIVE_TMP_FILES=()
+  fi
+}
+cleanup_on_exit() {
+  if [ "${#ACTIVE_TMP_FILES[@]}" -gt 0 ]; then
+    rm -f -- "${ACTIVE_TMP_FILES[@]}"
+  fi
+  if [ -n "${STAGE:-}" ]; then
+    rm -rf -- "$STAGE"
+  fi
+}
+
 STAGE="$(mktemp -d)"
-trap 'rm -rf "$STAGE"' EXIT
+trap 'cleanup_on_exit' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 log "Extracting $ARCHIVE"
 # Refuse archive path names that could escape STAGE. This restore command accepts archives produced by
@@ -359,7 +446,7 @@ log "Extracting $ARCHIVE"
 # escape STAGE is refused here, and a path from its .env.generated that leads out of the data dir below.
 while IFS= read -r entry; do
   case "$entry" in
-    /* | ../* | */../* | */..)
+    .. | /* | ../* | */../* | */..)
       log "ERROR: unsafe path in backup archive: $entry"
       exit 1
       ;;
@@ -427,7 +514,15 @@ if [ -f "$STAGE/.env.generated" ]; then
   OPENWA_GENERATED_ENV="$STAGE/.env.generated"
   log "Paths not set in the environment or ./.env come from the archive's .env.generated."
 fi
-MAIN_DB="$(openwa_resolve MAIN_DATABASE_NAME "${DATA_DIR%/}/main.sqlite" path)"
+if [ -f "$STAGE/main.sqlite" ]; then
+  MAIN_DATABASE_TYPE="$(openwa_resolve MAIN_DATABASE_TYPE sqlite)"
+  if [ "$MAIN_DATABASE_TYPE" = postgres ]; then
+    log "ERROR: the archive holds a SQLite auth/audit database (main.sqlite), but MAIN_DATABASE_TYPE is postgres, so the app would not read it"
+    log "       nothing has been restored yet; switch MAIN_DATABASE_TYPE back to sqlite first if you intend to restore main.sqlite"
+    exit 1
+  fi
+  MAIN_DB="$(openwa_resolve MAIN_DATABASE_NAME "${DATA_DIR%/}/main.sqlite" path)"
+fi
 # DATABASE_TYPE and DATABASE_NAME matter only to an archive carrying the SQLite data store; a PostgreSQL dump is
 # loaded by hand, so a line for either the scripts cannot parse does not stop that restore. Under PostgreSQL
 # DATABASE_NAME names a database, so a SQLite data store has no target: it is refused before it is written to a file
@@ -507,7 +602,7 @@ TARGET_CHOSEN=()
 # archive_target <key> <path> <file|dir> <default>...: note a target the restore replaces, refusing it when the
 # archive's .env.generated chose it and it leads out of the data dir.
 archive_target() {
-  local key="$1" path="$2" kind="$3" resolved chosen=0 p
+  local key="$1" path="$2" kind="$3" resolved chosen=0 p parent
   shift 3
   resolved="$(resolve_path "$path")"
   if from_archive "$key"; then
@@ -522,9 +617,14 @@ archive_target() {
       *) refuse_archive_path "$key" "$path" "is not inside the data directory" ;;
     esac
     p="$path"
+    while [ "$p" != / ] && [ "${p%/}" != "$p" ]; do
+      p="${p%/}"
+    done
     while [ ! -e "$p" ]; do
       [ ! -L "$p" ] || refuse_archive_path "$key" "$path" "goes through a link that does not resolve ($p)"
-      p="$(dirname "$p")"
+      parent="$(dirname "$p")"
+      [ "$parent" != "$p" ] || break
+      p="$parent"
     done
   fi
   TARGET_KEYS+=("$key")
@@ -660,7 +760,12 @@ if [ "$FORCE" -ne 1 ]; then
 fi
 
 if [ ! -f "$STAGE/main.sqlite" ]; then
-  log "WARN: main.sqlite not in archive — API keys / audit log will NOT be restored"
+  MAIN_DATABASE_TYPE="$(openwa_resolve MAIN_DATABASE_TYPE sqlite)"
+  if [ "$MAIN_DATABASE_TYPE" = postgres ]; then
+    log "Auth/audit/plugin main store uses PostgreSQL (MAIN_DATABASE_TYPE=postgres); main.sqlite is not expected"
+  else
+    log "WARN: main.sqlite not in archive - API keys / audit log will NOT be restored"
+  fi
 fi
 
 MERGED_PLUGINS_DIR=""
@@ -736,13 +841,53 @@ set_journal_aside() {
   log "  keep the file to read what it held, or delete it"
 }
 
+# install_private_file <source> <target>: stage through a mode-0600 sibling temp file and rename atomically
+# so overwriting a looser existing file (e.g. 0644) has no exposure window and a failed copy leaves no
+# partial or world-readable file behind.
+install_private_file() {
+  local src="$1" target="$2" dest tmp
+  dest="$target"
+  if [ -L "$target" ]; then
+    if [ ! -e "$target" ]; then
+      log "ERROR: refusing to write through dangling symlink: $target" >&2
+      return 1
+    fi
+    dest="$(resolve_path "$target")"
+  fi
+  mkdir -p "$(dirname "$dest")"
+  tmp="$dest.restore-tmp.$$"
+  register_tmp_file "$tmp"
+  rm -f -- "$tmp"
+  if ! (
+    umask 077
+    : >"$tmp"
+  ); then
+    rm -f -- "$tmp"
+    clear_tmp_file "$tmp"
+    return 1
+  fi
+  if ! chmod 0600 "$tmp" || ! cp "$src" "$tmp" || ! chmod 0600 "$tmp" || ! mv -f -- "$tmp" "$dest"; then
+    rm -f -- "$tmp"
+    clear_tmp_file "$tmp"
+    return 1
+  fi
+  clear_tmp_file "$tmp"
+}
+
 # The plaintext admin key goes where the app reads it. Checked and, outside the data dir, snapshotted
 # with the other targets: it may be the only plaintext copy of a key the replaced main.sqlite accepts.
 restore_admin_key() {
+  local target_key="$ADMIN_KEY_FILE"
+  if [ -L "$ADMIN_KEY_FILE" ]; then
+    target_key="$(resolve_path "$ADMIN_KEY_FILE")"
+  fi
   if [ "$PHASE" = check ]; then
     refuse_root_target "$ADMIN_KEY_FILE" "admin key (BOOTSTRAP_KEY_FILE)"
     refuse_directory_target "$ADMIN_KEY_FILE" "admin key (BOOTSTRAP_KEY_FILE)"
+    refuse_dangling_symlink "$ADMIN_KEY_FILE" "admin key (BOOTSTRAP_KEY_FILE)"
     openwa_writable "$ADMIN_KEY_FILE" || refuse_unwritable "$ADMIN_KEY_FILE" "admin key (BOOTSTRAP_KEY_FILE)"
+    openwa_writable "$(dirname "$target_key")" ||
+      refuse_unwritable "$(dirname "$target_key")" "admin key (BOOTSTRAP_KEY_FILE)"
     return
   fi
   if [ "$PHASE" = snapshot ]; then
@@ -750,23 +895,42 @@ restore_admin_key() {
     return
   fi
   log "Restoring plaintext admin key -> $ADMIN_KEY_FILE"
-  mkdir -p "$(dirname "$ADMIN_KEY_FILE")"
-  cp "$STAGE/.api-key" "$ADMIN_KEY_FILE"
-  chmod 0600 "$ADMIN_KEY_FILE"
+  install_private_file "$STAGE/.api-key" "$ADMIN_KEY_FILE"
 }
 
 PHASE=check
+refuse_dangling_symlink "$DATA_DIR" "data directory (OPENWA_DATA_DIR)"
 restore_targets
 # Written into the data dir after the targets, so checked before taking any safety snapshot.
 if [ -f "$STAGE/.env.generated" ]; then
+  env_gen_target="$DATA_DIR/.env.generated"
+  if [ -L "$env_gen_target" ]; then
+    env_gen_target="$(resolve_path "$env_gen_target")"
+  fi
+  refuse_root_target "$DATA_DIR/.env.generated" "dashboard-generated configuration"
+  refuse_directory_target "$DATA_DIR/.env.generated" "dashboard-generated configuration"
+  refuse_dangling_symlink "$DATA_DIR/.env.generated" "dashboard-generated configuration"
   openwa_writable "$DATA_DIR/.env.generated" ||
     refuse_unwritable "$DATA_DIR/.env.generated" "dashboard-generated configuration"
+  openwa_writable "$(dirname "$env_gen_target")" ||
+    refuse_unwritable "$(dirname "$env_gen_target")" "dashboard-generated configuration"
 fi
 if [ -f "$STAGE/database.sql" ]; then
+  pg_dump_target="$DATA_DIR/database.sql"
+  if [ -L "$pg_dump_target" ]; then
+    pg_dump_target="$(resolve_path "$pg_dump_target")"
+  fi
+  refuse_root_target "$DATA_DIR/database.sql" "PostgreSQL dump"
+  refuse_directory_target "$DATA_DIR/database.sql" "PostgreSQL dump"
+  refuse_dangling_symlink "$DATA_DIR/database.sql" "PostgreSQL dump"
   openwa_writable "$DATA_DIR/database.sql" || refuse_unwritable "$DATA_DIR/database.sql" "PostgreSQL dump"
+  openwa_writable "$(dirname "$pg_dump_target")" ||
+    refuse_unwritable "$(dirname "$pg_dump_target")" "PostgreSQL dump"
 fi
 
 # Take the data-dir and external safety snapshots only after all preflight validation checks pass.
+SAFETY=""
+EXTERNAL_SNAPSHOTS=()
 if [ -d "$DATA_DIR" ] && [ -n "$(ls -A "$DATA_DIR" 2>/dev/null || true)" ]; then
   SAFETY_DIR="${OPENWA_RESTORE_SNAPSHOT_DIR:-$(dirname "$DATA_DIR")}"
   SAFETY="${SAFETY_DIR%/}/$(basename "$DATA_DIR").pre-restore-$RESTORE_TIMESTAMP"
@@ -783,20 +947,47 @@ fi
 
 PHASE=snapshot
 restore_targets
+if [ -f "$STAGE/.env.generated" ]; then
+  snapshot_external "$DATA_DIR/.env.generated"
+fi
+if [ -f "$STAGE/database.sql" ]; then
+  snapshot_external "$DATA_DIR/database.sql"
+fi
 
 mkdir -p "$DATA_DIR"
+
+APPLY_ERROR_REPORTED=0
+on_apply_error() {
+  local rc=$?
+  [ "$APPLY_ERROR_REPORTED" -eq 0 ] || return 0
+  APPLY_ERROR_REPORTED=1
+  log "ERROR: restore failed during apply (exit $rc); target state may be partially updated" >&2
+  if [ -n "$SAFETY" ]; then
+    log "       pre-restore data dir snapshot is preserved at: $SAFETY" >&2
+  fi
+  if [ "${#EXTERNAL_SNAPSHOTS[@]}" -gt 0 ]; then
+    log "       pre-restore external snapshot(s): ${EXTERNAL_SNAPSHOTS[*]}" >&2
+  fi
+}
+set -E
+trap 'on_apply_error' ERR
 
 PHASE=apply
 restore_targets
 
 if [ -f "$STAGE/.env.generated" ]; then
   log "Restoring dashboard-generated configuration"
-  cp "$STAGE/.env.generated" "$DATA_DIR/.env.generated"
-  chmod 0600 "$DATA_DIR/.env.generated"
+  install_private_file "$STAGE/.env.generated" "$DATA_DIR/.env.generated"
 fi
 
 if [ -f "$STAGE/database.sql" ]; then
-  cp "$STAGE/database.sql" "$DATA_DIR/database.sql"
+  install_private_file "$STAGE/database.sql" "$DATA_DIR/database.sql"
+fi
+
+trap - ERR
+set +E
+
+if [ -f "$STAGE/database.sql" ]; then
   if [ -n "$PG_DUMP_SCHEMA" ]; then
     log "Postgres dump of schema $PG_DUMP_SCHEMA (POSTGRES_SCHEMA) present. It holds that schema only: load it into"
     log "the database the app uses, without renaming or recreating it, as the app's role, or a member of it, that may"

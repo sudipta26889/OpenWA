@@ -5,8 +5,7 @@
   "properties": {
     "replicaCount": {
       "type": "integer",
-      "minimum": 0,
-      "maximum": 1
+      "minimum": 0
     },
     "env": {
       "type": ["object", "null"],
@@ -49,15 +48,19 @@
       "type": ["object", "null"]
     },
     "ingress": {
-      "type": "object",
+      "type": ["object", "null"],
       "additionalProperties": true
     },
     "podDisruptionBudget": {
-      "type": "object",
+      "type": ["object", "null"],
       "additionalProperties": true
     },
     "serviceMonitor": {
-      "type": "object",
+      "type": ["object", "null"],
+      "additionalProperties": true
+    },
+    "serviceAccount": {
+      "type": ["object", "null"],
       "additionalProperties": true
     }
   }

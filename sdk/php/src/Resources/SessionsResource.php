@@ -97,15 +97,26 @@ class SessionsResource
         return $this->http->requestArray('POST', '/api/sessions', [], $body);
     }
 
+    /**
+     * Delete a session. Throws on HTTP 503, deleting nothing, while the node that holds the
+     * session's stored credentials cannot be reached; retry later, or start the session with
+     * `$relink = true`, then delete it.
+     */
     public function delete(string $id): void
     {
         $this->http->request('DELETE', "/api/sessions/{$this->http->encodeSegment($id)}");
     }
 
-    /** @return array<string,mixed> */
-    public function start(string $id): array
+    /**
+     * Start a session and initialize the WhatsApp connection.
+     *
+     * @param bool|null $relink Pass true to start fresh QR pairing on this node when stored credentials
+     *                          belong to another node and are unavailable locally.
+     * @return array<string,mixed>
+     */
+    public function start(string $id, ?bool $relink = null): array
     {
-        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($id)}/start");
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($id)}/start", ['relink' => $relink]);
     }
 
     /**

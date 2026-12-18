@@ -10,6 +10,7 @@ import { Session, SessionStatus } from '../modules/session/entities/session.enti
 import { Webhook } from '../modules/webhook/entities/webhook.entity';
 import { Message, MessageDirection, MessageStatus } from '../modules/message/entities/message.entity';
 import { MessageBatch } from '../modules/message/entities/message-batch.entity';
+import { MessageBatchResult } from '../modules/message/entities/message-batch-result.entity';
 import { Template } from '../modules/template/entities/template.entity';
 import { BaileysStoredMessage } from '../engine/adapters/baileys-stored-message.entity';
 import { LidMapping } from '../engine/identity/lid-mapping.entity';
@@ -23,6 +24,7 @@ import { WebhookOutboxService } from '../modules/webhook/webhook-outbox.service'
 import { IntegrationDeliveryFailure } from '../modules/integration/entities/integration-delivery-failure.entity';
 import { StatusUpdate } from '../modules/status-store/entities/status-update.entity';
 import { AutomationRule } from '../modules/automation/entities/automation-rule.entity';
+import { PacingChatSpelling } from '../modules/message/entities/pacing-chat-spelling.entity';
 import { StatsService } from '../modules/stats/stats.service';
 
 /**
@@ -54,6 +56,7 @@ const ENTITIES = [
   Webhook,
   Message,
   MessageBatch,
+  MessageBatchResult,
   Template,
   BaileysStoredMessage,
   LidMapping,
@@ -66,6 +69,7 @@ const ENTITIES = [
   IntegrationDeliveryFailure,
   StatusUpdate,
   AutomationRule,
+  PacingChatSpelling,
 ];
 
 /**
@@ -238,6 +242,49 @@ const SqliteSession = new EntitySchema<Record<string, unknown>>({
     expect(await text('lid_mappings', 'updatedAt')).toBe('2026-01-01 00:00:00');
     expect(await text('chat_states', 'updatedAt')).toBe('2026-01-01 00:00:00');
     expect(await text('baileys_stored_messages', 'createdAt')).toBe('2026-01-01 00:00:00');
+  });
+
+  // A server, database or role may default to another output style, which prints text no parser takes.
+  it('reads a timestamp on a connection whose default date style is not ISO', async () => {
+    const opened: DataSource[] = [];
+    const open = async (extra: Record<string, unknown>): Promise<DataSource> => {
+      const source = await new DataSource({
+        type: 'postgres',
+        ...connectionOptions,
+        extra: { ...postgresUtcExtra(), options: '-c datestyle=German', max: 1, ...extra },
+      }).initialize();
+      opened.push(source);
+      return source;
+    };
+    const read = (source: DataSource): Promise<Array<{ style: string; at: Date | null }>> =>
+      source.query(`SELECT current_setting('DateStyle') AS style, timestamp '2026-01-01 00:00:00' AS at`);
+    try {
+      // The session as the server hands it over: the style it prints is one the parser reads as null.
+      const unpinned = await open({ onConnect: (c: ClientBase) => c.query("SET TIME ZONE 'UTC'") });
+      expect(await read(unpinned)).toEqual([{ style: 'German, DMY', at: null }]);
+
+      const [row] = await read(await open({}));
+      expect(row.style).toMatch(/^ISO/);
+      expect(row.at?.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    } finally {
+      await Promise.allSettled(opened.map(source => source.destroy()));
+    }
+  });
+
+  // PostgreSQL prints a year past 9999 with more digits and one before year 1 with an era: text the pin
+  // has to read as UTC as well, or the date comes back shifted by the host's offset.
+  it('reads back a date outside the years 0001 to 9999 at the instant the app wrote', async () => {
+    const mappings = ds.getRepository(LidMapping);
+    try {
+      for (const at of [new Date(Date.UTC(10000, 0, 1)), new Date(Date.UTC(-43, 2, 15, 12))]) {
+        await ds.query('DELETE FROM lid_mappings');
+        await mappings.upsert({ lid: '55502', phone: '628112', sessionId: null, updatedAt: at }, ['lid']);
+
+        expect((await mappings.findOneByOrFail({ lid: '55502' })).updatedAt.toISOString()).toBe(at.toISOString());
+      }
+    } finally {
+      await ds.query('DELETE FROM lid_mappings');
+    }
   });
 
   it('stores what the app wrote and the server defaulted in the same zone', async () => {

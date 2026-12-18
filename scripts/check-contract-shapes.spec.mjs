@@ -329,7 +329,7 @@ test('parseObjectToken splits nested object tokens without losing members', () =
 
 test('handToken reduces enums, null unions and arrays deterministically', () => {
   const types = {};
-  assert.equal(handToken("'b' | 'a'", types), 'enum(["a","b"])'.replace(',', ','));
+  assert.equal(handToken("'b' | 'a'", types), 'enum(["a","b"])');
   assert.equal(handToken('number | null', types), 'number|null');
   assert.equal(handToken('string[]', types), 'array<string>');
 });
@@ -700,15 +700,43 @@ test('unexposedResources reads the README paragraph as written and refuses a REA
     () => unexposedResources('Deliberately **not** exposed: `docs`. Everything else the gateway publishes'),
     /only 1/,
   );
-  // The real README must still parse, or the coverage check has lost its scope: key validation is in it,
-  // the key management routes are not.
-  const real = unexposedResources(readFileSync(fileURLToPath(new URL('../sdk/README.md', import.meta.url)), 'utf8'));
-  assert.ok(real.has('audit'));
-  assert.ok(real.has('auth/api-keys') && !real.has('auth'));
+  // The real README must still parse cleanly, excluding stray prose backticks like `docs/18-sdk-design.md`,
+  // and matching the exact pinned unexposed resource set validated against openapi.json.
   const openapi = JSON.parse(readFileSync(fileURLToPath(new URL('../openapi.json', import.meta.url)), 'utf8'));
+  const real = unexposedResources(
+    readFileSync(fileURLToPath(new URL('../sdk/README.md', import.meta.url)), 'utf8'),
+    openapi,
+  );
+  assert.deepEqual(
+    [...real].sort(),
+    [
+      'audit',
+      'auth/api-keys',
+      'auth/session',
+      'automation',
+      'docker',
+      'infra',
+      'ingress',
+      'integration',
+      'mcp',
+      'metrics',
+      'plugins',
+      'settings',
+      'stats',
+    ],
+  );
+  assert.ok(!real.has('docs/18-sdk-design.md'));
+  assert.ok(!real.has('auth'));
   const exposed = exposedSchemas(openapi, real);
   assert.ok(exposed.has('ValidateApiKeyResponseDto'));
   assert.ok(!exposed.has('ApiKeyCreatedResponseDto'));
+
+  // A bogus or non-API token inside the unexposed list must fail validation against openapi.json.
+  const bogusReadme =
+    '> Deliberately **not** exposed, matching `docs/18-sdk-design.md` exactly:\n' +
+    '> `auth/api-keys`, `auth/session`, `audit`, `settings`, `stats`, `automation`, `infra`, `plugins`, `bogus-resource`.\n' +
+    '> Everything else the gateway publishes is exposed.';
+  assert.throws(() => unexposedResources(bogusReadme, openapi), /bogus-resource/);
 });
 
 const gateRoot = fileURLToPath(new URL('..', import.meta.url));
@@ -740,16 +768,31 @@ function runGateOnCopy({
       symlinkSync(join(gateRoot, 'sdk'), join(dir, 'sdk'));
     } else {
       const modelDir = ['sdk', 'java', 'src', 'main', 'java', 'com', 'rmyndharis', 'openwa', 'model'];
+      const javaResDir = ['sdk', 'java', 'src', 'main', 'java', 'com', 'rmyndharis', 'openwa', 'resources'];
+      const jsResDir = ['sdk', 'javascript', 'src', 'resources'];
+      const pyResDir = ['sdk', 'python', 'openwa', 'resources'];
       const sources = [
         ['sdk', 'README.md'],
         ['sdk', 'javascript', 'src', 'types.ts'],
+        ['sdk', 'javascript', 'src', 'client.ts'],
+        ...readdirSync(join(gateRoot, ...jsResDir))
+          .filter(f => f.endsWith('.ts'))
+          .map(f => [...jsResDir, f]),
         ['sdk', 'python', 'openwa', 'types.py'],
+        ['sdk', 'python', 'openwa', 'client.py'],
+        ...readdirSync(join(gateRoot, ...pyResDir))
+          .filter(f => f.endsWith('.py') && f !== '__init__.py')
+          .map(f => [...pyResDir, f]),
         ...readdirSync(join(gateRoot, 'sdk', 'go'))
           .filter(f => f.endsWith('.go') && !f.endsWith('_test.go'))
           .map(f => ['sdk', 'go', f]),
+        ['sdk', 'java', 'src', 'main', 'java', 'com', 'rmyndharis', 'openwa', 'OpenWAClient.java'],
         ...readdirSync(join(gateRoot, ...modelDir))
           .filter(f => f.endsWith('.java'))
           .map(f => [...modelDir, f]),
+        ...readdirSync(join(gateRoot, ...javaResDir))
+          .filter(f => f.endsWith('.java'))
+          .map(f => [...javaResDir, f]),
       ];
       for (const path of sources) write(path, (sdk[path.join('/')] ?? (text => text))(read(...path)));
       for (const path of Object.keys(sdk)) {
@@ -867,10 +910,12 @@ test('the gate exits 1 on a new inline body and on a recorded one that is gone',
   assert.match(added.output, /POST \/api\/sessions\/\{sessionId\}\/brand-new declares an inline object/);
 
   const named = runGateOnCopy({
-    contract: contract => {
-      contract.paths['/api/sessions/{sessionId}/channels/subscribe'].post.requestBody = json(ref('UpsertLabelDto'));
-      return contract;
-    },
+    script: source =>
+      editSource(
+        source,
+        'const INLINE_BODIES = {};',
+        "const INLINE_BODIES = { 'POST /api/sessions/{sessionId}/channels/subscribe': 'now named' };",
+      ),
   });
   assert.equal(named.status, 1, named.output);
   assert.match(named.output, /INLINE_BODIES lists POST \/api\/sessions\/\{sessionId\}\/channels\/subscribe.*remove it/);
@@ -1163,7 +1208,12 @@ test('the CLI refuses numeric status fonts declared as strings in every typed SD
   const cases = [
     [
       'sdk/javascript/src/types.ts',
-      s => edit(s, 'font?: 0 | 1 | 2 | 6 | 7 | 8 | 9 | 10;', "font?: '0' | '1' | '2' | '6' | '7' | '8' | '9' | '10';"),
+      s =>
+        edit(
+          s,
+          'export type StatusFont = 0 | 1 | 2 | 6 | 7 | 8 | 9 | 10;',
+          "export type StatusFont = '0' | '1' | '2' | '6' | '7' | '8' | '9' | '10';",
+        ),
     ],
     [
       'sdk/python/openwa/types.py',
@@ -1335,4 +1385,143 @@ test('comparePair recursively gates inline nested object fields on TypeScript in
     {},
   );
   assert.ok(inlineDiffs.some(d => d.includes('nested.hand has "extra"')));
+});
+
+test('per-operation type binding gate catches swapped request or response schemas across all typed SDKs', () => {
+  const javaMsg = 'sdk/java/src/main/java/com/rmyndharis/openwa/resources/MessagesResource.java';
+
+  // JS: sendText returning AlbumResponse instead of MessageResponse fails
+  const jsWrongRes = runGateOnCopy({
+    sdk: {
+      'sdk/javascript/src/resources/messages.ts': src =>
+        editSource(
+          src,
+          '  sendText(sessionId: string, body: SendTextRequest, idempotencyKey?: string): Promise<MessageResponse> {\n' +
+            '    return this.client.request<MessageResponse>({',
+          '  sendText(sessionId: string, body: SendTextRequest, idempotencyKey?: string): Promise<AlbumResponse> {\n' +
+            '    return this.client.request<AlbumResponse>({',
+        ),
+    },
+  });
+  assert.equal(jsWrongRes.status, 1, jsWrongRes.output);
+  assert.match(jsWrongRes.output, /POST \/api\/sessions\/\*\/messages\/send-text/);
+  assert.match(jsWrongRes.output, /AlbumResponse/);
+
+  // JS: sendText taking SendPollRequest instead of SendTextRequest fails
+  const jsWrongReq = runGateOnCopy({
+    sdk: {
+      'sdk/javascript/src/resources/messages.ts': src =>
+        editSource(
+          src,
+          'sendText(sessionId: string, body: SendTextRequest, idempotencyKey?: string)',
+          'sendText(sessionId: string, body: SendPollRequest, idempotencyKey?: string)',
+        ),
+    },
+  });
+  assert.equal(jsWrongReq.status, 1, jsWrongReq.output);
+  assert.match(jsWrongReq.output, /POST \/api\/sessions\/\*\/messages\/send-text/);
+  assert.match(jsWrongReq.output, /SendPollRequest/);
+
+  // JS: ack operation returning an unrelated mapped type (AlbumResponse) fails
+  const jsWrongAck = runGateOnCopy({
+    sdk: {
+      'sdk/javascript/src/resources/messages.ts': src =>
+        editSource(
+          src,
+          '  react(sessionId: string, body: ReactMessageRequest): Promise<SuccessResult> {\n' +
+            '    return this.client.request<SuccessResult>({',
+          '  react(sessionId: string, body: ReactMessageRequest): Promise<AlbumResponse> {\n' +
+            '    return this.client.request<AlbumResponse>({',
+        ),
+    },
+  });
+  assert.equal(jsWrongAck.status, 1, jsWrongAck.output);
+  assert.match(jsWrongAck.output, /POST \/api\/sessions\/\*\/messages\/react/);
+  assert.match(jsWrongAck.output, /AlbumResponse/);
+
+  // Python: send_text returning AlbumResponse fails
+  const pyWrongRes = runGateOnCopy({
+    sdk: {
+      'sdk/python/openwa/resources/messages.py': src =>
+        editSource(
+          src,
+          'def send_text(self, session_id: str, body: SendTextRequest, *, idempotency_key: str | None = None) -> MessageResponse:',
+          'def send_text(self, session_id: str, body: SendTextRequest, *, idempotency_key: str | None = None) -> AlbumResponse:',
+        ),
+    },
+  });
+  assert.equal(pyWrongRes.status, 1, pyWrongRes.output);
+  assert.match(pyWrongRes.output, /POST \/api\/sessions\/\*\/messages\/send-text/);
+  assert.match(pyWrongRes.output, /AlbumResponse/);
+
+  // Go: SendAlbum decoding into MessageResponse instead of AlbumResponse fails
+  const goWrongRes = runGateOnCopy({
+    sdk: {
+      'sdk/go/messages.go': src =>
+        editSource(
+          src,
+          'func (s *MessagesService) SendAlbum(ctx context.Context, sessionID string, body SendAlbumRequest) (*AlbumResponse, error) {\n\tvar out AlbumResponse',
+          'func (s *MessagesService) SendAlbum(ctx context.Context, sessionID string, body SendAlbumRequest) (*MessageResponse, error) {\n\tvar out MessageResponse',
+        ),
+    },
+  });
+  assert.equal(goWrongRes.status, 1, goWrongRes.output);
+  assert.match(goWrongRes.output, /POST \/api\/sessions\/\*\/messages\/send-album/);
+  assert.match(goWrongRes.output, /MessageResponse/);
+
+  // Go: SendText taking SendPollRequest instead of SendTextRequest fails
+  const goWrongReq = runGateOnCopy({
+    sdk: {
+      'sdk/go/messages.go': src =>
+        editSource(
+          src,
+          'func (s *MessagesService) SendText(ctx context.Context, sessionID string, body SendTextRequest)',
+          'func (s *MessagesService) SendText(ctx context.Context, sessionID string, body SendPollRequest)',
+        ),
+    },
+  });
+  assert.equal(goWrongReq.status, 1, goWrongReq.output);
+  assert.match(goWrongReq.output, /POST \/api\/sessions\/\*\/messages\/send-text/);
+  assert.match(goWrongReq.output, /SendPollRequest/);
+
+  // Java: sendText decoding AlbumResponse.class instead of MessageResponse.class fails
+  const javaWrongRes = runGateOnCopy({
+    sdk: {
+      [javaMsg]: src =>
+        editSource(
+          src,
+          '            "/api/sessions/" + encodeSegment(sessionId) + "/messages/send-text",\n' +
+            '            null,\n' +
+            '            body,\n' +
+            '            MessageResponse.class,',
+          '            "/api/sessions/" + encodeSegment(sessionId) + "/messages/send-text",\n' +
+            '            null,\n' +
+            '            body,\n' +
+            '            AlbumResponse.class,',
+        ),
+    },
+  });
+  assert.equal(javaWrongRes.status, 1, javaWrongRes.output);
+  assert.match(javaWrongRes.output, /POST \/api\/sessions\/\*\/messages\/send-text/);
+  assert.match(javaWrongRes.output, /AlbumResponse/);
+
+  // Java: SessionsResource.start builds its path in a local String variable and must still be extracted and validated
+  const javaSessions = 'sdk/java/src/main/java/com/rmyndharis/openwa/resources/SessionsResource.java';
+  const javaStartWrongRes = runGateOnCopy({
+    sdk: {
+      [javaSessions]: src =>
+        editSource(
+          src,
+          '        if (relink == null) {\n' +
+            '            return client.request(HttpMethod.POST, path, null, null, SessionResponse.class);\n' +
+            '        }',
+          '        if (relink == null) {\n' +
+            '            return client.request(HttpMethod.POST, path, null, null, AlbumResponse.class);\n' +
+            '        }',
+        ),
+    },
+  });
+  assert.equal(javaStartWrongRes.status, 1, javaStartWrongRes.output);
+  assert.match(javaStartWrongRes.output, /POST \/api\/sessions\/\*\/start/);
+  assert.match(javaStartWrongRes.output, /AlbumResponse/);
 });

@@ -4,6 +4,8 @@ import { loadCliEnv } from './load-cli-env';
 import { postgresUtcExtra } from './postgres-utc';
 import { createSqlitePrepareDatabase, parseStrictSqliteJournalMode } from './sqlite-pragmas';
 import { postgresSchemaError, sqliteDataMainPathCollision } from '../config/env.validation';
+import { resolveNonNegativeIntEnv, resolvePositiveIntEnv } from '../common/utils/env-int';
+import { MAX_TIMER_MS } from '../common/services/shutdown-budget';
 
 // Load env with the same precedence as the app (process.env > .env > data/.env.generated), so the
 // migration CLI targets the SAME database the dashboard configured — not the default SQLite DB.
@@ -28,7 +30,7 @@ if (sqlitePathCollision) {
   throw new Error(sqlitePathCollision);
 }
 
-const dbType = process.env.DATABASE_TYPE || 'sqlite';
+const dbType = process.env.DATABASE_TYPE?.trim() || 'sqlite';
 
 // Same POSTGRES_SCHEMA rule as boot: a mixed-case name is quoted by TypeORM (ledger) but folded to
 // lower case in the unquoted search_path (raw migration DDL), splitting one migration run across two
@@ -57,7 +59,7 @@ const dataEntities = [
 const dataMigrations = [sourceGlob('migrations', '*{.ts,.js}')];
 
 // SQLite configuration
-const sqliteDatabasePath = process.env.DATABASE_NAME || './data/openwa.sqlite';
+const sqliteDatabasePath = process.env.DATABASE_NAME?.trim() || './data/openwa.sqlite';
 const sqliteJournalMode = parseStrictSqliteJournalMode(process.env.SQLITE_JOURNAL_MODE);
 const sqliteDataSourceOptions: DataSourceOptions = {
   type: 'better-sqlite3',
@@ -85,17 +87,17 @@ const sqliteDataSourceOptions: DataSourceOptions = {
 // Exported as a builder so the schema/search_path logic is unit-testable without mutating process.env
 // or reloading the module. The default `postgresDataSourceOptions` reads the loaded env at module eval.
 export function buildPostgresDataSourceOptions(env: NodeJS.ProcessEnv = process.env): DataSourceOptions {
-  const schema = env.POSTGRES_SCHEMA || 'public';
+  const schema = env.POSTGRES_SCHEMA?.trim() || 'public';
   const useCustomSearchPath = schema !== 'public';
-  const connectionTimeoutMillis = parseInt(env.DATABASE_CONNECTION_TIMEOUT_MS || '10000', 10);
+  const connectionTimeoutMillis = resolveNonNegativeIntEnv(env.DATABASE_CONNECTION_TIMEOUT_MS, 10000, MAX_TIMER_MS);
   return {
     type: 'postgres',
     schema,
-    host: env.DATABASE_HOST || 'localhost',
-    port: parseInt(env.DATABASE_PORT || '5432', 10),
-    username: env.DATABASE_USERNAME,
+    host: env.DATABASE_HOST?.trim() || 'localhost',
+    port: resolvePositiveIntEnv(env.DATABASE_PORT, 5432, 65535),
+    username: env.DATABASE_USERNAME?.trim() || undefined,
     password: env.DATABASE_PASSWORD,
-    database: env.DATABASE_NAME || 'openwa',
+    database: env.DATABASE_NAME?.trim() || 'openwa',
     entities: dataEntities,
     migrations: dataMigrations,
     synchronize: false, // Never auto-sync in production
@@ -111,10 +113,10 @@ export function buildPostgresDataSourceOptions(env: NodeJS.ProcessEnv = process.
       // rewrites a timestamp column must mean the same thing as the app that wrote it. The search_path of
       // a non-public schema (see above) is set in the same connect hook, as on the runtime connection.
       ...postgresUtcExtra(connectionTimeoutMillis, useCustomSearchPath ? { searchPath: `${schema},public` } : {}),
-      max: parseInt(env.DATABASE_POOL_SIZE || '10', 10),
+      max: resolveNonNegativeIntEnv(env.DATABASE_POOL_SIZE, 10),
       // Pool resilience only. NO statement_timeout here: this connection runs migrations, and a
       // long CREATE INDEX / backfill must not be aborted mid-flight.
-      idleTimeoutMillis: parseInt(env.DATABASE_IDLE_TIMEOUT_MS || '30000', 10),
+      idleTimeoutMillis: resolveNonNegativeIntEnv(env.DATABASE_IDLE_TIMEOUT_MS, 30000, MAX_TIMER_MS),
       connectionTimeoutMillis,
     },
   };

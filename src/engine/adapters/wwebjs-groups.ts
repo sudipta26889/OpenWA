@@ -16,7 +16,9 @@ import { parseWaId, toParticipantWid, userPart } from '../identity/wa-id';
 import { EngineNotReadyError } from '../../common/errors/engine-not-ready.error';
 import { EnginePageReloadingError } from '../../common/errors/engine-page-reloading.error';
 import { EngineRefusedError } from '../../common/errors/engine-refused.error';
+import { EngineThrottledError } from '../../common/errors/engine-throttled.error';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
+import { EngineNotSentError, markNothingSent } from '../../common/errors/engine-not-sent.error';
 import { EngineNotSupportedError } from '../../common/errors/engine-not-supported.error';
 import { GroupNotFoundError } from '../../common/errors/group-not-found.error';
 import { InvalidInviteCodeError } from '../../common/errors/invalid-invite-code.error';
@@ -47,6 +49,75 @@ export function extractLinkedParentJID(groupMetadata?: GroupMetadataRaw): string
   }
 
   return readWid(candidate) ?? null;
+}
+
+/**
+ * The loadable that holds WhatsApp Web's invite jobs. `WAWebGroupInviteJob` (reset and join) and
+ * `WAWebMexFetchGroupInviteCodeJob` (read the code) are not in the main bundle: the page defines them when
+ * `requireBundle()` of this loadable settles, which it does the first time the invite link drawer opens.
+ */
+const INVITE_BUNDLE = 'WAWebGroupInviteLinkDrawerLoadable';
+
+/**
+ * The loadable that holds WhatsApp Web's group creation job. `WAWebGroupCreateJob` is not in the main bundle either: the
+ * page defines it when `requireBundle()` of this loadable settles, which it does when the New group screen opens.
+ */
+const NEW_GROUP_BUNDLE = 'WAWebNewGroupFlowLoadable';
+
+/** How long the page may take to load a lazy bundle (about a second on the live build) before the load is given up. */
+const BUNDLE_LOAD_MS = 10_000;
+
+/**
+ * Whether the page defines the job that creates a group. From a page.evaluate Meta's `require` answers `undefined` for a
+ * module the page has not defined, and throws only inside a guard or before the page's error setup has run, so the
+ * lookup tests the answer and guards the throw; a document with no `require` at all is a page that is reloading, and
+ * that failure is let through. Self-contained, since Puppeteer ships it to the page as source.
+ */
+export function hasGroupCreateJobInPage(): boolean {
+  const w = window as unknown as { require: (m: string) => unknown };
+  let job: { createGroup?: unknown } | undefined;
+  try {
+    job = w.require('WAWebGroupCreateJob') as typeof job;
+  } catch (err) {
+    if (typeof w.require !== 'function') throw err;
+  }
+  return typeof job?.createGroup === 'function';
+}
+
+/** What became of a lazy bundle's load: it settled, the build has no such loadable, or the load did not come through. */
+export type BundleLoad = 'loaded' | 'absent' | 'failed';
+
+/**
+ * Load a lazy WhatsApp Web bundle IN-PAGE, and answer what became of it. A page that nobody opened the invite link
+ * drawer on has not defined the invite jobs, and from a page.evaluate Meta's `require` answers `undefined` for a module
+ * the page has not defined, so such a page read as a build without the jobs and the invite routes answered 501. Only
+ * `'absent'` says something of the build: it has no such loadable. A load that rejects or throws, one still pending
+ * after `timeoutMs`, and a document with no `require` (a page that is reloading) answer `'failed'`, which says nothing
+ * of the build and may come through on the next call. Never throws. Self-contained, since Puppeteer ships it to the
+ * page as source.
+ */
+export async function loadBundleInPage(loadable: string, timeoutMs: number): Promise<BundleLoad> {
+  const w = window as unknown as { require?: (m: string) => unknown };
+  if (typeof w.require !== 'function') return 'failed';
+  let loader: { requireBundle?: () => unknown } | undefined;
+  try {
+    loader = w.require(loadable) as typeof loader;
+  } catch {
+    // Meta's `require` throws for a module the page has not defined only inside a guard: this page has no such loadable.
+    return 'absent';
+  }
+  if (typeof loader?.requireBundle !== 'function') return 'absent';
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<'failed'>(resolve => {
+    timer = setTimeout(() => resolve('failed'), timeoutMs);
+  });
+  try {
+    return await Promise.race([Promise.resolve(loader.requireBundle()).then(() => 'loaded' as const), late]);
+  } catch {
+    return 'failed';
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -387,15 +458,27 @@ export class WwebjsGroups {
       if (lidUser) selfIds.add(`${lidUser}@lid`);
     };
 
-    const info = client.info as { wid?: SerializedWid & { user?: string }; lid?: SerializedWid | string } | undefined;
+    const info = client.info as
+      { wid?: SerializedWid & { user?: string; server?: string }; lid?: SerializedWid | string } | undefined;
     const selfWid = readWid(info?.wid);
-    if (selfWid) {
-      selfIds.add(selfWid);
-    }
     const parsedWid = selfWid ? parseWaId(selfWid) : undefined;
-    const phone =
-      (parsedWid?.kind === 'user' ? parsedWid.userPart : undefined) ??
-      (typeof info?.wid?.user === 'string' && info.wid.user ? info.wid.user : undefined);
+    const widServer = info?.wid?.server?.toLowerCase();
+    const isLidServer = widServer === 'lid' || widServer === 'hosted.lid';
+    let phone: string | undefined;
+    if (parsedWid?.kind === 'lid') {
+      addLid(selfWid);
+    } else {
+      if (selfWid) {
+        selfIds.add(selfWid);
+      }
+      if (parsedWid?.kind === 'user') {
+        phone = parsedWid.userPart;
+      } else if (!parsedWid && !isLidServer && typeof info?.wid?.user === 'string' && info.wid.user) {
+        phone = info.wid.user;
+      } else if (!parsedWid && isLidServer && typeof info?.wid?.user === 'string' && info.wid.user) {
+        addLid(`${info.wid.user}@lid`);
+      }
+    }
     if (phone) {
       selfIds.add(`${phone}@c.us`);
       selfIds.add(`${phone}@s.whatsapp.net`);
@@ -499,23 +582,58 @@ export class WwebjsGroups {
     const results: Group[] = [];
     for (const g of groups) {
       const groupChat = g as unknown as GroupChat;
-      const participantIds = (groupChat.participants ?? [])
-        .map(p => readWid(p.id))
-        .filter((id): id is string => id !== undefined);
-      const selfIds = await this.resolveSelfIds(
-        client,
-        participantIds,
-        'getGroups',
-        findPersistedLids,
-        pageLookupState,
-      );
+      const participants = groupChat.groupMetadata != null ? groupChat.participants : undefined;
+      let isAdmin: boolean | undefined;
+      if (Array.isArray(participants)) {
+        if (participants.length === 0) {
+          continue;
+        }
+        const participantIds = participants.map(p => readWid(p.id)).filter((id): id is string => id !== undefined);
+        if (participantIds.length > 0) {
+          const selfIds = await this.resolveSelfIds(
+            client,
+            participantIds,
+            'getGroups',
+            findPersistedLids,
+            pageLookupState,
+          );
+          // Leave a group out only when its loaded roster is empty (above) or complete while selfIds
+          // covers every ID form present (phone and LID); otherwise keep it with isAdmin undefined.
+          // Absence must be proven because hiding active groups (as in 0.39.0) costs more than listing left ones.
+          const isMember = participantIds.some(id => matchesSelfId(id, selfIds));
+          if (!isMember) {
+            let hasLidParticipant = false;
+            let hasUserParticipant = false;
+            for (const id of participantIds) {
+              const kind = parseWaId(id).kind;
+              if (kind === 'lid') hasLidParticipant = true;
+              else if (kind === 'user') hasUserParticipant = true;
+            }
+            let hasSelfLid = false;
+            let hasSelfPhone = false;
+            for (const id of selfIds) {
+              const kind = parseWaId(id).kind;
+              if (kind === 'lid') hasSelfLid = true;
+              else if (kind === 'user') hasSelfPhone = true;
+            }
+            const canProveAbsence =
+              participantIds.length === participants.length &&
+              selfIds.size > 0 &&
+              (!hasLidParticipant || hasSelfLid) &&
+              (!hasUserParticipant || hasSelfPhone);
+            if (canProveAbsence) {
+              continue;
+            }
+          } else {
+            isAdmin = participants.some(p => (p.isAdmin || p.isSuperAdmin) && matchesSelfId(readWid(p.id), selfIds));
+          }
+        }
+      }
       results.push({
         id: g.id._serialized,
         name: g.name,
-        participantsCount: groupChat.participants?.length,
-        isAdmin: groupChat.participants?.some(
-          p => (p.isAdmin || p.isSuperAdmin) && matchesSelfId(readWid(p.id), selfIds),
-        ),
+        participantsCount: Array.isArray(participants) ? participants.length : undefined,
+        isAdmin,
         linkedParentJID: extractLinkedParentJID(groupChat.groupMetadata),
       });
     }
@@ -601,28 +719,81 @@ export class WwebjsGroups {
   }
 
   /**
-   * Not available on this engine, despite `Client.createGroup` existing and being typed
-   * `Promise<CreateGroupResult | string>` (`index.d.ts`).
+   * `Client.createGroup` on a page that has the job, without its invitation branch. Two things stood in the way on a
+   * page as the gateway finds it (#2186). On WhatsApp Web `2.3000.1056699981` `WAWebGroupCreateJob` is defined only once
+   * the New group screen's bundle has loaded, and without it the library resolves the string `CreateGroupError: ...`, so
+   * {@link ensureGroupCreateJob} loads that bundle first. And for a participant whose privacy refuses the add (403) the
+   * library sends a private invitation through `Chat.find`, whose `findImpl` the current build lacks (the
+   * `TypeError: this.findImpl is not a function` #1261 measured), and through an invitation sender that has moved, both
+   * after the group already exists. `autoSendInviteV4: false` skips that branch: such a participant is left out and not
+   * invited, as Baileys leaves it. Measured live on that build: the group was created with the participant added.
    *
-   * Its page body reaches a WhatsApp Web internal that no longer exposes `findImpl`
-   * (inside the evaluate of `Client.createGroup`). Measured against a live session on two
-   * different WhatsApp Web builds — `2.3000.1044858477-alpha` auto-resolved from the registry, and
-   * `2.3000.1044770897-alpha` pinned explicitly — with identical results:
-   * `TypeError: this.findImpl is not a function`, reaching the caller as a bare 500. Bare and
-   * `@c.us`-qualified participant ids fail the same way, so the id shape is not the variable.
-   *
-   * The build was varied deliberately because this registry pin moves on its own between restarts;
-   * two builds failing the same way is what separates a library limitation from build drift. The
-   * Baileys engine creates groups normally on the same account.
-   *
-   * Nothing here can be patched around: `findImpl` belongs to the page, not to whatsapp-web.js —
-   * it appears in neither the installed `Client.js` nor any OpenWA patcher. Restore this method
-   * when upstream adopts a page API that WhatsApp Web still provides.
+   * The create does not converge when repeated, so a dead page or a timeout keeps its raw error (see reportPageDeath): the
+   * group may exist. A failure the library resolves as a reason string carries no status from WhatsApp, so it is a plain
+   * failure too. The count is of the members WhatsApp added, the account included, as Baileys counts them.
    */
-  /* eslint-disable-next-line @typescript-eslint/require-await, @typescript-eslint/no-unused-vars */
-  async createGroup(_name: string, _participants: string[]): Promise<Group> {
-    this.host.ensureReady();
-    throw new EngineNotSupportedError('createGroup');
+  async createGroup(name: string, participants: string[]): Promise<Group> {
+    this.ensureReadyToSend();
+    const participantIds = participants.map(toParticipantWid);
+    await this.ensureGroupCreateJob();
+    const client = this.clientToSend();
+    const result = await reportPageDeath(this.host, 'createGroup', () =>
+      client.createGroup(name, participantIds, { autoSendInviteV4: false }),
+    );
+    if (typeof result === 'string') {
+      throw new Error(result);
+    }
+    // A group id is not ack-safe the way a message id is: any placeholder would be handed back as a real, addressable
+    // group, so an unreadable one fails instead.
+    const groupId = readWid(result?.gid);
+    if (!groupId) {
+      throw new Error('the group was created but its id could not be read');
+    }
+    const outcomes = result.participants ? Object.values(result.participants) : undefined;
+    const added = outcomes?.filter(outcome => outcome?.statusCode === 200).length;
+    this.host.logger.debug('Created group', { groupId, requested: participantIds.length, added });
+    return { id: groupId, name, participantsCount: added, isAdmin: true };
+  }
+
+  /**
+   * Make sure the page defines the group creation job, loading the New group screen's bundle when it does not. Nothing is
+   * asked of WhatsApp here, so a dead page or a timeout is the 503 and a reload the 409 (withPageWrite). A load that fails
+   * or stays pending says nothing of the build: the retryable 503 of {@link bundleNotLoaded}. A build without that
+   * loadable, or whose bundle defines no such job, is the 501.
+   */
+  private async ensureGroupCreateJob(): Promise<void> {
+    const since = navigationsSeen(this.host);
+    try {
+      const outcome = await this.readBeforeWrite('createGroup', async () => {
+        const page = this.page();
+        if (await page.evaluate(hasGroupCreateJobInPage)) return 'ready';
+        const load = await page.evaluate(loadBundleInPage, NEW_GROUP_BUNDLE, BUNDLE_LOAD_MS);
+        if (load === 'failed') return 'unloaded';
+        return load === 'loaded' && (await page.evaluate(hasGroupCreateJobInPage)) ? 'ready' : 'missing';
+      });
+      if (outcome === 'ready') return;
+      if (outcome === 'unloaded') throw this.bundleNotLoaded(since, 'new group');
+      throwIfNavigatedSince(this.host, since);
+    } catch (error) {
+      throw markNothingSent(error);
+    }
+    throw new EngineNotSupportedError('createGroup(no create job on this build)');
+  }
+
+  private ensureReadyToSend(): void {
+    try {
+      this.host.ensureReady();
+    } catch (error) {
+      throw markNothingSent(error);
+    }
+  }
+
+  private clientToSend(): Client {
+    try {
+      return this.client();
+    } catch (error) {
+      throw markNothingSent(error);
+    }
   }
 
   async addParticipants(groupId: string, participants: string[]): Promise<ParticipantOperationResult[]> {
@@ -630,9 +801,9 @@ export class WwebjsGroups {
     const participantIds = participants.map(toParticipantWid);
     // Where the library's invitation sender is gone, its call would end the whole batch: add without the invitation,
     // which leaves the participant that needs one a 403 of its own. The question is a read made before anything is
-    // sent, so it answers as the group lookup above does (a dead page or a timeout is a 503, a reload a 409); only the
-    // add keeps the raw error of a write that does not converge.
-    const invitesWork = await withPageWrite(this.host, 'addParticipants', () =>
+    // sent, so it answers as the group lookup above does (a dead page or a timeout is a 503 marked not sent, a reload
+    // a 409); only the add keeps the raw error of a write that does not converge.
+    const invitesWork = await this.readBeforeWrite('addParticipants', () =>
       this.page().evaluate(readInviteSenderInPage),
     );
     const raw = await reportPageDeath(this.host, 'addParticipants', () =>
@@ -774,6 +945,41 @@ export class WwebjsGroups {
   }
 
   /**
+   * One in-page run of an invite job, run again once when the page had none and then loaded the bundle that defines
+   * them (see {@link loadBundleInPage}). A run that answers `'missing'` asked nothing of WhatsApp, so the second cannot
+   * apply anything twice. A build without that loadable leaves the first answer in place. A bundle whose load fails or
+   * stays pending says nothing of the build, so it answers `'unloaded'` for the caller to turn into
+   * {@link bundleNotLoaded}: a value and not a throw, since join's catch-all would read a throw from here as a refused
+   * invite. A failure of either evaluate reaches the caller's own handling, as the first run's would. The page is taken
+   * once: asking for it again after a navigation would throw the not-ready 409 inside callers that read every failure of
+   * the run as a refusal. A navigation during the first run means the document is still booting, which the caller
+   * answers as the 409 itself, so nothing is loaded into it.
+   */
+  private async withInviteBundle<R>(
+    run: (page: EvaluatePage) => Promise<R | 'missing'>,
+  ): Promise<R | 'missing' | 'unloaded'> {
+    const page = this.page();
+    const since = navigationsSeen(this.host);
+    const answer = await run(page);
+    if (answer !== 'missing' || navigationsSeen(this.host) !== since) return answer;
+    const load = await page.evaluate(loadBundleInPage, INVITE_BUNDLE, BUNDLE_LOAD_MS);
+    if (load === 'failed') return 'unloaded';
+    return load === 'loaded' ? run(page) : answer;
+  }
+
+  /**
+   * The answer for a lazy bundle that did not load. Nothing was asked of WhatsApp and the load may come through next
+   * time, so it is the retryable 503, marked not sent (safe to repeat a revoke, a join or a create, and a paced create
+   * gives its budget back), or the retryable 409 when the page reloaded since `since` and the load met a document that is
+   * still booting.
+   */
+  private bundleNotLoaded(since: number, bundle: 'invite link' | 'new group' = 'invite link'): Error {
+    return navigationsSeen(this.host) !== since
+      ? new EnginePageReloadingError()
+      : new EngineNotSentError(`WhatsApp Web did not load the ${bundle} bundle`);
+  }
+
+  /**
    * One write of the group settings, sent IN-PAGE so that WhatsApp's own status decides the answer: whatsapp-web.js
    * reads every status as `false`, which this adapter read as missing admin rights, so a rate limit or a server error
    * (nothing was changed, the same request may pass later) was a 403. A page that cannot run the write answers before
@@ -838,8 +1044,11 @@ export class WwebjsGroups {
     // Read in the page, so that WhatsApp's own status decides the answer: a rate limit or a server error is a 503, a
     // refusal a 403. A page with no job to read it with is the library's own call, as it always was.
     const answer = await withPageWrite(this.host, 'getGroupInviteCode', () =>
-      this.page().evaluate(readInviteCodeInPage, groupId),
+      this.withInviteBundle(page => page.evaluate(readInviteCodeInPage, groupId)),
     );
+    // The bundle that holds the job did not load, so the library's call would only fail on the same module: nothing was
+    // asked of WhatsApp, and the next call may load it.
+    if (answer === 'unloaded') throw this.bundleNotLoaded(since);
     let inviteCode: string | undefined;
     if (answer === 'missing') {
       inviteCode = await withPageWrite(this.host, 'getGroupInviteCode', () => chat.getInviteCode()).catch(
@@ -878,7 +1087,7 @@ export class WwebjsGroups {
     await this.requireGroupChat(groupId, 'revokeGroupInviteCode');
     const since = navigationsSeen(this.host);
     const answer = await reportPageDeath(this.host, 'revokeGroupInviteCode', () =>
-      this.page().evaluate(revokeInviteInPage, groupId),
+      this.withInviteBundle(page => page.evaluate(revokeInviteInPage, groupId)),
     ).catch((error: unknown) => {
       // The page function reads `require` first, so a document that has none ends it before anything was asked of
       // WhatsApp: the one failure here that proves the code was not rotated, and so the retryable 409. Every other
@@ -886,6 +1095,9 @@ export class WwebjsGroups {
       if (isMissingRequireError(error)) throw new EnginePageReloadingError();
       throw error;
     });
+    // The bundle that holds the job did not load: nothing was asked of WhatsApp, the current code stays valid, and the
+    // next call may load it.
+    if (answer === 'unloaded') throw this.bundleNotLoaded(since);
     // A build with no job to reset a code: nothing was asked of WhatsApp, so this is no refusal and no failure. A
     // document a reload has just opened finds no job either, and that is the retryable 409.
     if (answer === 'missing') {
@@ -1000,10 +1212,10 @@ export class WwebjsGroups {
     // The job answers a refused invite (invalid/expired/revoked) by rejecting page-side, and otherwise resolves the joined
     // group's id (`res.gid._serialized || res.gid.$1`) - already the neutral `<id>@g.us` dialect. A gid-less result is
     // the same client-facing outcome as a thrown refusal: no such invite (400, not a 500).
-    let answer: Awaited<ReturnType<typeof joinInviteInPage>> | undefined;
+    let answer: Awaited<ReturnType<typeof joinInviteInPage>> | 'unloaded' | undefined;
     const since = navigationsSeen(this.host);
     try {
-      answer = await this.page().evaluate(joinInviteInPage, inviteCode);
+      answer = await this.withInviteBundle(page => page.evaluate(joinInviteInPage, inviteCode));
     } catch (error) {
       // A refused invite and a broken page both land here, and only the first is the caller's
       // fault. A transport death must not be reported as "invalid invite" (400): report the death
@@ -1024,6 +1236,9 @@ export class WwebjsGroups {
       }
       this.host.logger.warn(`Failed to accept group invite: ${String(error)}`);
     }
+    // The bundle that holds the job did not load: nothing was asked of WhatsApp, so the invite is not judged and the
+    // next call may load it. Settled here and not thrown in the try, whose catch-all reads a failure as a refused invite.
+    if (answer === 'unloaded') throw this.bundleNotLoaded(since);
     // A build with no job to join with: nothing was asked of WhatsApp, so this is no refused invite and no failure. A
     // document a reload has just opened finds no job either, and that is the retryable 409.
     if (answer === 'missing') {
@@ -1057,6 +1272,33 @@ export class WwebjsGroups {
   }
 
   /**
+   * {@link withPageWrite} for a read that runs before any write is sent: a dead page or a protocol
+   * timeout still answers 503, as {@link EngineNotSentError}, proving nothing reached WhatsApp so
+   * paced callers can refund their reachout budget.
+   */
+  private async readBeforeWrite<T>(context: string, op: () => Promise<T>): Promise<T> {
+    try {
+      return await withPageWrite(this.host, context, op);
+    } catch (error) {
+      if (
+        error instanceof EngineTransportError &&
+        !(error instanceof EngineThrottledError) &&
+        !(error instanceof EngineNotSentError)
+      ) {
+        const wrapped = new EngineNotSentError(error.message);
+        Object.defineProperty(wrapped, 'cause', {
+          value: error,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+        throw wrapped;
+      }
+      throw error;
+    }
+  }
+
+  /**
    * Resolve a group chat or throw: the shared preamble of the group settings writes. The lookup is a
    * read that runs before any write, so a dead page answers 503 with the death signal, and a lookup that
    * outran the protocol budget answers 503 without one, even for the non-idempotent callers: nothing has
@@ -1065,7 +1307,7 @@ export class WwebjsGroups {
    */
   private async requireGroupChat(groupId: string, context: string): Promise<GroupChat> {
     this.host.ensureReady();
-    const chat = await withPageWrite(this.host, context, () =>
+    const chat = await this.readBeforeWrite(context, () =>
       this.client()
         .getChatById(groupId)
         .catch(error => recoverGroupChatById(this.host, context, groupId, error)),

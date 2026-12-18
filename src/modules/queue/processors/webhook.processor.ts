@@ -3,7 +3,8 @@ import { DelayedError, Job, Queue } from 'bullmq';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { Repository } from 'typeorm';
+import { FindManyOptions, Repository } from 'typeorm';
+import { warmFind } from '../../../database/off-thread-reads';
 import { createLogger } from '../../../common/services/logger.service';
 import { QUEUE_NAMES } from '../queue-names';
 import { workerConnectionOptions, webhookWorkerConcurrency } from '../redis-connection';
@@ -67,6 +68,14 @@ interface WebhookDeliveryContext {
   sessionId: string;
   startTime: number;
 }
+
+/** Shared verdict for a queued job whose outbox row was unwritten or whose local copy was dropped. */
+type UnwrittenJobVerdict =
+  | { kind: 'withheld' }
+  | { kind: 'heldElsewhere' }
+  | { kind: 'lost' }
+  | { kind: 'payload'; data: Record<string, unknown> }
+  | { kind: 'unchanged' };
 
 // Override the Worker's connection so it does NOT inherit the producer's `enableOfflineQueue: false`
 // from the shared BullModule connection — the Worker must tolerate a brief Redis reconnect. Set an
@@ -201,16 +210,16 @@ export class WebhookProcessor extends WorkerHost {
       try {
         current = await this.loadDeliverableWebhook(webhookId, event, sessionId);
         held = current ? await this.outbox.currentMessagePayload(webhookId, payload.idempotencyKey, event) : undefined;
-        // Queued while its outbox row could not be written, and no copy of it here: what the node that queued it wrote
-        // into the job says instead, as its own copy and hold would there (a withdrawn copy ends the job, a change it
-        // keeps holds it, a copy a bound dropped stops it, and the copy as a change left it is sent), else the message's
-        // row.
+        // Queued while its outbox row could not be written, and no copy of it here: a withdrawn copy ends the job, a
+        // change held by the queuing node delays it, a dropped copy stops it, and an API-delete placeholder is sent as
+        // written. For any other edit (or no mark), consult the stored message row first so a later DB revoke withholds
+        // delivery and a newer DB edit supersedes a stale unwrittenChange mark.
         if (current && held === undefined && job.data.unwritten) {
-          if (job.data.unwrittenChange === null) held = null;
-          else if (await this.heldByQueuingNode(payload.deliveryId)) heldElsewhere = true;
-          else if (job.data.unwrittenLost) held = 'lost';
-          else if (job.data.unwrittenChange !== undefined) held = job.data.unwrittenChange;
-          else held = await this.storedChange(sessionId, event, job.data.unwritten);
+          const verdict = await this.resolveUnwrittenJob(job, 'deliver');
+          if (verdict.kind === 'withheld') held = null;
+          else if (verdict.kind === 'heldElsewhere') heldElsewhere = true;
+          else if (verdict.kind === 'lost') held = 'lost';
+          else if (verdict.kind === 'payload') held = verdict.data;
         }
       } catch (readError) {
         // A database that cannot answer now spends no attempt: the job waits as a bounced one does, and an outage
@@ -369,7 +378,7 @@ export class WebhookProcessor extends WorkerHost {
     // A delivered event must not stay listed as lost. A failure row exists for it only when an
     // earlier dispatch of the same delivery was shed, refused or failed before this job ran. An
     // indexed delete that usually matches nothing.
-    await clearDeliveryFailureRows(this.failureRepository, this.logger, webhookId, payload.idempotencyKey);
+    await clearDeliveryFailureRows(this.failureRepository, this.logger, webhookId, payload.idempotencyKey, event);
 
     // Execute hook after successful delivery
     await this.hookManager.execute(
@@ -468,6 +477,12 @@ export class WebhookProcessor extends WorkerHost {
     token: string | undefined,
   ): Promise<WebhookJobResult> {
     const { job, webhookId, event, payload, sessionId } = ctx;
+    let replay: WebhookJobData['replayData'];
+    try {
+      replay = this.lostCopyTaken(job) ? undefined : await this.replayCopy(job, { throwOnTransient: true });
+    } catch {
+      return await this.delayWithoutAttempt(job, token);
+    }
     const recorded = await recordWebhookDeliveryFailure(this.failureRepository, this.logger, {
       webhookId,
       sessionId,
@@ -478,7 +493,7 @@ export class WebhookProcessor extends WorkerHost {
       attempts: job.attemptsMade + 1,
       lastStatusCode: null,
       lastError: LOST_COPY_ERROR,
-      ...(this.lostCopyTaken(job) ? {} : this.failurePayload(job.data.replayData)),
+      ...this.failurePayload(replay),
     });
     if (recorded === null) return await this.delayWithoutAttempt(job, token);
     if (recorded) incrementWebhookDeliveryFailures();
@@ -539,7 +554,7 @@ export class WebhookProcessor extends WorkerHost {
     const edit = MESSAGE_CHANGE_EVENTS.includes(event);
     const waMessageId = edit ? data.messageId : data.id;
     if (!this.messages || typeof waMessageId !== 'string' || !waMessageId) return undefined;
-    const rows = await this.messages.find({
+    const stored: FindManyOptions<Message> = {
       where: { sessionId, waMessageId },
       select: {
         id: true,
@@ -553,7 +568,9 @@ export class WebhookProcessor extends WorkerHost {
         metadata: true,
         engineRef: true,
       },
-    });
+    };
+    await warmFind(this.messages, stored);
+    const rows = await this.messages.find(stored);
     if (rows.some(row => row.type === 'revoked')) return null;
     if (edit || typeof data.chatId !== 'string' || typeof data.fromMe !== 'boolean') return undefined;
     const author =
@@ -570,16 +587,102 @@ export class WebhookProcessor extends WorkerHost {
   }
 
   /**
-   * The pre-hook event data a terminal row keeps for a redrive: a message delivery's as a change rewrote its outbox row,
-   * none once the message was taken back, and the job's own copy otherwise (or when the row cannot be read).
+   * Evaluate the effective state of a job whose outbox row was not written (or whose local copy was
+   * dropped by a bound) using one shared precedence order across live delivery and dead-letter replay:
+   * 1. Explicit withdrawal (`unwrittenChange === null`) withholds immediately.
+   * 2. Active lease on the queuing node delays live delivery and withholds dead-letter copies.
+   * 3. Dropped copy (`unwrittenLost` / local `lost`): live delivery routes to `stopLostCopy`; replay
+   *    keeps nothing once taken, and otherwise continues to verify against stored message rows.
+   * 4. Live delivery sends an API-delete placeholder (`type === 'revoked'`) as written; dead-letter
+   *    replay still consults `storedChange` so a revoked stored row keeps nothing.
+   * 5. Stored message rows (`storedChange`) take precedence over a stale `unwrittenChange` mark,
+   *    falling back to `unwrittenChange` when the database holds no newer change.
    */
-  private async replayCopy(job: Job<WebhookJobData>): Promise<WebhookJobData['replayData']> {
+  private async resolveUnwrittenJob(
+    job: Job<WebhookJobData>,
+    mode: 'deliver' | 'replay',
+    options?: { lost?: boolean; fallbackUnwritten?: Record<string, unknown> },
+  ): Promise<UnwrittenJobVerdict> {
+    const data = job.data;
+    const { event, payload } = data;
+    if (data.unwrittenChange === null) return { kind: 'withheld' };
+    if (await this.heldByQueuingNode(payload.deliveryId)) return { kind: 'heldElsewhere' };
+    if (mode === 'deliver') {
+      if (data.unwrittenLost) return { kind: 'lost' };
+      if (data.unwrittenChange?.type === 'revoked') return { kind: 'payload', data: data.unwrittenChange };
+    } else if ((options?.lost || data.unwrittenLost) && this.lostCopyTaken(job)) {
+      return { kind: 'withheld' };
+    }
+    const unwritten = data.unwritten ?? options?.fallbackUnwritten;
+    if (unwritten) {
+      const stored = await this.storedChange(payload.sessionId, event, unwritten);
+      if (stored === null) return { kind: 'withheld' };
+      if (stored !== undefined) return { kind: 'payload', data: stored };
+    }
+    if (data.unwrittenChange !== undefined) return { kind: 'payload', data: data.unwrittenChange };
+    return { kind: 'unchanged' };
+  }
+
+  /**
+   * The pre-hook event data a terminal row keeps for a redrive: a message delivery's as a change rewrote its outbox row,
+   * none once the message was taken back or when the row cannot be read, and the job's own copy otherwise.
+   */
+  private async replayCopy(
+    job: Job<WebhookJobData>,
+    options: { throwOnTransient?: boolean } = {},
+  ): Promise<WebhookJobData['replayData']> {
     const { replayData, webhookId, event, payload, baseHash } = job.data;
     if (!replayData) return undefined;
-    const held = await this.outbox
-      .currentMessagePayload(webhookId, payload.idempotencyKey, event)
-      .catch(() => undefined);
-    if (held === 'lost') return this.lostCopyTaken(job) ? undefined : replayData;
+    const throwOnTransient = options.throwOnTransient === true;
+    const isTransient = (error: unknown): boolean => !(error instanceof Error && error.name === 'SyntaxError');
+    let held: Record<string, unknown> | null | undefined | 'lost';
+    try {
+      held = await this.outbox.currentMessagePayload(webhookId, payload.idempotencyKey, event);
+    } catch (error) {
+      if (throwOnTransient && isTransient(error)) throw error;
+      return undefined;
+    }
+    if (held === null) return undefined;
+    const named =
+      job.data.messageId !== undefined
+        ? { messageId: job.data.messageId }
+        : ((held === 'lost' ? job.data.unwritten : held) ?? job.data.unwritten ?? replayData);
+    if (
+      this.outbox.isMessageHeld(payload.idempotencyKey, webhookId, {
+        sessionId: payload.sessionId,
+        event,
+        data: named,
+      })
+    ) {
+      return undefined;
+    }
+    if ((held === undefined && job.data.unwritten) || held === 'lost') {
+      const lost = held === 'lost';
+      if (lost && this.lostCopyTaken(job)) return undefined;
+      // Re-read the job from Redis when available so marks written while the attempt ran or stalled are seen.
+      // Fail closed if Redis cannot be queried: stale job.data could miss a revoke or edit mark.
+      let freshJob: Job<WebhookJobData> = job;
+      if (this.webhookQueue && job.id) {
+        try {
+          freshJob = (await this.webhookQueue.getJob(String(job.id))) ?? job;
+        } catch (error) {
+          if (throwOnTransient && isTransient(error)) throw error;
+          return undefined;
+        }
+      }
+      try {
+        const verdict = await this.resolveUnwrittenJob(freshJob, 'replay', {
+          lost,
+          fallbackUnwritten: job.data.unwritten,
+        });
+        if (verdict.kind === 'withheld' || verdict.kind === 'heldElsewhere') return undefined;
+        return verdict.kind === 'payload' ? verdict.data : replayData;
+      } catch (error) {
+        if (throwOnTransient && isTransient(error)) throw error;
+        // Cannot verify whether an unwritten message was revoked or edited; withhold the replay copy.
+        return undefined;
+      }
+    }
     const changed = changedData(held, baseHash);
     return changed === undefined ? replayData : (changed ?? undefined);
   }

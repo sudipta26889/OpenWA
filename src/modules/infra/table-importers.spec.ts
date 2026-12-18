@@ -1,4 +1,4 @@
-import { TABLE_IMPORTERS } from './table-importers';
+import { TABLE_IMPORTERS, deduplicateArchivedWebhookFailures } from './table-importers';
 
 /**
  * The sessions importer is the one restore path that writes a value later used to build an on-disk
@@ -45,6 +45,19 @@ describe('sessions table importer: desiredState', () => {
   it('restores a row without the field, or with an unknown value, as eligible (NULL)', () => {
     expect(mapped({})[12]).toBeNull();
     expect(mapped({ desiredState: 'bogus' })[12]).toBeNull();
+  });
+
+  it('clamps >100-code-point ZWJ emoji pushName to 100 Unicode code points without splitting surrogate pairs', () => {
+    const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    const zwjLong = '\u0000' + '👨‍👩‍👧‍👦'.repeat(20);
+    const clamped = mapped({ pushName: zwjLong })[4] as string;
+    expect(clamped).not.toContain('\u0000');
+    expect(Array.from(clamped)).toHaveLength(100);
+    expect(clamped).not.toMatch(loneSurrogate);
+
+    // 60 astral emojis have 120 UTF-16 code units but only 60 code points, so none are dropped.
+    const sixtyEmojis = '😀'.repeat(60);
+    expect(mapped({ pushName: sixtyEmojis })[4]).toBe(sixtyEmojis);
   });
 });
 
@@ -298,5 +311,41 @@ describe('pluginInstances table importer: redacted secret and verifyToken handli
     const params = pluginInstances.map(baseRow as never);
     expect(params[4]).toBe('hmac-secret');
     expect(params[7]).toBe(true);
+  });
+});
+
+describe('deduplicateArchivedWebhookFailures', () => {
+  const row = (overrides: Record<string, unknown>) => ({
+    id: 'wf-1',
+    webhookId: 'wh-1',
+    sessionId: 's1',
+    event: 'message.received',
+    url: 'https://example.com/hook',
+    statusCode: 500,
+    attempts: 3,
+    lastError: 'HTTP 500',
+    payload: '{"event":"message.received"}',
+    idempotencyKey: 's1:wa-msg-1',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  });
+
+  it('preserves Note-to-Self terminal failures sharing (webhookId, idempotencyKey) across distinct events', () => {
+    const sent = row({ id: 'wf-sent', event: 'message.sent', payload: '{"event":"message.sent"}' });
+    const received = row({ id: 'wf-recv', event: 'message.received', payload: '{"event":"message.received"}' });
+    const kept = deduplicateArchivedWebhookFailures([sent, received] as never);
+    expect(kept.map(r => r.id)).toEqual(['wf-sent', 'wf-recv']);
+  });
+
+  it('still deduplicates terminal failures matching (webhookId, idempotencyKey, event)', () => {
+    const olderWithoutPayload = row({ id: 'wf-1', attempts: 2, payload: null, createdAt: '2026-01-01T00:00:00.000Z' });
+    const newerWithPayload = row({
+      id: 'wf-2',
+      attempts: 3,
+      payload: '{"ok":1}',
+      createdAt: '2026-01-01T00:01:00.000Z',
+    });
+    const kept = deduplicateArchivedWebhookFailures([olderWithoutPayload, newerWithPayload] as never);
+    expect(kept.map(r => r.id)).toEqual(['wf-2']);
   });
 });

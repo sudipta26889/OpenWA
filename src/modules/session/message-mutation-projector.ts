@@ -1,4 +1,5 @@
-import { type FindOptionsWhere, In, IsNull, Like, Not, Or, Raw, Repository } from 'typeorm';
+import { type FindOneOptions, type FindOptionsWhere, In, IsNull, Like, Not, Or, Raw, Repository } from 'typeorm';
+import { warmFind } from '../../database/off-thread-reads';
 import { Message, MessageDirection } from '../message/entities/message.entity';
 import { KeyedMutationQueue } from '../../common/utils/keyed-mutation-queue';
 import { LoggerService } from '../../common/services/logger.service';
@@ -12,6 +13,7 @@ import type { LidRowVetoes } from '../../engine/identity/lid-mapping-store.servi
 import { parseWaId } from '../../engine/identity/wa-id';
 import { judgeStoredRow, outboxPayloadPredicate, revokeSourceFor } from './message-row-judgement';
 import type { ChangeSlots, EditSlot, OwnRow } from './message-change-park';
+import type { SessionOwnershipService } from './session-ownership.service';
 
 /** A judging read that worked and found no row under the id. */
 const isAbsent = (verdict: { exists: boolean; unread?: boolean }): boolean => !verdict.exists && !verdict.unread;
@@ -176,7 +178,26 @@ export class MessageMutationProjector {
     private readonly lidRowVetoes?: () => LidRowVetoes,
     // Whether the SENT write of an API send under the id is kept to run again: its row is not under the id yet.
     private readonly sendPending?: (sessionId: string, waMessageId: string) => boolean,
+    private readonly ownership?: SessionOwnershipService,
   ) {}
+
+  /**
+   * When a queued mutation executes solely under a retired-engine keep allowance (`!isLive()`),
+   * confirm no peer currently holds the session before writing to or parking against the shared DB.
+   */
+  private async checkRetiredPeerFence(
+    id: string,
+  ): Promise<{ allow: true } | { allow: false; drop: true } | { allow: false; drop: false; error: unknown }> {
+    if (!this.ownership) return { allow: true };
+    if (this.ownership.hasLostLease?.(id)) return { allow: false, drop: true };
+    if (typeof this.ownership.isHeldByOtherNode !== 'function') return { allow: true };
+    try {
+      const heldElsewhere = await this.ownership.isHeldByOtherNode(id);
+      return heldElsewhere ? { allow: false, drop: true } : { allow: true };
+    } catch (error) {
+      return { allow: false, drop: false, error };
+    }
+  }
 
   /**
    * Queue a reaction apply. Reactions read-modify-write the metadata column, so they must be
@@ -184,16 +205,30 @@ export class MessageMutationProjector {
    * the message still arriving under the same id judged foreign: it is applied only to a stored row that
    * accepts it, and announced only then, so a change nothing stored vouches for goes no further.
    */
-  applyReactionQueued(id: string, event: ReactionEvent, needsRow = false): void {
-    this.enqueueMessageMutation(id, event.messageId, () => this.applyReaction(id, event, needsRow));
+  applyReactionQueued(
+    id: string,
+    event: ReactionEvent,
+    needsRow = false,
+    isLive?: () => boolean,
+    canKeep?: () => boolean,
+  ): void {
+    this.enqueueMessageMutation(id, event.messageId, () => this.applyReaction(id, event, needsRow, isLive, canKeep));
   }
 
   /**
    * Queue an edit apply. Shares the reaction chain so rapid edit-vs-reaction on the same message
    * stays ordered rather than racing.
    */
-  applyMessageEditQueued(id: string, message: EditedMessage, needsRow = false): void {
-    this.enqueueMessageMutation(id, message.messageId, () => this.applyMessageEdit(id, message, needsRow));
+  applyMessageEditQueued(
+    id: string,
+    message: EditedMessage,
+    needsRow = false,
+    isLive?: () => boolean,
+    canKeep?: () => boolean,
+  ): void {
+    this.enqueueMessageMutation(id, message.messageId, () =>
+      this.applyMessageEdit(id, message, needsRow, isLive, canKeep),
+    );
   }
 
   /** Queue a message-scoped mutation. A failed operation is isolated so later events still run. */
@@ -219,10 +254,12 @@ export class MessageMutationProjector {
   async storedRowVerdict(sessionId: string, waMessageId: string, source: MutationSource): Promise<StoredRowVerdict> {
     if (!waMessageId) return { exists: false, reason: null };
     try {
-      const row = await this.messageRepository.findOne({
+      const options: FindOneOptions<Message> = {
         where: { sessionId, waMessageId },
         select: { id: true, chatId: true, direction: true, author: true, engineRef: true, from: true, to: true },
-      });
+      };
+      await warmFind(this.messageRepository, options);
+      const row = await this.messageRepository.findOne(options);
       if (row) {
         return {
           exists: true,
@@ -275,14 +312,35 @@ export class MessageMutationProjector {
     );
   }
 
-  private async applyReaction(id: string, event: ReactionEvent, needsRow: boolean): Promise<void> {
+  private async applyReaction(
+    id: string,
+    event: ReactionEvent,
+    needsRow: boolean,
+    isLive?: () => boolean,
+    canKeep?: () => boolean,
+  ): Promise<void> {
     try {
+      const canPark = canKeep ?? isLive;
+      if (canPark && !canPark()) return;
       // Guard the lookup key before it reaches TypeORM: `findOne` DROPS an undefined condition from
       // the where-clause rather than matching nothing, so an engine that couldn't resolve the reacted
       // message's id would silently match an arbitrary row and clobber/emit its reactions. `!msg` is
       // no protection against that — the row it finds is real, just the wrong one.
       if (!event.messageId) return;
-      const verdict = await this.storedRowVerdict(id, event.messageId, { kind: 'reaction', chatId: event.chatId });
+      const judge = { kind: 'reaction', chatId: event.chatId } as const;
+      const kept: ChangeSlots = { reactions: new Map([[event.senderId, { value: event.reaction ?? '', judge }]]) };
+      if (isLive && !isLive()) {
+        const fence = await this.checkRetiredPeerFence(id);
+        if (!fence.allow) {
+          if (!fence.drop && !needsRow && (!canPark || canPark())) {
+            await this.park(id, event.messageId, kept, fence.error);
+          }
+          return;
+        }
+        if (canPark && !canPark()) return;
+      }
+      const verdict = await this.storedRowVerdict(id, event.messageId, judge);
+      if (canPark && !canPark()) return;
       if (needsRow && !verdict.exists) return;
       if (verdict.reason) {
         this.logger.warn('Dropping a reaction aimed at a message of another chat', {
@@ -293,6 +351,17 @@ export class MessageMutationProjector {
         return;
       }
 
+      if (isLive && !isLive()) {
+        const fence = await this.checkRetiredPeerFence(id);
+        if (!fence.allow) {
+          if (!fence.drop && (!canPark || canPark())) {
+            await this.park(id, event.messageId, kept, fence.error);
+          }
+          return;
+        }
+        if (canPark && !canPark()) return;
+      }
+
       // A revoked row reads as absent, like the edit paths: a reaction that lands after the delete must
       // not write a reactions map back onto the cleared metadata.
       // The stored copy is best-effort — a message is absent whenever it was never persisted (an
@@ -301,8 +370,6 @@ export class MessageMutationProjector {
       // the dashboard stream is the point of it, the same contract handleMessageRevoked states.
       // A write that fails, or a row that cannot be read, is the same case: the reaction is kept to be written once
       // the database answers, and goes out now without the full list.
-      const judge = { kind: 'reaction', chatId: event.chatId } as const;
-      const kept: ChangeSlots = { reactions: new Map([[event.senderId, { value: event.reaction ?? '', judge }]]) };
       let metadata: Record<string, unknown> | null = null;
       try {
         metadata = await this.writeReactions(
@@ -312,8 +379,15 @@ export class MessageMutationProjector {
           judge,
           verdict,
         );
+        if (canPark && !canPark()) return;
         await this.settled(id, event.messageId, kept);
       } catch (err) {
+        if (canPark && !canPark()) return;
+        if (isLive && !isLive()) {
+          const fence = await this.checkRetiredPeerFence(id);
+          if (!fence.allow && fence.drop) return;
+          if (canPark && !canPark()) return;
+        }
         await this.park(id, event.messageId, kept, err);
       }
       const reactions = metadata?.reactions as Record<string, string> | undefined;
@@ -322,6 +396,7 @@ export class MessageMutationProjector {
       // their copy with it, so this one reaction must not stand in for the whole set — that would read
       // as the other senders having withdrawn theirs. Omitted means "no stored copy to snapshot",
       // which is the truth; present keeps today's contract byte for byte.
+      if (isLive && !isLive()) return;
       const payload = reactions ? { ...event, reactions } : { ...event };
       this.eventsGateway.emitMessageReaction(id, payload);
       // Webhook parity with the WebSocket broadcast: same payload, so a webhook-only consumer observes
@@ -333,9 +408,29 @@ export class MessageMutationProjector {
   }
 
   /** Persist an edit before notifying consumers, while still surfacing the occurrence if storage fails. */
-  private async applyMessageEdit(id: string, message: EditedMessage, needsRow: boolean): Promise<void> {
+  private async applyMessageEdit(
+    id: string,
+    message: EditedMessage,
+    needsRow: boolean,
+    isLive?: () => boolean,
+    canKeep?: () => boolean,
+  ): Promise<void> {
+    const canPark = canKeep ?? isLive;
+    if (canPark && !canPark()) return;
     const source = { kind: 'edit', chatId: message.chatId, fromMe: message.fromMe, author: message.author } as const;
+    const slot: EditSlot = { body: message.body, judge: source, mark: 'changed', announceText: true };
+    if (isLive && !isLive()) {
+      const fence = await this.checkRetiredPeerFence(id);
+      if (!fence.allow) {
+        if (!fence.drop && !needsRow && (!canPark || canPark())) {
+          await this.park(id, message.messageId, { edit: slot }, fence.error);
+        }
+        return;
+      }
+      if (canPark && !canPark()) return;
+    }
     const verdict = await this.storedRowVerdict(id, message.messageId, source);
+    if (canPark && !canPark()) return;
     if (needsRow && !verdict.exists) return;
     if (verdict.reason) {
       this.logger.warn('Dropping an edit aimed at a message of another chat or sender', {
@@ -345,8 +440,17 @@ export class MessageMutationProjector {
       });
       return;
     }
+    if (isLive && !isLive()) {
+      const fence = await this.checkRetiredPeerFence(id);
+      if (!fence.allow) {
+        if (!fence.drop && (!canPark || canPark())) {
+          await this.park(id, message.messageId, { edit: slot }, fence.error);
+        }
+        return;
+      }
+      if (canPark && !canPark()) return;
+    }
     let revoked = false;
-    const slot: EditSlot = { body: message.body, judge: source, mark: 'changed', announceText: true };
     try {
       const { changed, target } = await this.writeEdit(id, message.messageId, slot, true, verdict);
       // Nor announced onto one: the payload carries the new text of a message that was deleted, for everyone or,
@@ -354,16 +458,24 @@ export class MessageMutationProjector {
       // nothing, so an ordinary edit costs no extra read. A revoke that lands between the write and this read (a
       // history tombstone or a row stored deleted is written off this chain) makes it read revoked, which is right:
       // the message is deleted by then.
-      if (!changed && target) {
+      if (canPark && !canPark()) return;
+      if (!changed && target && (!isLive || isLive())) {
         revoked =
           (await this.messageRepository.findOne({ where: { ...target, type: 'revoked' }, select: { id: true } })) !==
           null;
       }
+      if (canPark && !canPark()) return;
       await this.settled(id, message.messageId, { edit: slot });
     } catch (err) {
+      if (canPark && !canPark()) return;
+      if (isLive && !isLive()) {
+        const fence = await this.checkRetiredPeerFence(id);
+        if (!fence.allow && fence.drop) return;
+        if (canPark && !canPark()) return;
+      }
       await this.park(id, message.messageId, { edit: slot }, err);
     }
-    if (revoked) return;
+    if (revoked || (isLive && !isLive())) return;
 
     const editedPayload = message as unknown as Record<string, unknown>;
     this.eventsGateway.emitMessageEdited(id, editedPayload);
@@ -407,6 +519,7 @@ export class MessageMutationProjector {
         ? (await this.writeTarget(sessionId, waMessageId, slot.judge!, verdict))!
         : { sessionId, waMessageId };
     if (slot.body !== undefined && !slot.textChanged) {
+      await warmFind(this.messageRepository, { where: target });
       const result = await this.messageRepository.update(
         { ...target, type: Not('revoked'), body: Or(Not(slot.body), IsNull()) },
         { body: slot.body },

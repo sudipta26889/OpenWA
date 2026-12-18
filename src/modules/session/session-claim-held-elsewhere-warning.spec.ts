@@ -48,7 +48,9 @@ describe('the warning that another node holds a session', () => {
       settleStopping: () => undefined,
       isEngineActive: () => false,
       holdDelete: () => () => undefined,
+      refuseDeleteDuringRestore: () => undefined,
       startSlotHolders: () => new Set<string>(),
+      hasLocalCredentials: () => true,
     };
     const passThrough = { attachTo: (s: Session) => s };
     const service = new SessionService(

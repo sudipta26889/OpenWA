@@ -7,6 +7,7 @@ import { Session, SessionStatus } from '../session/entities/session.entity';
 import { Webhook } from '../webhook/entities/webhook.entity';
 import { Message } from '../message/entities/message.entity';
 import { MessageBatch } from '../message/entities/message-batch.entity';
+import { MessageBatchResult } from '../message/entities/message-batch-result.entity';
 import { Template } from '../template/entities/template.entity';
 import { BaileysStoredMessage } from '../../engine/adapters/baileys-stored-message.entity';
 import { LidMapping } from '../../engine/identity/lid-mapping.entity';
@@ -21,6 +22,7 @@ import { StatusUpdate } from '../status-store/entities/status-update.entity';
 import { SendIdempotencyKey } from '../message/entities/send-idempotency-key.entity';
 import { AutomationRule } from '../automation/entities/automation-rule.entity';
 import { AutomationRulesService } from '../automation/automation-rules.service';
+import { PacingChatSpelling } from '../message/entities/pacing-chat-spelling.entity';
 import { ScopeBindingService } from '../integration/scope-binding.service';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import type { IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
@@ -53,6 +55,7 @@ describe('InfraDataService.importData automation rule cache reconciliation', () 
         Webhook,
         Message,
         MessageBatch,
+        MessageBatchResult,
         Template,
         BaileysStoredMessage,
         LidMapping,
@@ -65,6 +68,7 @@ describe('InfraDataService.importData automation rule cache reconciliation', () 
         IntegrationDeliveryFailure,
         StatusUpdate,
         AutomationRule,
+        PacingChatSpelling,
         SendIdempotencyKey,
       ],
       synchronize: true,
@@ -103,7 +107,10 @@ describe('InfraDataService.importData automation rule cache reconciliation', () 
       forgetSession: jest.fn(),
     };
 
-    const scopeBindingStub = { resyncAfterImport: jest.fn().mockResolvedValue(undefined) };
+    const scopeBindingStub = {
+      holdChanges: () => Promise.resolve(() => undefined),
+      resyncAfterImport: jest.fn().mockResolvedValue([]),
+    };
     const infraModuleRef = {
       get: (token: unknown) => {
         if (token === AutomationRulesService) return automationRules;

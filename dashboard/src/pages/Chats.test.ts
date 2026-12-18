@@ -1156,7 +1156,7 @@ test('a draft given back by a refused send stays off the rows of a session enter
   });
 });
 
-test('a refused file send puts its caption back in the field', async () => {
+test('a refused file send puts its file and caption back in the field', async () => {
   const { screen, fireEvent, within, waitFor } = rtl;
   await withSendsRefused('send-document', async () => {
     const { container } = renderChats();
@@ -1167,7 +1167,8 @@ test('a refused file send puts its caption back in the field', async () => {
     fireEvent.change(screen.getByPlaceholderText('Add a caption...'), { target: { value: 'the signed copy' } });
     fireEvent.click(screen.getByRole('button', { name: 'Send' }));
     await waitFor(() => assert.ok(thread.querySelector('.message-status-icon.failed'), 'the send was not refused'));
-    assert.equal((screen.getByPlaceholderText('Type a message...') as HTMLInputElement).value, 'the signed copy');
+    assert.equal(container.querySelector('.attachment-preview-banner') !== null, true);
+    assert.equal((screen.getByPlaceholderText('Add a caption...') as HTMLInputElement).value, 'the signed copy');
   });
 });
 
@@ -3165,7 +3166,7 @@ test('a failed background refetch keeps the chat list and raises no error', asyn
   assert.ok(!screen.queryByText('Failed to load chats'), 'a failed background refetch raised an error toast');
 });
 
-test('every message for a chat the sidebar does not list refetches the list, and the chat appears', async () => {
+test('a message for a chat the sidebar does not list refetches the list once, and the chat appears with a later list', async () => {
   const { screen, waitFor } = rtl;
   renderChats();
   await screen.findByText('Alice');
@@ -3195,15 +3196,27 @@ test('every message for a chat the sidebar does not list refetches the list, and
     });
   // Each arrival renders before the next, the shape of live traffic.
   const chatsPath = `/api/sessions/${SESSION.id}/chats?limit=1000&offset=0`;
-  for (const [index, id] of ['wamid.dave.1', 'wamid.dave.2', 'wamid.dave.3'].entries()) {
+  receive('wamid.dave.1');
+  await waitFor(() => assert.equal(countFetchCalls('GET', chatsPath), 1, 'an arrival did not refetch'));
+  await flush();
+  // The list still lacks the chat (it holds it under another id), so walking it again for each message would only
+  // spend the gateway's rate limit until the list is due anyway.
+  for (const id of ['wamid.dave.2', 'wamid.dave.3']) {
     receive(id);
-    await waitFor(() => assert.equal(countFetchCalls('GET', chatsPath), index + 1, 'an arrival did not refetch'));
+    await flush();
     await flush();
   }
+  assert.equal(countFetchCalls('GET', chatsPath), 1, 'a chat the refetch still lacked refetched the list again');
 
   chatsResponder = () =>
     Promise.resolve(jsonResponse([{ ...CHAT_2, id: DAVE, name: 'Dave', lastMessage: 'hi' }, CHAT_2, CHAT]));
-  receive('wamid.dave.4');
+  const realDateNow = Date.now;
+  Date.now = () => realDateNow() + 10 * 60_000 + 1_000;
+  try {
+    receive('wamid.dave.4');
+  } finally {
+    Date.now = realDateNow;
+  }
   await screen.findByText('Dave');
 });
 
@@ -5046,6 +5059,7 @@ const MESSAGE_FEED_EVENTS = [
   'message.revoked',
   'message.edited',
   'status.received',
+  'chat.update',
 ];
 
 /**
@@ -6390,4 +6404,26 @@ test('global search hit scrolls to messages whose waMessageId contains quotes or
   } finally {
     Element.prototype.scrollIntoView = original;
   }
+});
+
+test("after acknowledging '*', dropping and restoring the socket sends a second '*' subscribe frame", async () => {
+  const { waitFor, act } = rtl;
+  const { container } = renderChats();
+  await waitFor(() => assert.equal(selectedSessionId(container), SESSION.id));
+  await waitFor(() => assert.ok(subscribeFrames().some(frame => isSessionFeed(frame) && frame.sessionId === '*')));
+
+  const firstWildcard = subscribeFrames().find(frame => isSessionFeed(frame) && frame.sessionId === '*');
+  assert.ok(firstWildcard, "expected initial '*' subscribe frame");
+  act(() => answerSubscribe(firstWildcard, joined(firstWildcard)));
+
+  const before = subscribeFrames().filter(frame => isSessionFeed(frame) && frame.sessionId === '*').length;
+  act(() => lastSocket()?.receive('disconnect', 'transport close'));
+  act(() => lastSocket()?.receive('connect'));
+
+  await waitFor(() => {
+    const after = subscribeFrames().filter(frame => isSessionFeed(frame) && frame.sessionId === '*').length;
+    assert.equal(after, before + 1, "expected a second '*' subscribe frame after reconnect");
+  });
+  await flush();
+  await flush();
 });

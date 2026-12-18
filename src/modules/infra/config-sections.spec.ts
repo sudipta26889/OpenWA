@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import configuration from '../../config/configuration';
 import { recordOsEnvKeys, recordPinnedEnvKeys } from '../../config/env-precedence';
 import {
   applyDatabaseSection,
@@ -523,6 +524,199 @@ describe('PostgreSQL database name', () => {
     applyDatabaseSection({ type: 'postgres', builtIn: false, ...external, database: 'other' }, existing, sent);
     expect(savedValues(existing, sent).DATABASE_NAME).toBe('other');
   });
+
+  it('trims padded database names and falls back to openwa when whitespace-only', () => {
+    const existing = { DATABASE_TYPE: 'postgres', DATABASE_NAME: 'appdb' };
+    const padded = context();
+    applyDatabaseSection({ type: 'postgres', builtIn: false, ...external, database: '  prod_db  ' }, existing, padded);
+    expect(savedValues(existing, padded).DATABASE_NAME).toBe('prod_db');
+
+    const blank = context();
+    applyDatabaseSection({ type: 'postgres', builtIn: false, ...external, database: '   ' }, existing, blank);
+    expect(savedValues(existing, blank).DATABASE_NAME).toBe('openwa');
+  });
+});
+
+describe('External S3 field trimming', () => {
+  const existing = {
+    STORAGE_TYPE: 's3',
+    MINIO_BUILTIN: 'false',
+    S3_ENDPOINT: 'https://s3.old.example',
+    S3_BUCKET: 'old-bucket',
+    S3_REGION: 'eu-west-1',
+    S3_ACCESS_KEY_ID: 'StoredKey123456',
+    S3_SECRET_ACCESS_KEY: 'StoredSecret1234567890',
+  };
+
+  it('trims padded s3Endpoint, s3Bucket, and s3Region values', () => {
+    const ctx = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3Endpoint: '  https://s3.new.example  ',
+        s3Bucket: '  media-prod  ',
+        s3Region: '  us-west-2  ',
+      },
+      existing,
+      ctx,
+    );
+
+    const saved = savedValues(existing, ctx);
+    expect(saved.S3_ENDPOINT).toBe('https://s3.new.example');
+    expect(saved.S3_BUCKET).toBe('media-prod');
+    expect(saved.S3_REGION).toBe('us-west-2');
+  });
+
+  it('clears whitespace-only s3Endpoint and s3Bucket and defaults whitespace-only s3Region', () => {
+    const ctx = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3Endpoint: '   ',
+        s3Bucket: '   ',
+        s3Region: '   ',
+      },
+      existing,
+      ctx,
+    );
+
+    const saved = savedValues(existing, ctx);
+    expect(saved.S3_ENDPOINT).toBeUndefined();
+    expect(saved.S3_BUCKET).toBeUndefined();
+    expect(saved.S3_REGION).toBe('ap-southeast-1');
+  });
+
+  it('clears a stale bundled MinIO endpoint when switching to external S3 with whitespace-only s3Endpoint', () => {
+    const bundled = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_BUCKET: 'openwa',
+      S3_REGION: 'us-east-1',
+    };
+    const ctx = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3Endpoint: '   ',
+        s3Bucket: '  prod-bucket  ',
+        s3AccessKey: 'AKIANEWEXAMPLE',
+        s3SecretKey: 'NewSecret1234567890',
+      },
+      bundled,
+      ctx,
+    );
+
+    const saved = savedValues(bundled, ctx);
+    expect(saved.S3_ENDPOINT).toBeUndefined();
+    expect(saved.S3_BUCKET).toBe('prod-bucket');
+  });
+
+  it('ignores whitespace-only canonical S3 credentials in built-in MinIO so legacy keys or defaults apply', () => {
+    const existingWithBlankCanonical = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_ACCESS_KEY_ID: '   ',
+      S3_SECRET_ACCESS_KEY: '  \t ',
+      S3_ACCESS_KEY: 'LegacyMinioKey',
+      S3_SECRET_KEY: 'LegacyMinioSecret',
+    };
+    const ctxLegacy = context();
+    applyStorageSection({ type: 's3', builtIn: true }, existingWithBlankCanonical, ctxLegacy);
+
+    const savedLegacy = savedValues(existingWithBlankCanonical, ctxLegacy);
+    expect(savedLegacy.S3_ACCESS_KEY_ID).toBe('LegacyMinioKey');
+    expect(savedLegacy.S3_SECRET_ACCESS_KEY).toBe('LegacyMinioSecret');
+
+    const existingAllBlank = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_ACCESS_KEY_ID: '   ',
+      S3_SECRET_ACCESS_KEY: '   ',
+      S3_ACCESS_KEY: '   ',
+      S3_SECRET_KEY: '   ',
+    };
+    const ctxDefault = context();
+    applyStorageSection({ type: 's3', builtIn: true }, existingAllBlank, ctxDefault);
+
+    const savedDefault = savedValues(existingAllBlank, ctxDefault);
+    expect(savedDefault.S3_ACCESS_KEY_ID).toBe('minioadmin');
+    expect(savedDefault.S3_SECRET_ACCESS_KEY).toBe('minioadmin');
+
+    const existingPaddedSecret = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_ACCESS_KEY_ID: '  CustomKey  ',
+      S3_SECRET_ACCESS_KEY: '  CustomSecret  ',
+    };
+    const ctxVerbatim = context();
+    applyStorageSection({ type: 's3', builtIn: true }, existingPaddedSecret, ctxVerbatim);
+
+    const savedVerbatim = savedValues(existingPaddedSecret, ctxVerbatim);
+    expect(savedVerbatim.S3_ACCESS_KEY_ID).toBe('  CustomKey  ');
+    expect(savedVerbatim.S3_SECRET_ACCESS_KEY).toBe('  CustomSecret  ');
+  });
+
+  it('treats whitespace-only external S3 credentials as unset while preserving non-blank secrets verbatim', () => {
+    const bundled = {
+      STORAGE_TYPE: 's3',
+      MINIO_BUILTIN: 'true',
+      S3_ENDPOINT: 'http://minio:9000',
+      S3_ACCESS_KEY_ID: 'minioadmin',
+      S3_SECRET_ACCESS_KEY: 'minioadmin',
+    };
+    const ctxSwitch = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3Endpoint: 'https://s3.external.example',
+        s3AccessKey: '   ',
+        s3SecretKey: '   ',
+      },
+      bundled,
+      ctxSwitch,
+    );
+    const savedSwitch = savedValues(bundled, ctxSwitch);
+    expect(savedSwitch.S3_ACCESS_KEY_ID).toBeUndefined();
+    expect(savedSwitch.S3_SECRET_ACCESS_KEY).toBeUndefined();
+
+    const ctxKeep = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3AccessKey: '   ',
+        s3SecretKey: '\t ',
+      },
+      existing,
+      ctxKeep,
+    );
+    const savedKeep = savedValues(existing, ctxKeep);
+    expect(savedKeep.S3_ACCESS_KEY_ID).toBe('StoredKey123456');
+    expect(savedKeep.S3_SECRET_ACCESS_KEY).toBe('StoredSecret1234567890');
+
+    const ctxVerbatim = context();
+    applyStorageSection(
+      {
+        type: 's3',
+        builtIn: false,
+        s3AccessKey: '  ExternalKey  ',
+        s3SecretKey: '  ExternalSecret  ',
+      },
+      existing,
+      ctxVerbatim,
+    );
+    const savedVerbatim = savedValues(existing, ctxVerbatim);
+    expect(savedVerbatim.S3_ACCESS_KEY_ID).toBe('  ExternalKey  ');
+    expect(savedVerbatim.S3_SECRET_ACCESS_KEY).toBe('  ExternalSecret  ');
+  });
 });
 
 describe('PostgreSQL pool size', () => {
@@ -618,5 +812,247 @@ describe.each([
     const ctx = context();
     expect(() => apply(sent, stored, ctx)).toThrow(/control characters/);
     expect(ctx.updates).not.toHaveProperty(key);
+  });
+});
+
+describe('split-DB MAIN_DATABASE_TYPE=postgres preservation', () => {
+  const mainKeys = [
+    'MAIN_DATABASE_TYPE',
+    'MAIN_DATABASE_HOST',
+    'MAIN_DATABASE_PORT',
+    'MAIN_DATABASE_USERNAME',
+    'MAIN_DATABASE_PASSWORD',
+    'MAIN_DATABASE_NAME',
+    'MAIN_DATABASE_SCHEMA',
+  ];
+  let savedMain: Record<string, string | undefined>;
+
+  const pinMain = (vars: Record<string, string>) => {
+    Object.assign(process.env, vars);
+    recordOsEnvKeys(vars);
+    recordPinnedEnvKeys(vars);
+  };
+
+  beforeEach(() => {
+    savedMain = Object.fromEntries(mainKeys.map(k => [k, process.env[k]]));
+    for (const k of mainKeys) delete process.env[k];
+  });
+
+  afterEach(() => {
+    for (const k of mainKeys) {
+      if (savedMain[k] === undefined) delete process.env[k];
+      else process.env[k] = savedMain[k];
+    }
+  });
+
+  it('preserves POSTGRES_BUILTIN=true and postgres profile when data switches to sqlite while main targets bundled postgres', () => {
+    pinMain({ MAIN_DATABASE_TYPE: 'postgres', MAIN_DATABASE_HOST: 'postgres' });
+    const existing = {
+      DATABASE_TYPE: 'postgres',
+      POSTGRES_BUILTIN: 'true',
+      DATABASE_HOST: 'postgres',
+      DATABASE_NAME: 'openwa',
+    };
+    const ctx = context();
+
+    applyDatabaseSection({ type: 'sqlite', builtIn: false }, existing, ctx);
+
+    const saved = savedValues(existing, ctx);
+    expect(saved.DATABASE_TYPE).toBe('sqlite');
+    expect(saved.POSTGRES_BUILTIN).toBe('true');
+    expect(saved.DATABASE_NAME).toBeUndefined();
+    expect(ctx.profiles).toEqual(['postgres']);
+  });
+
+  it('preserves POSTGRES_BUILTIN=true when data switches to external postgres while main targets bundled postgres', () => {
+    pinMain({ MAIN_DATABASE_TYPE: 'postgres', MAIN_DATABASE_HOST: 'openwa-postgres' });
+    const existing = {
+      DATABASE_TYPE: 'postgres',
+      POSTGRES_BUILTIN: 'true',
+      DATABASE_HOST: 'postgres',
+      DATABASE_PASSWORD: 'openwa',
+    };
+    const ctx = context();
+
+    applyDatabaseSection(
+      {
+        type: 'postgres',
+        builtIn: false,
+        host: 'rds-data.internal',
+        username: 'app',
+        password: 'StrongDataPassword123!',
+      },
+      existing,
+      ctx,
+    );
+
+    const saved = savedValues(existing, ctx);
+    expect(saved.POSTGRES_BUILTIN).toBe('true');
+    expect(saved.DATABASE_HOST).toBe('rds-data.internal');
+    expect(ctx.profiles).toEqual(['postgres']);
+  });
+
+  it('preserves POSTGRES_BUILTIN=true when main leaves hosts unset without an external pin', () => {
+    pinMain({ MAIN_DATABASE_TYPE: 'postgres' });
+    const existing = { DATABASE_TYPE: 'sqlite', POSTGRES_BUILTIN: 'true' };
+    const ctx = context();
+
+    applyDatabaseSection({ type: 'sqlite', builtIn: false }, existing, ctx);
+
+    expect(savedValues(existing, ctx).POSTGRES_BUILTIN).toBe('true');
+    expect(ctx.profiles).toEqual(['postgres']);
+  });
+
+  it('resets POSTGRES_BUILTIN to false when main targets an external host and data switches to sqlite', () => {
+    pinMain({
+      MAIN_DATABASE_TYPE: 'postgres',
+      MAIN_DATABASE_HOST: 'rds-main.internal',
+      MAIN_DATABASE_USERNAME: 'main_user',
+      MAIN_DATABASE_PASSWORD: 'StrongMainPassword123!',
+    });
+    const existing = {
+      DATABASE_TYPE: 'postgres',
+      POSTGRES_BUILTIN: 'true',
+      DATABASE_HOST: 'postgres',
+      DATABASE_PORT: '5432',
+      DATABASE_USERNAME: 'openwa',
+      DATABASE_PASSWORD: 'openwa',
+      DATABASE_NAME: 'openwa',
+      POSTGRES_SCHEMA: 'custom_schema',
+      DATABASE_POOL_SIZE: '20',
+      DATABASE_SSL: 'true',
+      DATABASE_SSL_REJECT_UNAUTHORIZED: 'false',
+    };
+    const ctx = context();
+
+    applyDatabaseSection({ type: 'sqlite', builtIn: false }, existing, ctx);
+
+    const saved = savedValues(existing, ctx);
+    expect(saved.POSTGRES_BUILTIN).toBe('false');
+    expect(ctx.profiles).toEqual([]);
+    // Overridden keys and SQLite-incompatible DATABASE_NAME are dropped; inherited keys stay.
+    expect(saved.DATABASE_NAME).toBeUndefined();
+    expect(saved.DATABASE_HOST).toBeUndefined();
+    expect(saved.DATABASE_USERNAME).toBeUndefined();
+    expect(saved.DATABASE_PASSWORD).toBeUndefined();
+    expect(saved.DATABASE_PORT).toBe('5432');
+    expect(saved.POSTGRES_SCHEMA).toBe('custom_schema');
+    expect(saved.DATABASE_POOL_SIZE).toBe('20');
+    expect(saved.DATABASE_SSL).toBe('true');
+    expect(saved.DATABASE_SSL_REJECT_UNAUTHORIZED).toBe('false');
+  });
+
+  it('keeps all inherited DATABASE_* keys when MAIN_DATABASE_TYPE=postgres has no MAIN_DATABASE_* overrides', () => {
+    pinMain({ MAIN_DATABASE_TYPE: 'postgres' });
+    const existing = {
+      DATABASE_TYPE: 'postgres',
+      POSTGRES_BUILTIN: 'true',
+      DATABASE_HOST: 'postgres',
+      DATABASE_PORT: '5432',
+      DATABASE_USERNAME: 'openwa',
+      DATABASE_PASSWORD: 'openwa',
+      DATABASE_NAME: 'openwa',
+      POSTGRES_SCHEMA: 'main_schema',
+      DATABASE_POOL_SIZE: '15',
+      DATABASE_SSL: 'false',
+      DATABASE_SSL_REJECT_UNAUTHORIZED: 'true',
+    };
+    const ctx = context();
+
+    applyDatabaseSection({ type: 'sqlite', builtIn: false }, existing, ctx);
+
+    expect(savedValues(existing, ctx)).toEqual({
+      DATABASE_TYPE: 'sqlite',
+      POSTGRES_BUILTIN: 'true',
+      DATABASE_HOST: 'postgres',
+      DATABASE_PORT: '5432',
+      DATABASE_USERNAME: 'openwa',
+      DATABASE_PASSWORD: 'openwa',
+      MAIN_DATABASE_NAME: 'openwa',
+      POSTGRES_SCHEMA: 'main_schema',
+      DATABASE_POOL_SIZE: '15',
+      DATABASE_SSL: 'false',
+      DATABASE_SSL_REJECT_UNAUTHORIZED: 'true',
+    });
+    expect(ctx.profiles).toEqual(['postgres']);
+  });
+
+  it('preserves inherited non-default PostgreSQL DATABASE_NAME in MAIN_DATABASE_NAME when switching data DB to sqlite', () => {
+    pinMain({ MAIN_DATABASE_TYPE: 'postgres' });
+    const existing = {
+      DATABASE_TYPE: 'postgres',
+      DATABASE_HOST: 'rds-main.internal',
+      DATABASE_PORT: '5432',
+      DATABASE_USERNAME: 'openwa',
+      DATABASE_PASSWORD: 'StrongPassword123!',
+      DATABASE_NAME: 'wa_prod',
+    };
+    const ctx = context();
+
+    applyDatabaseSection({ type: 'sqlite', builtIn: false }, existing, ctx);
+
+    const saved = savedValues(existing, ctx);
+    expect(saved.DATABASE_TYPE).toBe('sqlite');
+    expect(saved.DATABASE_NAME).toBeUndefined();
+    expect(saved.MAIN_DATABASE_NAME).toBe('wa_prod');
+
+    // Simulate next boot loading the saved values alongside pinned MAIN_DATABASE_TYPE=postgres.
+    const touchedKeys = Array.from(new Set([...Object.keys(saved), 'DATABASE_NAME', 'POSTGRES_BUILTIN']));
+    const snapshot = Object.fromEntries(touchedKeys.map(key => [key, process.env[key]]));
+    try {
+      Object.assign(process.env, saved);
+      delete process.env.DATABASE_NAME;
+      expect(configuration().database.name).toBe('wa_prod');
+    } finally {
+      for (const key of touchedKeys) {
+        if (snapshot[key] === undefined) delete process.env[key];
+        else process.env[key] = snapshot[key];
+      }
+    }
+  });
+
+  it('keeps an explicit MAIN_DATABASE_NAME override untouched when switching data DB to sqlite', () => {
+    pinMain({ MAIN_DATABASE_TYPE: 'postgres' });
+    const existing = {
+      DATABASE_TYPE: 'postgres',
+      DATABASE_HOST: 'rds-main.internal',
+      DATABASE_NAME: 'wa_data',
+      MAIN_DATABASE_NAME: 'wa_auth',
+    };
+    const ctx = context();
+
+    applyDatabaseSection({ type: 'sqlite', builtIn: false }, existing, ctx);
+
+    const saved = savedValues(existing, ctx);
+    expect(saved.DATABASE_NAME).toBeUndefined();
+    expect(saved.MAIN_DATABASE_NAME).toBe('wa_auth');
+  });
+
+  it('does not add postgres to profiles when main targets postgres without POSTGRES_BUILTIN=true', () => {
+    pinMain({ MAIN_DATABASE_TYPE: 'postgres', MAIN_DATABASE_HOST: 'postgres' });
+    const existing = { DATABASE_TYPE: 'sqlite', POSTGRES_BUILTIN: 'false' };
+    const ctx = context();
+
+    applyDatabaseSection({ type: 'sqlite', builtIn: false }, existing, ctx);
+
+    expect(savedValues(existing, ctx).POSTGRES_BUILTIN).toBe('false');
+    expect(ctx.profiles).toEqual([]);
+  });
+
+  it('falls back to defaults instead of preserving whitespace-only username or schema on bundled postgres', () => {
+    const existing = {
+      DATABASE_TYPE: 'postgres',
+      DATABASE_HOST: 'postgres',
+      DATABASE_USERNAME: '   ',
+      DATABASE_NAME: '   ',
+      POSTGRES_SCHEMA: '  \t ',
+    };
+    const ctx = context();
+
+    applyDatabaseSection({ type: 'postgres', builtIn: true }, existing, ctx);
+
+    expect(ctx.updates.DATABASE_USERNAME).toBe('openwa');
+    expect(ctx.updates.DATABASE_NAME).toBe('openwa');
+    expect(ctx.updates.POSTGRES_SCHEMA).toBe('public');
   });
 });

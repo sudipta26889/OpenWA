@@ -80,8 +80,12 @@ describe('WebhookService', () => {
       find: jest.fn().mockResolvedValue([]),
       delete: jest.fn().mockResolvedValue({ affected: 0 }),
       update: jest.fn().mockResolvedValue({ affected: 0 }),
-      // The dialect the batched prunes ask for.
+      // The dialect the batched prunes ask for, and the size read that cuts their statements by payload bytes.
       manager: { connection: { options: { type: 'better-sqlite3' } } } as never,
+      createQueryBuilder: jest.fn().mockImplementation(() => {
+        const sizes = { select: () => sizes, addSelect: () => sizes, whereInIds: () => sizes, getRawMany: () => [] };
+        return sizes;
+      }),
     };
 
     sessionRepository = {
@@ -511,6 +515,40 @@ describe('WebhookService', () => {
 
       expect(invalidate.mock.calls).toEqual([['sess-1'], ['sess-1'], ['sess-1']]);
     });
+
+    it('drops the cached opt-in subscriptions of a session whose row is gone', () => {
+      const delivery = testingModule.get<WebhookDeliveryService>(WebhookDeliveryService);
+      const invalidate = jest.spyOn(delivery, 'invalidateOptInSubscriptions');
+
+      service.forgetSession('sess-gone');
+
+      expect(invalidate.mock.calls).toEqual([['sess-gone']]);
+    });
+
+    // The session's webhooks went with its row: their ids would otherwise stay until the cap evicts them.
+    it("forgets the failing receivers of a session whose row is gone, and no other session's", async () => {
+      const delivery = testingModule.get<WebhookDeliveryService>(WebhookDeliveryService);
+      const failing = (delivery as unknown as { failingWebhooks: { has(id: string): boolean } }).failingWebhooks;
+      const hooks = [
+        createMockWebhook({ id: 'wh-gone-1', sessionId: 'sess-gone', retryCount: 1 }),
+        createMockWebhook({ id: 'wh-gone-2', sessionId: 'sess-gone', retryCount: 1 }),
+        createMockWebhook({ id: 'wh-kept', sessionId: 'sess-kept', retryCount: 1 }),
+      ];
+      const ids = hooks.map(hook => hook.id);
+      (repository.findOne as jest.Mock).mockImplementation(({ where }: { where: { id: string } }) =>
+        Promise.resolve(hooks.find(hook => hook.id === where.id) ?? null),
+      );
+      const mockFetch = undiciFetch as jest.Mock;
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValue({ ok: false, status: 500, statusText: 'Server Error' });
+      for (const hook of hooks) await delivery.redeliver(hook, hook.sessionId, 'message.received', `k-${hook.id}`, {});
+      expect(ids.map(id => failing.has(id))).toEqual([true, true, true]);
+
+      service.forgetSession('sess-gone');
+
+      expect(ids.map(id => failing.has(id))).toEqual([false, false, true]);
+      mockFetch.mockReset();
+    });
   });
 
   // ── dispatch (direct mode — queue disabled) ───────────────────────
@@ -540,11 +578,34 @@ describe('WebhookService', () => {
 
     it('onModuleInit skips scheduling when WEBHOOK_FAILURE_RETENTION_DAYS <= 0 (retention disabled)', () => {
       const prev = process.env.WEBHOOK_FAILURE_RETENTION_DAYS;
-      process.env.WEBHOOK_FAILURE_RETENTION_DAYS = '0';
       try {
-        service.onModuleInit();
-        expect(failureRepository.delete).not.toHaveBeenCalled();
+        for (const off of ['0', '-1', ' -10 ']) {
+          process.env.WEBHOOK_FAILURE_RETENTION_DAYS = off;
+          service.onModuleInit();
+          expect(failureRepository.delete).not.toHaveBeenCalled();
+        }
       } finally {
+        if (prev === undefined) delete process.env.WEBHOOK_FAILURE_RETENTION_DAYS;
+        else process.env.WEBHOOK_FAILURE_RETENTION_DAYS = prev;
+      }
+    });
+
+    it('onModuleInit falls back to 90 days when WEBHOOK_FAILURE_RETENTION_DAYS is unit-suffixed, non-decimal, or unsafe', () => {
+      const prev = process.env.WEBHOOK_FAILURE_RETENTION_DAYS;
+      const pruneSpy = jest.spyOn(service, 'pruneDeliveryFailures').mockResolvedValue(0);
+      try {
+        for (const bad of ['30d', '1e2', '0x10', '90.5', '9007199254740992', '   ']) {
+          pruneSpy.mockClear();
+          process.env.WEBHOOK_FAILURE_RETENTION_DAYS = bad;
+          service.onModuleInit();
+          expect(pruneSpy).toHaveBeenCalledWith(90);
+        }
+        pruneSpy.mockClear();
+        process.env.WEBHOOK_FAILURE_RETENTION_DAYS = '200000000';
+        service.onModuleInit();
+        expect(pruneSpy).toHaveBeenCalledWith(36500);
+      } finally {
+        pruneSpy.mockRestore();
         if (prev === undefined) delete process.env.WEBHOOK_FAILURE_RETENTION_DAYS;
         else process.env.WEBHOOK_FAILURE_RETENTION_DAYS = prev;
       }

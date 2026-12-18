@@ -662,7 +662,7 @@ describe('BaileysEvents inbound media source', () => {
       expect(incoming.media).toEqual(omitted);
     });
 
-    // rc14 waits for the phone's answer with no timeout, keeping two listeners on the socket until it comes.
+    // 7.1.1 waits for the phone's answer with no timeout, keeping two listeners on the socket until it comes.
     it('stops asking while five requests are unanswered, and asks again once one is answered', async () => {
       const saved = process.env.MEDIA_DOWNLOAD_TIMEOUT_MS;
       process.env.MEDIA_DOWNLOAD_TIMEOUT_MS = '50';
@@ -1076,6 +1076,42 @@ describe('BaileysEvents group message acks', () => {
     events.handleMessageReceiptUpdate([delivered(alice), delivered(bob)]);
     await settle();
     expect(onMessageAck.mock.calls).toEqual([['OUT1', 'delivered', group]]);
+  });
+
+  it('drops an in-flight group receipt ack whose roster lookup resolves after fenceStoredWrites()', async () => {
+    let resolveRoster!: (rows: string[][]) => void;
+    const readGroupRoster = jest.fn(
+      () =>
+        new Promise<string[][]>(resolve => {
+          resolveRoster = resolve;
+        }),
+    );
+    const { events, onMessageAck } = setup({ readGroupRoster });
+
+    events.handleMessageReceiptUpdate([delivered(alice), delivered(bob)]);
+    expect(readGroupRoster).toHaveBeenCalledTimes(1);
+
+    events.fenceStoredWrites();
+    resolveRoster(roster);
+    await settle();
+
+    expect(onMessageAck).not.toHaveBeenCalled();
+  });
+
+  it('drops a queued microtask group receipt ack when fenceStoredWrites() runs before it settles', async () => {
+    const { events, onMessageAck } = setup();
+
+    // Prime the cached roster entry with Alice's receipt first.
+    events.handleMessageReceiptUpdate([delivered(alice)]);
+    await settle();
+    expect(onMessageAck).not.toHaveBeenCalled();
+
+    // Bob's receipt completes delivery on the next microtask, but teardown fences before it runs.
+    events.handleMessageReceiptUpdate([delivered(bob)]);
+    events.fenceStoredWrites();
+    await settle();
+
+    expect(onMessageAck).not.toHaveBeenCalled();
   });
 });
 
@@ -4016,15 +4052,38 @@ describe('BaileysEvents poll votes', () => {
     );
   });
 
-  it('falls back to messageTimestamp when senderTimestampMs is a plain { low, high } object', async () => {
+  it('decodes a plain serialized { low, high, unsigned } Long senderTimestampMs and falls back on unusable objects', async () => {
     const { events, onPollVote } = setup();
-    const vote = makeVoteEnvelope({ pollCreatorJid: peerPhone, voterJid: voterPhone }, ['Pizza'], {
+    const expectedMs = 1_786_000_010_500;
+    const decodedVote = makeVoteEnvelope({ pollCreatorJid: peerPhone, voterJid: voterPhone }, ['Pizza'], {
       key: { participant: voterPhone },
-      senderTimestampMs: { low: 1_786_000_000, high: 0 },
+      senderTimestampMs: {
+        low: expectedMs >>> 0,
+        high: Math.floor(expectedMs / 0x100000000),
+        unsigned: true,
+      },
       messageTimestamp: 1_786_000_050,
     });
 
-    events.handleMessagesUpsert({ type: 'notify', messages: [vote] });
+    events.handleMessagesUpsert({ type: 'notify', messages: [decodedVote] });
+    await flush();
+
+    expect(onPollVote).toHaveBeenCalledWith(
+      expect.objectContaining({
+        selectedOptions: ['Pizza'],
+        timestamp: 1_786_000_010,
+        timestampMs: expectedMs,
+      }),
+    );
+
+    onPollVote.mockClear();
+    const fallbackVote = makeVoteEnvelope({ pollCreatorJid: peerPhone, voterJid: voterPhone }, ['Pizza'], {
+      key: { id: 'VOTE-UNUSABLE', participant: voterPhone },
+      senderTimestampMs: { low: Number.NaN, high: 0 },
+      messageTimestamp: 1_786_000_050,
+    });
+
+    events.handleMessagesUpsert({ type: 'notify', messages: [fallbackVote] });
     await flush();
 
     expect(onPollVote).toHaveBeenCalledWith(
@@ -4531,12 +4590,14 @@ describe('BaileysEvents preparation room and unlink fencing', () => {
       const putStoredMessage = jest.fn().mockResolvedValue(undefined);
       const onMessage = jest.fn();
       const recordMessage = jest.fn();
+      const keepUnreadInbound = jest.fn();
       const events = new BaileysEvents(
         makeHost({
           getStoredMessage,
           putStoredMessage,
           getOnMessage: () => onMessage,
           recordMessage,
+          keepUnreadInbound,
         }),
       );
       const mapSpy = jest.spyOn(events, 'mapMessage');
@@ -4565,6 +4626,9 @@ describe('BaileysEvents preparation room and unlink fencing', () => {
       expect(putStoredMessage).not.toHaveBeenCalled();
       expect(onMessage).not.toHaveBeenCalled();
       expect(recordMessage).not.toHaveBeenCalled();
+      expect(
+        (keepUnreadInbound.mock.calls as [WAMessage, string?, boolean?][]).map(([m, t, td]) => [m.key.id, t, td]),
+      ).toEqual([['FENCE-READ', 'FENCE-READ', true]]);
     });
 
     it('stops before putStoredMessage, onMessage, and recordMessage when fenced during mapMessage', async () => {
@@ -4578,11 +4642,13 @@ describe('BaileysEvents preparation room and unlink fencing', () => {
       const putStoredMessage = jest.fn().mockResolvedValue(undefined);
       const onMessage = jest.fn();
       const recordMessage = jest.fn();
+      const keepUnreadInbound = jest.fn();
       const events = new BaileysEvents(
         makeHost({
           putStoredMessage,
           getOnMessage: () => onMessage,
           recordMessage,
+          keepUnreadInbound,
         }),
       );
 
@@ -4606,6 +4672,9 @@ describe('BaileysEvents preparation room and unlink fencing', () => {
       expect(putStoredMessage).not.toHaveBeenCalled();
       expect(onMessage).not.toHaveBeenCalled();
       expect(recordMessage).not.toHaveBeenCalled();
+      expect(
+        (keepUnreadInbound.mock.calls as [WAMessage, string?, boolean?][]).map(([m, t, td]) => [m.key.id, t, td]),
+      ).toEqual([['FENCE-MAP', 'FENCE-MAP', true]]);
     });
 
     it('skips fallback emit in handleMessagesUpsert when fenced before inboundLimiter rejects on close', async () => {
@@ -4650,6 +4719,57 @@ describe('BaileysEvents preparation room and unlink fencing', () => {
       expect(putStoredMessage).not.toHaveBeenCalled();
       expect(onMessage).not.toHaveBeenCalled();
       expect(recordMessage).not.toHaveBeenCalled();
+    });
+
+    it('suppresses error logging in processInboundMessage catch when yieldSlot rejects after fenceStoredWrites', async () => {
+      const loggerError = jest.fn();
+      const keepUnreadInbound = jest.fn();
+      const events = new BaileysEvents(
+        makeHost({
+          logger: { log: jest.fn(), warn: jest.fn(), error: loggerError, debug: jest.fn() } as never,
+          keepUnreadInbound,
+        }),
+      );
+      const processInbound = (
+        events as unknown as {
+          processInboundMessage: (
+            msg: WAMessage,
+            opts: { generation: number; yieldSlot?: <R>(fn: () => Promise<R>) => Promise<R> },
+          ) => Promise<void>;
+        }
+      ).processInboundMessage.bind(events);
+
+      const yieldSlot = jest.fn(() => {
+        events.fenceStoredWrites();
+        return Promise.reject(new Error('ConcurrencyLimiter closed'));
+      });
+
+      await processInbound(
+        {
+          key: { id: 'YIELD-CLOSED-1', remoteJid: '628111@s.whatsapp.net', fromMe: false },
+          messageTimestamp: 1_700_000_000,
+          message: { reactionMessage: { text: '👍', key: { id: 'TARGET-1', remoteJid: '628111@s.whatsapp.net' } } },
+        },
+        { generation: events.getStoredWriteGeneration(), yieldSlot },
+      );
+
+      expect(yieldSlot).toHaveBeenCalledTimes(1);
+      expect(loggerError).not.toHaveBeenCalled();
+      expect(
+        (keepUnreadInbound.mock.calls as [WAMessage, string?, boolean?][]).map(([m, t, td]) => [m.key.id, t, td]),
+      ).toEqual([['YIELD-CLOSED-1', 'TARGET-1', true]]);
+
+      // Without a generation fence, an unexpected failure still logs an error.
+      const unexpectedYield = jest.fn(() => Promise.reject(new Error('unexpected change failure')));
+      await processInbound(
+        {
+          key: { id: 'YIELD-ERR-1', remoteJid: '628111@s.whatsapp.net', fromMe: false },
+          messageTimestamp: 1_700_000_000,
+          message: { reactionMessage: { text: '👍', key: { id: 'TARGET-2', remoteJid: '628111@s.whatsapp.net' } } },
+        },
+        { generation: events.getStoredWriteGeneration(), yieldSlot: unexpectedYield },
+      );
+      expect(loggerError).toHaveBeenCalledWith(expect.stringContaining('YIELD-ERR-1'), 'unexpected change failure');
     });
 
     it('does not re-insert editedWhileInFlight via stale target fallback after inbound completes mid-await', async () => {
@@ -4754,5 +4874,601 @@ describe('BaileysEvents preparation room and unlink fencing', () => {
       const map = (events as unknown as { editedWhileInFlight: Map<string, unknown> }).editedWhileInFlight;
       expect(map.size).toBe(0);
     });
+  });
+});
+
+describe('BaileysEvents channel post acknowledgement', () => {
+  const flush = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+  const post = { id: 'POST1', remoteJid: '120363@newsletter', fromMe: true };
+  // The update Baileys raises when WhatsApp acknowledges a post, whose key carries the id a later delete needs.
+  const acknowledged = (serverId: string | undefined) => [
+    { key: post, update: { key: { ...post, ...(serverId ? { server_id: serverId } : {}) }, status: 2 } },
+  ];
+
+  it('keeps the server id on the stored post, which a delete needs once the socket that was told it is gone', async () => {
+    const updateStoredMessage = jest.fn().mockResolvedValue(undefined);
+    const events = new BaileysEvents(makeHost({ updateStoredMessage }));
+
+    events.handleMessagesUpdate(acknowledged('7001'));
+    await flush();
+
+    expect(updateStoredMessage).toHaveBeenCalledTimes(1);
+    const [messageId, change] = updateStoredMessage.mock.calls[0] as [string, (m: WAMessage) => WAMessage | null];
+    expect(messageId).toBe('POST1');
+    const stored = { key: post, message: { conversation: 'hi' }, messageTimestamp: 1 } as WAMessage;
+    expect(change(stored)).toEqual({ ...stored, key: { ...post, server_id: '7001' } });
+    // A copy that already names the id is left as it is, so the store does not write it again.
+    const kept = { ...stored, key: { ...post, server_id: '7001' } };
+    expect(change(kept)).toBeNull();
+  });
+
+  it('hands the server id an acknowledgement named to a copy stored after it, for a post it came before', () => {
+    const events = new BaileysEvents(makeHost({ updateStoredMessage: jest.fn().mockResolvedValue(undefined) }));
+    events.handleMessagesUpdate(acknowledged('7001'));
+
+    const own = { key: post, message: { conversation: 'hi' }, messageTimestamp: 1 } as WAMessage;
+    expect(events.withServerId(own)).toEqual({ ...own, key: { ...post, server_id: '7001' } });
+    expect(own.key).not.toHaveProperty('server_id');
+    // Another message, one that already carries its id, and one with no id of its own are left as they are.
+    const other = { ...own, key: { ...post, id: 'POST2' } } as WAMessage;
+    expect(events.withServerId(other)).toBe(other);
+    const held = { ...own, key: { ...post, server_id: '7002' } } as WAMessage;
+    expect(events.withServerId(held)).toBe(held);
+    const keyless = { message: { conversation: 'hi' } } as WAMessage;
+    expect(events.withServerId(keyless)).toBe(keyless);
+  });
+
+  it('keeps the newest server ids only', () => {
+    const events = new BaileysEvents(makeHost({ updateStoredMessage: jest.fn().mockResolvedValue(undefined) }));
+    const limit = BaileysEvents.SERVER_ID_LIMIT;
+    for (let n = 0; n <= limit; n++) {
+      const key = { ...post, id: `POST${n}` };
+      events.handleMessagesUpdate([{ key, update: { key: { ...key, server_id: String(n) }, status: 2 } }]);
+    }
+
+    const post0 = { key: { ...post, id: 'POST0' } } as WAMessage;
+    const newest = { key: { ...post, id: `POST${limit}` } } as WAMessage;
+    expect(events.withServerId(post0)).toBe(post0);
+    expect(events.withServerId(newest).key.server_id).toBe(String(limit));
+  });
+
+  it('writes nothing for an acknowledgement that names no server id', async () => {
+    const updateStoredMessage = jest.fn().mockResolvedValue(undefined);
+    const events = new BaileysEvents(makeHost({ updateStoredMessage }));
+
+    events.handleMessagesUpdate(acknowledged(undefined));
+    await flush();
+
+    expect(updateStoredMessage).not.toHaveBeenCalled();
+  });
+
+  it('survives a store that fails to take the server id', async () => {
+    const updateStoredMessage = jest.fn().mockRejectedValue(new Error('database unavailable'));
+    const events = new BaileysEvents(makeHost({ updateStoredMessage }));
+
+    expect(() => events.handleMessagesUpdate(acknowledged('7001') as never)).not.toThrow();
+    await flush();
+
+    expect(updateStoredMessage).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("a message a teardown cut short is kept for the session's next engine", () => {
+  const chat = '628111@s.whatsapp.net';
+  const keptCalls = (fn: jest.Mock): Array<[string | null | undefined, string | undefined, boolean | undefined]> =>
+    (fn.mock.calls as [WAMessage, string?, boolean?][]).map(([m, t, td]) => [m.key.id, t, td]);
+  const flush = async (turns = 6): Promise<void> => {
+    for (let i = 0; i < turns; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+  const textMsg = (id: string, body = 'hello'): WAMessage => ({
+    key: { id, remoteJid: chat, fromMe: false },
+    messageTimestamp: 1_700_000_000,
+    message: { conversation: body },
+  });
+
+  it('keeps an in-flight message cut after loadLib (:534) without emitting or storing it', async () => {
+    let releaseLib!: (lib: Awaited<ReturnType<BaileysEventsHost['loadLib']>>) => void;
+    const loadLib = jest.fn(
+      () =>
+        new Promise<Awaited<ReturnType<BaileysEventsHost['loadLib']>>>(resolve => {
+          releaseLib = resolve;
+        }),
+    );
+    const keepUnreadInbound = jest.fn();
+    const putStoredMessage = jest.fn();
+    const onMessage = jest.fn();
+    const recordMessage = jest.fn();
+    const events = new BaileysEvents(
+      makeHost({ loadLib, keepUnreadInbound, putStoredMessage, getOnMessage: () => onMessage, recordMessage }),
+    );
+
+    events.handleMessagesUpsert({ type: 'append', messages: [textMsg('OFF-1')] });
+    events.fenceStoredWrites();
+    releaseLib(libStub);
+    await flush();
+
+    expect(putStoredMessage).not.toHaveBeenCalled();
+    expect(onMessage).not.toHaveBeenCalled();
+    expect(recordMessage).not.toHaveBeenCalled();
+    expect(keptCalls(keepUnreadInbound)).toEqual([['OFF-1', 'OFF-1', true]]);
+  });
+
+  it('keeps messages queued in the inbound limiter when fenceStoredWrites and limiter.close() run (:255)', async () => {
+    const limiter = new ConcurrencyLimiter(1);
+    let releaseFirst!: () => void;
+    const hold = limiter.run(() => new Promise<void>(resolve => (releaseFirst = resolve)));
+    const keepUnreadInbound = jest.fn();
+    const putStoredMessage = jest.fn();
+    const onMessage = jest.fn();
+    const recordMessage = jest.fn();
+    const events = new BaileysEvents(
+      makeHost({
+        inboundLimiter: limiter,
+        keepUnreadInbound,
+        putStoredMessage,
+        getOnMessage: () => onMessage,
+        recordMessage,
+      }),
+    );
+
+    events.handleMessagesUpsert({ type: 'append', messages: [textMsg('Q-1'), textMsg('Q-2')] });
+    events.fenceStoredWrites();
+    limiter.close();
+    await flush();
+    releaseFirst();
+    await hold;
+    await flush();
+
+    expect(putStoredMessage).not.toHaveBeenCalled();
+    expect(onMessage).not.toHaveBeenCalled();
+    expect(recordMessage).not.toHaveBeenCalled();
+    expect(keptCalls(keepUnreadInbound)).toEqual([
+      ['Q-1', 'Q-1', true],
+      ['Q-2', 'Q-2', true],
+    ]);
+  });
+
+  it('keeps an edit and a reaction cut after loadLib with their target message ids', async () => {
+    let releaseLib!: (lib: Awaited<ReturnType<BaileysEventsHost['loadLib']>>) => void;
+    const libPromise = new Promise<Awaited<ReturnType<BaileysEventsHost['loadLib']>>>(resolve => {
+      releaseLib = resolve;
+    });
+    const loadLib = jest.fn(() => libPromise);
+    const keepUnreadInbound = jest.fn();
+    const events = new BaileysEvents(makeHost({ loadLib, keepUnreadInbound }));
+    const edit: WAMessage = {
+      key: { id: 'ED-CUT', remoteJid: chat, fromMe: false },
+      messageTimestamp: 1_700_000_001,
+      message: {
+        protocolMessage: {
+          type: 14,
+          key: { id: 'ORIG1', remoteJid: chat, fromMe: false },
+          editedMessage: { conversation: 'edited' },
+        },
+      },
+    };
+    const reaction: WAMessage = {
+      key: { id: 'RX-CUT', remoteJid: chat, fromMe: false },
+      messageTimestamp: 1_700_000_002,
+      message: { reactionMessage: { key: { id: 'ORIG2', remoteJid: chat, fromMe: false }, text: 'hi' } },
+    };
+
+    events.handleMessagesUpsert({ type: 'notify', messages: [edit, reaction] });
+    events.fenceStoredWrites();
+    releaseLib(libStub);
+    await flush();
+
+    expect(keptCalls(keepUnreadInbound)).toEqual([
+      ['ED-CUT', 'ORIG1', true],
+      ['RX-CUT', 'ORIG2', true],
+    ]);
+  });
+
+  it('keeps changes cut inside their own paths: reaction mid-read, edit in preparation room, poll vote, RSVP, and revoke', async () => {
+    const protoFull = {
+      Message: {
+        ProtocolMessage: { Type: { REVOKE: 0, MESSAGE_EDIT: 14 } },
+        SecretEncryptedMessage: { SecretEncType: { MESSAGE_EDIT: 2 } },
+      },
+    };
+    const libFull = { ...libStub, proto: protoFull } as unknown as Awaited<ReturnType<BaileysEventsHost['loadLib']>>;
+
+    // 1. Reaction mid-read (stored-target lookup pending)
+    let releaseRead!: (v: WAMessage | null) => void;
+    const keepReaction = jest.fn();
+    const onMessageReaction = jest.fn();
+    const events1 = new BaileysEvents(
+      makeHost({
+        loadLib: () => Promise.resolve(libFull),
+        getStoredMessage: () => new Promise<WAMessage | null>(r => (releaseRead = r)),
+        keepUnreadInbound: keepReaction,
+        getOnMessageReaction: () => onMessageReaction,
+      }),
+    );
+    events1.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'RX-READ', remoteJid: chat, fromMe: false },
+          messageTimestamp: 1_700_000_010,
+          message: { reactionMessage: { key: { id: 'T-RX', remoteJid: chat, fromMe: false }, text: 'ok' } },
+        },
+      ],
+    });
+    await flush();
+    events1.fenceStoredWrites();
+    releaseRead(null);
+    await flush();
+    expect(onMessageReaction).not.toHaveBeenCalled();
+    expect(keptCalls(keepReaction)).toEqual([['RX-READ', 'T-RX', true]]);
+
+    // 2. Edit held by preparation room (65th change waiting when fence runs)
+    const releases: Array<() => void> = [];
+    const keepRoom = jest.fn();
+    const onMessageEdited = jest.fn();
+    const events2 = new BaileysEvents(
+      makeHost({
+        inboundLimiter: new ConcurrencyLimiter(2),
+        loadLib: () => Promise.resolve(libFull),
+        getStoredMessage: () => new Promise<WAMessage | null>(r => releases.push(() => r(null))),
+        keepUnreadInbound: keepRoom,
+        getOnMessageEdited: () => onMessageEdited,
+      }),
+    );
+    const edits: WAMessage[] = Array.from({ length: 65 }, (_, i) => ({
+      key: { id: `ED-ROOM-${i}`, remoteJid: chat, fromMe: false },
+      messageTimestamp: 1_700_000_020 + i,
+      message: {
+        protocolMessage: {
+          type: 14,
+          key: { id: `T-ED-${i}`, remoteJid: chat, fromMe: false },
+          editedMessage: { conversation: 'new' },
+        },
+      },
+    }));
+    events2.handleMessagesUpsert({ type: 'notify', messages: edits });
+    await flush(20);
+    events2.fenceStoredWrites();
+    for (const r of releases) r();
+    await flush(20);
+    expect(onMessageEdited).not.toHaveBeenCalled();
+    expect(keepRoom).toHaveBeenCalledTimes(65);
+    expect(keptCalls(keepRoom).at(-1)).toEqual(['ED-ROOM-64', 'T-ED-64', true]);
+
+    // 3. Poll vote fenced mid-read
+    let releaseVote!: (v: WAMessage | null) => void;
+    const keepVote = jest.fn();
+    const onPollVote = jest.fn();
+    const events3 = new BaileysEvents(
+      makeHost({
+        loadLib: () => Promise.resolve(libFull),
+        getStoredMessage: () => new Promise<WAMessage | null>(r => (releaseVote = r)),
+        keepUnreadInbound: keepVote,
+        getOnPollVote: () => onPollVote,
+      }),
+    );
+    events3.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'VOTE-CUT', remoteJid: chat, fromMe: false },
+          messageTimestamp: 1_700_000_030,
+          message: {
+            pollUpdateMessage: {
+              pollCreationMessageKey: { id: 'POLL-CUT', remoteJid: chat, fromMe: false },
+              vote: { encPayload: Buffer.alloc(20, 1), encIv: Buffer.alloc(12, 2) },
+            },
+          },
+        },
+      ],
+    });
+    await flush();
+    events3.fenceStoredWrites();
+    releaseVote(null);
+    await flush();
+    expect(onPollVote).not.toHaveBeenCalled();
+    expect(keptCalls(keepVote)).toEqual([['VOTE-CUT', 'POLL-CUT', true]]);
+
+    // 4. RSVP fenced mid-read
+    let releaseRsvp!: (v: WAMessage | null) => void;
+    const keepRsvp = jest.fn();
+    const onEventResponse = jest.fn();
+    const events4 = new BaileysEvents(
+      makeHost({
+        loadLib: () => Promise.resolve(libFull),
+        getStoredMessage: () => new Promise<WAMessage | null>(r => (releaseRsvp = r)),
+        keepUnreadInbound: keepRsvp,
+        getOnEventResponse: () => onEventResponse,
+      }),
+    );
+    events4.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'RSVP-CUT', remoteJid: chat, fromMe: false },
+          messageTimestamp: 1_700_000_040,
+          message: {
+            encEventResponseMessage: {
+              eventCreationMessageKey: { id: 'EVT-CUT', remoteJid: chat, fromMe: true },
+              encPayload: Buffer.alloc(20, 1),
+              encIv: Buffer.alloc(12, 2),
+            },
+          },
+        },
+      ],
+    });
+    await flush();
+    events4.fenceStoredWrites();
+    releaseRsvp(null);
+    await flush();
+    expect(onEventResponse).not.toHaveBeenCalled();
+    expect(keptCalls(keepRsvp)).toEqual([['RSVP-CUT', 'EVT-CUT', true]]);
+
+    // 5. Revoke fenced mid-read
+    let releaseRevoke!: (v: WAMessage | null) => void;
+    const keepRevoke = jest.fn();
+    const onMessageRevoked = jest.fn();
+    const events5 = new BaileysEvents(
+      makeHost({
+        loadLib: () => Promise.resolve(libFull),
+        getStoredMessage: () => new Promise<WAMessage | null>(r => (releaseRevoke = r)),
+        keepUnreadInbound: keepRevoke,
+        getOnMessageRevoked: () => onMessageRevoked,
+      }),
+    );
+    events5.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'REV-CUT', remoteJid: chat, fromMe: false },
+          messageTimestamp: 1_700_000_050,
+          message: { protocolMessage: { type: 0, key: { id: 'T-REV', remoteJid: chat, fromMe: false } } },
+        },
+      ],
+    });
+    await flush();
+    events5.fenceStoredWrites();
+    releaseRevoke(null);
+    await flush();
+    expect(onMessageRevoked).not.toHaveBeenCalled();
+    expect(keptCalls(keepRevoke)).toEqual([['REV-CUT', 'T-REV', true]]);
+  });
+
+  it('parks a change queued in changesAwaitingEmit right after its cut target, in order', async () => {
+    let releaseMedia!: (val: unknown) => void;
+    downloadMediaMessage.mockImplementationOnce(() => new Promise(resolve => (releaseMedia = resolve)));
+    const keepUnreadInbound = jest.fn();
+    const onMessage = jest.fn();
+    const onMessageReaction = jest.fn();
+    const events = new BaileysEvents(
+      makeHost({
+        keepUnreadInbound,
+        getOnMessage: () => onMessage,
+        getOnMessageReaction: () => onMessageReaction,
+      }),
+    );
+
+    events.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'IMG1', remoteJid: chat, fromMe: false },
+          messageTimestamp: 1_700_000_100,
+          message: { imageMessage: { mimetype: 'image/jpeg' } },
+        },
+      ],
+    });
+    await flush();
+
+    events.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'RX-QUEUED', remoteJid: chat, fromMe: false },
+          messageTimestamp: 1_700_000_101,
+          message: { reactionMessage: { key: { id: 'IMG1', remoteJid: chat, fromMe: false }, text: 'heart' } },
+        },
+      ],
+    });
+    await flush();
+
+    events.fenceStoredWrites();
+    releaseMedia(streamOf(Buffer.from('JPEG')));
+    await flush();
+
+    expect(onMessage).not.toHaveBeenCalled();
+    expect(onMessageReaction).not.toHaveBeenCalled();
+    expect(keptCalls(keepUnreadInbound)).toEqual([
+      ['IMG1', 'IMG1', true],
+      ['RX-QUEUED', 'IMG1', true],
+    ]);
+  });
+
+  it('does not keep a message emitted before the fence, an announced change, or an unreadable-target keep twice', async () => {
+    // 1. Message emitted before fence
+    const keep1 = jest.fn();
+    const onMessage = jest.fn();
+    const events1 = new BaileysEvents(makeHost({ keepUnreadInbound: keep1, getOnMessage: () => onMessage }));
+    events1.handleMessagesUpsert({ type: 'notify', messages: [textMsg('EMIT-BEFORE')] });
+    await flush();
+    expect(onMessage).toHaveBeenCalledTimes(1);
+    events1.fenceStoredWrites();
+    await flush();
+    expect(keep1).not.toHaveBeenCalled();
+
+    // 2. Reaction announced just before fence (out.done set)
+    const keep2 = jest.fn();
+    const onMessageReaction = jest.fn(() => {
+      events2.fenceStoredWrites();
+    });
+    const events2 = new BaileysEvents(
+      makeHost({ keepUnreadInbound: keep2, getOnMessageReaction: () => onMessageReaction }),
+    );
+    events2.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'RX-DONE', remoteJid: chat, fromMe: false },
+          messageTimestamp: 1_700_000_200,
+          message: { reactionMessage: { key: { id: 'T1', remoteJid: chat, fromMe: false }, text: 'ok' } },
+        },
+      ],
+    });
+    await flush();
+    expect(onMessageReaction).toHaveBeenCalledTimes(1);
+    expect(keep2).not.toHaveBeenCalled();
+
+    // 3. Unreadable target kept once by keepUnreadFor, not kept again by finally even after fenceStoredWrites
+    let rejectRead!: (err: Error) => void;
+    const keep3 = jest.fn();
+    const libPoll = {
+      ...libStub,
+      proto: { Message: { ProtocolMessage: { Type: { REVOKE: 0, MESSAGE_EDIT: 14 } } } },
+    } as unknown as Awaited<ReturnType<BaileysEventsHost['loadLib']>>;
+    const events3 = new BaileysEvents(
+      makeHost({
+        loadLib: () => Promise.resolve(libPoll),
+        getStoredMessage: () => new Promise((_r, rej) => (rejectRead = rej)),
+        keepUnreadInbound: keep3,
+      }),
+    );
+    events3.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'VOTE-UNREAD', remoteJid: chat, fromMe: false },
+          messageTimestamp: 1_700_000_201,
+          message: {
+            pollUpdateMessage: {
+              pollCreationMessageKey: { id: 'P1', remoteJid: chat, fromMe: false },
+              vote: { encPayload: Buffer.alloc(20, 1), encIv: Buffer.alloc(12, 2) },
+            },
+          },
+        },
+      ],
+    });
+    await flush();
+    rejectRead(Object.assign(new Error('db down'), { code: 'ECONNREFUSED' }));
+    events3.fenceStoredWrites();
+    await flush();
+    expect(keep3).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses to keep a cut message if accountClears moved before the fence finished', async () => {
+    let clears = 0;
+    let releaseLib!: (lib: Awaited<ReturnType<BaileysEventsHost['loadLib']>>) => void;
+    const keepUnreadInbound = jest.fn();
+    const events = new BaileysEvents(
+      makeHost({
+        accountClears: () => clears,
+        loadLib: () => new Promise(resolve => (releaseLib = resolve)),
+        keepUnreadInbound,
+      }),
+    );
+
+    events.handleMessagesUpsert({ type: 'notify', messages: [textMsg('UNLINKED-1')] });
+    clears = 1;
+    events.fenceStoredWrites();
+    releaseLib(libStub);
+    await flush();
+
+    expect(keepUnreadInbound).not.toHaveBeenCalled();
+  });
+
+  it('never keeps a cut hand-back a second time in redeliverInbound', async () => {
+    let releaseRead!: (v: WAMessage | null) => void;
+    const keepUnreadInbound = jest.fn();
+    const events = new BaileysEvents(
+      makeHost({
+        getStoredMessage: () => new Promise<WAMessage | null>(r => (releaseRead = r)),
+        keepUnreadInbound,
+      }),
+    );
+
+    const pending = events.redeliverInbound(textMsg('HAND-BACK-CUT'));
+    await flush();
+    events.fenceStoredWrites();
+    releaseRead(null);
+
+    expect(await pending).toBe(false);
+    expect(keepUnreadInbound).not.toHaveBeenCalled();
+  });
+
+  it('redeliverInbound returns false when a live copy of the same id is in flight', async () => {
+    let releaseLive!: (v: WAMessage | null) => void;
+    const readSpy = jest.fn(() => new Promise<WAMessage | null>(r => (releaseLive = r)));
+    const onMessage = jest.fn();
+    const events = new BaileysEvents(makeHost({ getStoredMessage: readSpy, getOnMessage: () => onMessage }));
+
+    events.handleMessagesUpsert({ type: 'notify', messages: [textMsg('DUP-IN-FLIGHT')] });
+    await flush();
+    expect(readSpy).toHaveBeenCalledTimes(1);
+
+    await expect(events.redeliverInbound(textMsg('DUP-IN-FLIGHT'))).resolves.toBe(false);
+    expect(readSpy).toHaveBeenCalledTimes(1);
+    expect(onMessage).not.toHaveBeenCalled();
+
+    releaseLive(null);
+    await flush();
+    expect(onMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('redeliverInbound replays the merged ack of a phone-typed message after delivery', async () => {
+    const onMessageCreate = jest.fn();
+    const onMessageAck = jest.fn();
+    const events = new BaileysEvents(
+      makeHost({
+        getOnMessageCreate: () => onMessageCreate,
+        getOnMessageAck: () => onMessageAck,
+      }),
+    );
+    const phoneSent: WAMessage = {
+      key: { id: 'PHONE-ACK-1', remoteJid: chat, fromMe: true },
+      messageTimestamp: 1_700_000_300,
+      status: 3, // DELIVERY_ACK
+      message: { conversation: 'typed on phone' },
+    };
+
+    await expect(events.redeliverInbound(phoneSent)).resolves.toBe(true);
+    expect(onMessageCreate).toHaveBeenCalledTimes(1);
+    expect(onMessageAck).toHaveBeenCalledWith('PHONE-ACK-1', 'delivered', chat);
+  });
+
+  it('keptBehindFor keeps a live edit behind a kept message of the same id', async () => {
+    const keepUnreadInbound = jest.fn();
+    const onMessageEdited = jest.fn();
+    const libEdit = {
+      ...libStub,
+      proto: { Message: { ProtocolMessage: { Type: { REVOKE: 0, MESSAGE_EDIT: 14 } } } },
+    } as unknown as Awaited<ReturnType<BaileysEventsHost['loadLib']>>;
+    const events = new BaileysEvents(
+      makeHost({
+        loadLib: () => Promise.resolve(libEdit),
+        isChangeKept: (id: string) => id === 'KEPT-ORIG-1',
+        keepUnreadInbound,
+        getOnMessageEdited: () => onMessageEdited,
+      }),
+    );
+
+    events.handleMessagesUpsert({
+      type: 'notify',
+      messages: [
+        {
+          key: { id: 'EDIT-LIVE', remoteJid: chat, fromMe: false },
+          messageTimestamp: 1_700_000_400,
+          message: {
+            protocolMessage: {
+              type: 14,
+              key: { id: 'KEPT-ORIG-1', remoteJid: chat, fromMe: false },
+              editedMessage: { conversation: 'later edit' },
+            },
+          },
+        },
+      ],
+    });
+    await flush();
+
+    expect(onMessageEdited).not.toHaveBeenCalled();
+    expect(keptCalls(keepUnreadInbound)).toEqual([['EDIT-LIVE', 'KEPT-ORIG-1', undefined]]);
   });
 });

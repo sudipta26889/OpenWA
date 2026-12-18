@@ -34,6 +34,8 @@ import { assertDownloadSha256, assertPluginInstallUrl, fetchSafeBuffer } from '.
 import { annotateCatalog, CatalogEntry, CatalogPlugin, isCatalogEntry } from './catalog';
 import { redactSsrfError } from '../../common/security/ssrf-guard';
 import { createLogger } from '../../common/services/logger.service';
+import { isDatabaseError } from '../../common/utils/db-errors';
+import { isDatabaseUnavailable } from '../../common/utils/recovery-queue';
 
 /** Cap on the catalog JSON download (the catalog is small; this bounds a hostile response). */
 const CATALOG_MAX_BYTES = 1 * 1024 * 1024;
@@ -75,6 +77,8 @@ export class PluginsService {
   // given plugin id so two of them on the SAME id can't interleave (e.g. enable racing uninstall, or two
   // updates racing on the backup dir). Mirrors the promise-chain serializer in session.service.ts.
   private readonly opChains = new Map<string, Promise<unknown>>();
+  /** Per-install filesystem rollback callbacks so installPackage can undo disk writes if registry persistence fails. */
+  private readonly installRollbacks = new WeakMap<PluginDto, () => void>();
 
   private serialize<T>(id: string, op: () => Promise<T>): Promise<T> {
     // A boot restore that outlasted the boot wait enables plugins in the background, outside this chain, so a
@@ -84,8 +88,12 @@ export class PluginsService {
         new ConflictException(`Plugin ${id} is still being restored after startup. Retry in a moment.`),
       );
     }
+    const fencedOp = (): Promise<T> =>
+      typeof this.pluginLoader.runLocalLifecycleOp === 'function'
+        ? this.pluginLoader.runLocalLifecycleOp(id, op)
+        : op();
     const prior = this.opChains.get(id) ?? Promise.resolve();
-    const next = prior.catch(() => undefined).then(op);
+    const next = prior.catch(() => undefined).then(fencedOp);
     this.opChains.set(id, next);
     void next
       .catch(() => undefined)
@@ -157,6 +165,14 @@ export class PluginsService {
     return this.serialize(id, () => this.enableInner(id).catch(notApplied));
   }
 
+  private async persistOperatorEnabled(id: string, enabled: boolean): Promise<void> {
+    if (this.pluginLoader.setOperatorEnabledDurable) {
+      await this.pluginLoader.setOperatorEnabledDurable(id, enabled);
+    } else {
+      this.pluginLoader.setOperatorEnabled(id, enabled);
+    }
+  }
+
   private async enableInner(id: string): Promise<{ success: boolean; message: string }> {
     const plugin = this.pluginLoader.getPlugin(id);
 
@@ -164,22 +180,25 @@ export class PluginsService {
       throw new NotFoundException(`Plugin ${id} not found`);
     }
 
+    const canonicalId = plugin.manifest.id;
     if (plugin.status === PluginStatus.ENABLED) {
       // Converge the persisted decision even on the no-op path, so a plugin left running by an older
       // build (which had no such field) is still restored after the next restart.
-      this.pluginLoader.setOperatorEnabled(id, true);
-      return { success: true, message: `Plugin ${id} is already enabled` };
+      await this.persistOperatorEnabled(canonicalId, true);
+      return { success: true, message: `Plugin ${canonicalId} is already enabled` };
     }
 
     try {
-      await this.pluginLoader.enablePlugin(id);
+      await this.pluginLoader.enablePlugin(canonicalId);
       // Only after the lifecycle actually succeeded: a plugin that failed to enable must not be
       // restored on every boot just to fail again.
-      this.pluginLoader.setOperatorEnabled(id, true);
-      return { success: true, message: `Plugin ${id} enabled successfully` };
+      await this.persistOperatorEnabled(canonicalId, true);
+      return { success: true, message: `Plugin ${canonicalId} enabled successfully` };
     } catch (error) {
       // Running, but the decision could not be stored: stop it again, or it would run now and not after a restart.
-      if (error instanceof PluginRegistryWriteError) await this.pluginLoader.disablePlugin(id).catch(() => undefined);
+      if (error instanceof PluginRegistryWriteError) {
+        await this.pluginLoader.disablePlugin(canonicalId).catch(() => undefined);
+      }
       return {
         success: false,
         message: error instanceof Error ? error.message : String(error),
@@ -205,7 +224,7 @@ export class PluginsService {
       if (!this.pluginLoader.getRegistryEntry(id)) {
         throw new NotFoundException(`Plugin ${id} not found`);
       }
-      this.pluginLoader.setOperatorEnabled(id, false);
+      await this.persistOperatorEnabled(id, false);
       return { success: true, message: `Plugin ${id} is not loaded; it will not be enabled on boot` };
     }
 
@@ -227,13 +246,13 @@ export class PluginsService {
     if (plugin.status !== PluginStatus.ENABLED && plugin.status !== PluginStatus.ERROR) {
       // Clear the decision here too so disabling an installed/disabled plugin stops the gateway
       // from retrying it on boot if an older registry entry kept enabledByOperator set.
-      this.pluginLoader.setOperatorEnabled(id, false);
+      await this.persistOperatorEnabled(id, false);
       return { success: true, message: `Plugin ${id} is not enabled` };
     }
 
     // The decision is stored before the plugin stops: one that cannot be stored refuses the disable (see
     // notApplied) with the plugin still running, as the answer says. A failed stop keeps the stored decision.
-    this.pluginLoader.setOperatorEnabled(id, false);
+    await this.persistOperatorEnabled(id, false);
     try {
       await this.pluginLoader.disablePlugin(id);
       return { success: true, message: `Plugin ${id} disabled successfully` };
@@ -245,21 +264,28 @@ export class PluginsService {
     }
   }
 
-  updateSessions(id: string, sessions: string[]): PluginDto {
+  async updateSessions(id: string, sessions: string[]): Promise<PluginDto> {
     const plugin = this.pluginLoader.getPlugin(id);
     if (!plugin) {
       throw new NotFoundException(`Plugin ${id} not found`);
     }
+    const before = plugin.activeSessions;
     // Full-replacement PUT: setPluginSessions overwrites the ENTIRE activeSessions array. The route
     // is fenced with @RequireUnscopedKey, so only an unrestricted key can reach this — a scoped key
     // must never be allowed to delete another tenant's activation by sending [] or its own session.
     try {
-      this.pluginLoader.setPluginSessions(id, sessions, { mustPersist: true });
+      if (this.pluginLoader.setPluginSessionsDurable) {
+        await this.pluginLoader.setPluginSessionsDurable(id, sessions, { mustPersist: true });
+      } else {
+        this.pluginLoader.setPluginSessions(id, sessions, { mustPersist: true });
+      }
     } catch (error) {
       if (error instanceof PluginRegistryWriteError) throw new InternalServerErrorException(error.message);
       if (error instanceof PluginUninstallingError) throw new ConflictException(error.message);
       throw new BadRequestException(error instanceof Error ? error.message : String(error));
     }
+    // A session the new list drops has its takeovers handed back, unless an instance of the plugin still binds it.
+    await this.pluginLoader.releaseLeftTakeovers(id, before);
     return this.findOne(id);
   }
 
@@ -276,21 +302,31 @@ export class PluginsService {
       // config, not the runtime one: a built-in's runtime config carries its env-derived settings, and
       // restoring a mask from those would store them over every later .env change. A write that points
       // an allowConfigHosts key at another origin gets no stored secret back.
-      const stored = this.pluginLoader.getRegistryEntry(id)?.config ?? {};
-      const base = getBuiltInBaseConfig(plugin);
-      const merged = restoreSecretConfig(
-        config,
-        restorableConfig(stored, config, plugin.manifest, base, { nullRevertsToBeneath: Boolean(base) }),
-        plugin.manifest.configSchema,
-        { mergedOverStored: true },
-      );
-      if (!(await updatePluginConfigDurable(plugin, merged, { mustPersist: true }))) {
-        this.pluginLoader.updatePluginConfig(id, merged, { mustPersist: true });
+      // Evaluate secret restoration inside PluginLifecycle's per-plugin lock so a racing base-host
+      // redirect or sibling config write cannot cause stale secrets to be restored.
+      const buildMerged = (current: typeof plugin, storedConfig?: Record<string, unknown>): Record<string, unknown> => {
+        const stored = storedConfig ?? this.pluginLoader.getRegistryEntry(id)?.config ?? {};
+        const base = getBuiltInBaseConfig(current);
+        return restoreSecretConfig(
+          config,
+          restorableConfig(stored, config, current.manifest, base, { nullRevertsToBeneath: Boolean(base) }),
+          current.manifest.configSchema,
+          { mergedOverStored: true },
+        );
+      };
+      if (!(await updatePluginConfigDurable(plugin, buildMerged, { mustPersist: true }))) {
+        this.pluginLoader.updatePluginConfig(id, buildMerged(plugin), { mustPersist: true });
       }
       return { success: true, message: `Plugin ${id} configuration updated` };
     } catch (error) {
       if (error instanceof PluginUninstallingError) throw new ConflictException(error.message);
       if (error instanceof PluginInstanceSanitizationError) {
+        // Nothing was stored: a database that could not serve the strip answers the retryable 503, as on every route,
+        // and so does a strip that waited too long for another transaction on SQLite's one connection.
+        const { cause } = error;
+        if (cause instanceof ServiceUnavailableException || (isDatabaseError(cause) && isDatabaseUnavailable(cause))) {
+          throw cause;
+        }
         throw new InternalServerErrorException(error.message);
       }
       return {
@@ -305,11 +341,11 @@ export class PluginsService {
    * the whole (redacted) slice back, so a sentinel secret restores the stored per-session value. An
    * empty slice clears the override (the session falls back to the base config).
    */
-  updateSessionConfig(
+  async updateSessionConfig(
     id: string,
     sessionId: string,
     config: Record<string, unknown>,
-  ): { success: boolean; message: string } {
+  ): Promise<{ success: boolean; message: string }> {
     const plugin = this.pluginLoader.getPlugin(id);
 
     if (!plugin) {
@@ -321,13 +357,19 @@ export class PluginsService {
     }
 
     try {
-      const existing = plugin.sessionConfig?.[sessionId];
-      const merged = restoreSecretConfig(
-        config,
-        restorableConfig(existing, config, plugin.manifest, plugin.config),
-        plugin.manifest.configSchema,
-      );
-      this.pluginLoader.setPluginSessionConfig(id, sessionId, merged, { mustPersist: true });
+      const buildMerged = (current: typeof plugin): Record<string, unknown> => {
+        const existing = current.sessionConfig?.[sessionId];
+        return restoreSecretConfig(
+          config,
+          restorableConfig(existing, config, current.manifest, current.config),
+          current.manifest.configSchema,
+        );
+      };
+      if (this.pluginLoader.setPluginSessionConfigDurable) {
+        await this.pluginLoader.setPluginSessionConfigDurable(id, sessionId, buildMerged, { mustPersist: true });
+      } else {
+        this.pluginLoader.setPluginSessionConfig(id, sessionId, buildMerged(plugin), { mustPersist: true });
+      }
       return { success: true, message: `Plugin ${id} configuration for session ${sessionId} updated` };
     } catch (error) {
       if (error instanceof PluginUninstallingError) throw new ConflictException(error.message);
@@ -367,11 +409,15 @@ export class PluginsService {
     }
     // Anchored to the package's own directory: the plugin is loaded by this point, and a package
     // found in the legacy plugins directory does not live under the configured root.
-    const base = path.resolve(this.pluginLoader.getPluginPackageDir(id));
+    const base = path.resolve(this.pluginLoader.getPluginPackageDir(plugin.manifest.id));
+    const basePrefix = base.endsWith(path.sep) ? base : base + path.sep;
     let file: string;
     try {
-      file = resolvePluginEntryPath(base, entry);
+      file = path.resolve(resolvePluginEntryPath(base, entry));
     } catch {
+      throw new NotFoundException(`Config UI entry not found for plugin ${id}`);
+    }
+    if (file === base || !file.startsWith(basePrefix)) {
       throw new NotFoundException(`Config UI entry not found for plugin ${id}`);
     }
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) {
@@ -382,7 +428,8 @@ export class PluginsService {
     // re-check containment before reading an arbitrary host file into the main process and serving it.
     const real = fs.realpathSync(file);
     const realBase = fs.realpathSync(base);
-    if (real !== realBase && !real.startsWith(realBase + path.sep)) {
+    const realBasePrefix = realBase.endsWith(path.sep) ? realBase : realBase + path.sep;
+    if (real === realBase || !real.startsWith(realBasePrefix)) {
       throw new NotFoundException(`Config UI entry not found for plugin ${id}`);
     }
     return fs.readFileSync(real, 'utf-8');
@@ -410,8 +457,12 @@ export class PluginsService {
     if (this.pluginLoader.getPlugin(manifest.id)) {
       throw new ConflictException(`Plugin "${manifest.id}" is already installed`);
     }
-    const pluginsDir = this.pluginLoader.getPluginsDir();
-    const dir = path.join(pluginsDir, manifest.id);
+    const pluginsDir = path.resolve(this.pluginLoader.getPluginsDir());
+    const pluginsDirPrefix = pluginsDir.endsWith(path.sep) ? pluginsDir : pluginsDir + path.sep;
+    const dir = path.resolve(pluginsDir, manifest.id);
+    if (dir === pluginsDir || !dir.startsWith(pluginsDirPrefix)) {
+      throw new BadRequestException(`Invalid plugin id "${manifest.id}"`);
+    }
     // A surviving directory does not prove a surviving package. Under the shipped layout it is also
     // the plugin's `ctx.storage` root, created the first time the plugin was enabled and left behind
     // when the code goes (a container recreate with the packages in the image layer and the data on
@@ -425,7 +476,7 @@ export class PluginsService {
       // `existsSync` answers for the link's TARGET, so narrowing the guard above must not also
       // narrow containment: a link planted at this path, or anywhere along an archive entry's path,
       // would send every write below, and the rollback's delete, wherever it points.
-      const dirStat = lstatIfPresent(dir);
+      const dirStat = lstatIfPresent(dir, pluginsDir);
       if (dirStat?.isSymbolicLink() || fs.realpathSync(dir) !== path.join(fs.realpathSync(pluginsDir), manifest.id)) {
         throw new ConflictException(`A plugin directory "${manifest.id}" already exists`);
       }
@@ -438,8 +489,13 @@ export class PluginsService {
           entry.relPath,
           detail => new ConflictException(`Cannot install "${manifest.id}": "${entry.relPath}" ${detail}`),
         );
-        const dest = path.join(dir, entry.relPath);
-        const destStat = lstatIfPresent(dest);
+        const dest = path.resolve(dir, entry.relPath);
+        if (!dest.startsWith(dir + path.sep)) {
+          throw new ConflictException(
+            `Cannot install "${manifest.id}": "${entry.relPath}" escapes the plugin directory`,
+          );
+        }
+        const destStat = lstatIfPresent(dest, dir);
         if (destStat && destStat.isDirectory()) {
           throw new ConflictException(`Cannot install "${manifest.id}": "${entry.relPath}" is a directory`);
         }
@@ -456,6 +512,36 @@ export class PluginsService {
     // The first directory each mkdir is to create: nothing below it existed before, so all of it is this install's.
     // Recorded before the call, since a mkdir that fails part-way (a name past the filesystem limit) leaves what it made.
     const createdDirs: string[] = [];
+    const rollbackFiles = (): void => {
+      if (dirExisted) {
+        for (const { dest, previous } of written) {
+          // One file that cannot be put back must not stop the others or hide why the install failed.
+          try {
+            if (previous === null) fs.rmSync(dest, { force: true });
+            else fs.writeFileSync(dest, previous);
+          } catch (undoError) {
+            logger.warn(`Could not undo the write of ${dest} after a failed install of ${manifest.id}`, {
+              pluginId: manifest.id,
+              action: 'plugin_install_undo_failed',
+              error: undoError instanceof Error ? undoError.message : String(undoError),
+            });
+          }
+        }
+        for (const created of [...createdDirs].reverse()) {
+          try {
+            fs.rmSync(created, { recursive: true, force: true });
+          } catch (undoError) {
+            logger.warn(`Could not remove ${created} after a failed install of ${manifest.id}`, {
+              pluginId: manifest.id,
+              action: 'plugin_install_undo_failed',
+              error: undoError instanceof Error ? undoError.message : String(undoError),
+            });
+          }
+        }
+      } else {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    };
     try {
       for (const entry of entries) {
         const dest = path.join(dir, entry.relPath);
@@ -477,41 +563,16 @@ export class PluginsService {
       }
       this.pluginLoader.loadPlugin(dir);
     } catch (error) {
-      if (dirExisted) {
-        for (const { dest, previous } of written) {
-          // One file that cannot be put back must not stop the others or hide why the install failed.
-          try {
-            if (previous === null) fs.rmSync(dest, { force: true });
-            else fs.writeFileSync(dest, previous);
-          } catch (undoError) {
-            logger.warn(`Could not undo the write of ${dest} after a failed install of ${manifest.id}`, {
-              pluginId: manifest.id,
-              action: 'plugin_install_undo_failed',
-              error: undoError instanceof Error ? undoError.message : String(undoError),
-            });
-          }
-        }
-        for (const created of createdDirs.reverse()) {
-          try {
-            fs.rmSync(created, { recursive: true, force: true });
-          } catch (undoError) {
-            logger.warn(`Could not remove ${created} after a failed install of ${manifest.id}`, {
-              pluginId: manifest.id,
-              action: 'plugin_install_undo_failed',
-              error: undoError instanceof Error ? undoError.message : String(undoError),
-            });
-          }
-        }
-      } else {
-        fs.rmSync(dir, { recursive: true, force: true });
-      }
+      rollbackFiles();
       if (error instanceof HttpException) throw error;
       throw new BadRequestException(
         `Failed to install plugin: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
 
-    return this.findOne(manifest.id);
+    const dto = this.findOne(manifest.id);
+    this.installRollbacks.set(dto, rollbackFiles);
+    return dto;
   }
 
   /**
@@ -532,13 +593,35 @@ export class PluginsService {
    * {@link install} under the same per-id lock as uninstall and update. The id is peeked from the package
    * first, so an install (which writes the plugin directory) cannot interleave with a teardown of that
    * plugin that is still awaiting its takeovers, and then remove the files the install just wrote.
+   * Awaits durable registry persistence before returning so HTTP 201 is never returned for an
+   * unpersisted plugin.
    */
   async installPackage(file?: { buffer?: Buffer }): Promise<PluginDto> {
     if (!file?.buffer?.length) {
       throw new BadRequestException('No plugin file uploaded');
     }
     const { manifest } = this.parsePackage(file.buffer);
-    return this.serialize(manifest.id, () => Promise.resolve(this.install(file)));
+    return this.serialize(manifest.id, async () => {
+      const dto = this.install(file);
+      const rollbackFiles = this.installRollbacks.get(dto);
+      this.installRollbacks.delete(dto);
+      try {
+        if (typeof this.pluginLoader.ensurePluginEntryDurable === 'function') {
+          await this.pluginLoader.ensurePluginEntryDurable(manifest.id);
+        }
+      } catch (error) {
+        await this.pluginLoader.unloadPlugin(manifest.id, { persistStatus: false }).catch(() => undefined);
+        rollbackFiles?.();
+        if (error instanceof PluginRegistryWriteError) {
+          throw new InternalServerErrorException(error.message);
+        }
+        if (error instanceof HttpException) throw error;
+        throw new InternalServerErrorException(
+          `Failed to persist plugin registry entry: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      return this.findOne(manifest.id);
+    });
   }
 
   /**
@@ -755,6 +838,9 @@ export class PluginsService {
 
     try {
       this.pluginLoader.loadPlugin(dir);
+      if (typeof this.pluginLoader.ensurePluginEntryDurable === 'function') {
+        await this.pluginLoader.ensurePluginEntryDurable(id);
+      }
       // Shutdown may have begun while the old version was being stopped: roll back below rather than
       // keep the new version untested with its backup deleted.
       refuseDuringShutdown();
@@ -782,9 +868,15 @@ export class PluginsService {
       fs.renameSync(backup, dir);
       try {
         this.pluginLoader.loadPlugin(dir);
+        if (typeof this.pluginLoader.ensurePluginEntryDurable === 'function') {
+          await this.pluginLoader.ensurePluginEntryDurable(id).catch(() => undefined);
+        }
         if (wasEnabled) await this.pluginLoader.enablePlugin(id);
       } catch {
         /* best-effort restore; surface the original failure below */
+      }
+      if (error instanceof PluginRegistryWriteError) {
+        throw new InternalServerErrorException(error.message);
       }
       if (error instanceof HttpException) throw error;
       throw new BadRequestException(

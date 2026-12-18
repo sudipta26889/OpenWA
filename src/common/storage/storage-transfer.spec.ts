@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { randomBytes } from 'crypto';
 import { PassThrough, Readable } from 'stream';
@@ -11,7 +12,9 @@ import {
   DEFAULT_IMPORT_MAX_ENTRIES,
   DEFAULT_IMPORT_MAX_TOTAL_BYTES,
   ExportFileSource,
+  IMPORT_TMP_DIR_PREFIX,
   importFromStream,
+  sweepStaleImportTempDirs,
 } from './storage-transfer';
 import { waitUntil } from '../../../test/helpers/wait-until';
 
@@ -264,6 +267,82 @@ describe('importFromStream reports refused writes', () => {
 
     expect(result).toEqual({ imported: 0, failed: names.length });
   });
+
+  // putStream gets a read stream of the entry's temp file, deleted once the upload settles. One that refuses the entry
+  // before reading it leaves that stream's open racing the delete, and an ENOENT from it had no listener.
+  it('counts an entry putStream refuses before reading, though the stream opens the file after its delete', async () => {
+    const realFs = jest.requireActual<typeof import('fs')>('fs');
+    const open = realFs.open as unknown as (...args: unknown[]) => void;
+    let openSettled: Promise<void> | undefined;
+    let openError: NodeJS.ErrnoException | null | undefined;
+    const openSpy = jest.spyOn(realFs, 'open').mockImplementation((file: fs.PathLike, ...rest: unknown[]) => {
+      if (!String(file).includes('owa-tar-imp-') || rest[0] !== 'r') return open(file, ...rest);
+      const callback = rest.pop() as (err: NodeJS.ErrnoException | null, fd?: number) => void;
+      // The order a lagging threadpool thread gives: the delete lands before the open.
+      openSettled = waitUntil(() => !realFs.existsSync(String(file))).then(
+        () =>
+          new Promise<void>(resolve =>
+            open(file, ...rest, (err: NodeJS.ErrnoException | null, fd?: number) => {
+              openError = err;
+              callback(err, fd);
+              resolve();
+            }),
+          ),
+      );
+    });
+    const pack = tar.pack();
+    pack.entry({ name: 'refused.bin' }, Buffer.from('payload'));
+    pack.finalize();
+
+    try {
+      const result = await importFromStream(pack.pipe(createGzip()), () => Promise.resolve(), makeLogger() as never, {
+        putStream: () => Promise.reject(new Error('Refusing to store an unsafe storage key: refused.bin')),
+      });
+      expect(openSettled).toBeDefined();
+      await openSettled;
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(openError?.code).toBe('ENOENT');
+      expect(result).toEqual({ imported: 0, failed: 1 });
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it('closes the archive when it cannot make its temp directory', async () => {
+    const realFs = jest.requireActual<typeof import('fs')>('fs');
+    const mkdtempSpy = jest.spyOn(realFs, 'mkdtempSync').mockImplementation(() => {
+      throw Object.assign(new Error('ENOSPC: no space left on device, mkdtemp'), { code: 'ENOSPC' });
+    });
+    const input = new PassThrough();
+
+    try {
+      await expect(importFromStream(input, () => Promise.resolve(), makeLogger() as never)).rejects.toThrow('ENOSPC');
+    } finally {
+      mkdtempSpy.mockRestore();
+    }
+
+    expect(input.destroyed).toBe(true);
+  });
+
+  // A file stream still opening reports its failed open once it is closed, as an 'error' event nothing listened for,
+  // which ended the process: here the import could neither make its temp directory nor read its archive.
+  it('keeps the failed open of an archive it closed for want of a temp directory from ending the process', async () => {
+    const realFs = jest.requireActual<typeof import('fs')>('fs');
+    const mkdtempSpy = jest.spyOn(realFs, 'mkdtempSync').mockImplementation(() => {
+      throw Object.assign(new Error('ENOSPC: no space left on device, mkdtemp'), { code: 'ENOSPC' });
+    });
+    const input = fs.createReadStream(path.join(__dirname, `missing-${randomBytes(6).toString('hex')}`, 'a.tar.gz'));
+    const closed = new Promise<void>(resolve => input.once('close', () => resolve()));
+
+    try {
+      await expect(importFromStream(input, () => Promise.resolve(), makeLogger() as never)).rejects.toThrow('ENOSPC');
+    } finally {
+      mkdtempSpy.mockRestore();
+    }
+
+    await closed;
+  });
 });
 
 describe('importFromStream writes regular files only', () => {
@@ -289,6 +368,65 @@ describe('importFromStream writes regular files only', () => {
     expect([...written.keys()]).toEqual(['status/a.jpg']);
     expect(written.get('status/a.jpg')?.toString()).toBe('jpeg!!');
     expect(result).toEqual({ imported: 1, failed: 0 });
+  });
+
+  it('enforces per-entry and total byte caps while draining non-regular symlink entries with a crafted payload', async () => {
+    const buildCraftedSymlinkTarGz = async (entries: Array<{ name: string; bytes: number }>): Promise<Buffer> => {
+      const pack = tar.pack();
+      for (const e of entries) {
+        pack.entry({ name: e.name }, Buffer.alloc(e.bytes, 0x61));
+      }
+      pack.finalize();
+      const rawTar = await new Promise<Buffer>((resolve, reject) => {
+        const chunks: Buffer[] = [];
+        pack
+          .on('data', (c: Buffer) => chunks.push(c))
+          .on('end', () => resolve(Buffer.concat(chunks)))
+          .on('error', reject);
+      });
+      // Patch every tar entry header's typeflag (byte 156) from '0' (file) to '2' (symlink) and
+      // recompute its octal header checksum (bytes 148..155) so tar-stream streams the crafted body.
+      let offset = 0;
+      for (const e of entries) {
+        rawTar[offset + 156] = '2'.charCodeAt(0);
+        rawTar.fill(0x20, offset + 148, offset + 156);
+        let sum = 0;
+        for (let i = 0; i < 512; i++) sum += rawTar[offset + i];
+        rawTar.write(`${sum.toString(8).padStart(6, '0')}\0 `, offset + 148, 8, 'ascii');
+        const bodyBlocks = Math.ceil(e.bytes / 512) * 512;
+        offset += 512 + bodyBlocks;
+      }
+      return gzipSync(rawTar);
+    };
+
+    const prevEntry = process.env.STORAGE_IMPORT_MAX_BYTES;
+    const prevTotal = process.env.STORAGE_IMPORT_MAX_TOTAL_BYTES;
+    try {
+      process.env.STORAGE_IMPORT_MAX_BYTES = '32';
+      process.env.STORAGE_IMPORT_MAX_TOTAL_BYTES = '1024';
+      const overEntry = await buildCraftedSymlinkTarGz([{ name: 'bomb-link', bytes: 64 }]);
+      const putFile = jest.fn().mockResolvedValue(undefined);
+      await expect(importFromStream(Readable.from([overEntry]), putFile, makeLogger() as never)).rejects.toThrow(
+        /32-byte per-entry cap \(STORAGE_IMPORT_MAX_BYTES\)/,
+      );
+      expect(putFile).not.toHaveBeenCalled();
+
+      process.env.STORAGE_IMPORT_MAX_BYTES = '100';
+      process.env.STORAGE_IMPORT_MAX_TOTAL_BYTES = '100';
+      const overTotal = await buildCraftedSymlinkTarGz([
+        { name: 'sym-1', bytes: 64 },
+        { name: 'sym-2', bytes: 64 },
+      ]);
+      await expect(importFromStream(Readable.from([overTotal]), putFile, makeLogger() as never)).rejects.toThrow(
+        /100-byte total cap \(STORAGE_IMPORT_MAX_TOTAL_BYTES\)/,
+      );
+      expect(putFile).not.toHaveBeenCalled();
+    } finally {
+      if (prevEntry === undefined) delete process.env.STORAGE_IMPORT_MAX_BYTES;
+      else process.env.STORAGE_IMPORT_MAX_BYTES = prevEntry;
+      if (prevTotal === undefined) delete process.env.STORAGE_IMPORT_MAX_TOTAL_BYTES;
+      else process.env.STORAGE_IMPORT_MAX_TOTAL_BYTES = prevTotal;
+    }
   });
 });
 
@@ -686,5 +824,207 @@ describe('streaming tar transfer avoids large heap buffering', () => {
     releaseUpload();
     await waitUntil(() => !fs.existsSync(createdTmpDir));
     expect(Buffer.concat(readChunks).toString()).toBe('first-payload');
+  });
+
+  it('rejects unsafe tar entry keys before spilling temp files while still enforcing size caps', async () => {
+    const logger = makeLogger();
+    const realFs = jest.requireActual<typeof import('fs')>('fs');
+    const writeStreamSpy = jest.spyOn(realFs, 'createWriteStream');
+    const pack = tar.pack();
+    pack.entry({ name: '../evil.bin' }, Buffer.from('should-not-spill'));
+    pack.entry({ name: 'a/./dot.bin' }, Buffer.from('dot-segment'));
+    pack.entry({ name: '.fallback-sync-pending' }, Buffer.from('marker'));
+    pack.entry({ name: '.fallback-sync-pending/' }, Buffer.from('marker-slash'));
+    pack.entry({ name: '.fallback-sync-pending///' }, Buffer.from('marker-slashes'));
+    pack.entry({ name: './.fallback-sync-pending/' }, Buffer.from('marker-dot-slash'));
+    pack.entry({ name: '.FALLBACK-SYNC-PENDING' }, Buffer.from('marker-upper'));
+    pack.entry({ name: '.openwa-tmp-root123' }, Buffer.from('temp-root'));
+    pack.entry({ name: 'media/.openwa-tmp-nested456' }, Buffer.from('temp-nested'));
+    pack.entry({ name: 'media/.OPENWA-TMP-UPPER789' }, Buffer.from('temp-upper'));
+    pack.entry({ name: 'media/.openwa-tmp-dir/child.bin' }, Buffer.from('temp-dir'));
+    pack.entry({ name: 'safe/ok.bin' }, Buffer.from('ok'));
+    pack.finalize();
+
+    const imported = new Map<string, Buffer>();
+    try {
+      const result = await importFromStream(
+        pack.pipe(createGzip()),
+        (name, data) => {
+          imported.set(name, data);
+          return Promise.resolve();
+        },
+        logger as never,
+      );
+      expect(result).toEqual({ imported: 1, failed: 11 });
+      expect([...imported.keys()]).toEqual(['safe/ok.bin']);
+      // Only the single safe entry created a temp spill file.
+      expect(writeStreamSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      writeStreamSpy.mockRestore();
+    }
+
+    const prev = process.env.STORAGE_IMPORT_MAX_BYTES;
+    process.env.STORAGE_IMPORT_MAX_BYTES = '8';
+    try {
+      const bombPack = tar.pack();
+      bombPack.entry({ name: '../bomb.bin' }, Buffer.alloc(64, 0x61));
+      bombPack.finalize();
+      await expect(
+        importFromStream(bombPack.pipe(createGzip()), () => Promise.resolve(), logger as never),
+      ).rejects.toThrow(/8-byte per-entry cap/);
+    } finally {
+      if (prev === undefined) delete process.env.STORAGE_IMPORT_MAX_BYTES;
+      else process.env.STORAGE_IMPORT_MAX_BYTES = prev;
+    }
+  });
+
+  it('sweeps stale import temp directories while leaving recent and unrelated directories intact', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'owa-sweep-root-'));
+    try {
+      const stale = path.join(tmpRoot, `${IMPORT_TMP_DIR_PREFIX}stale`);
+      const recent = path.join(tmpRoot, `${IMPORT_TMP_DIR_PREFIX}recent`);
+      const other = path.join(tmpRoot, 'unrelated-dir');
+      fs.mkdirSync(stale);
+      fs.mkdirSync(recent);
+      fs.mkdirSync(other);
+      fs.writeFileSync(path.join(stale, 'entry-1'), 'old');
+      const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000);
+      fs.utimesSync(stale, oldTime, oldTime);
+      fs.utimesSync(other, oldTime, oldTime);
+
+      const removed = await sweepStaleImportTempDirs(tmpRoot, 24 * 60 * 60 * 1000);
+
+      expect(removed).toBe(1);
+      expect(fs.existsSync(stale)).toBe(false);
+      expect(fs.existsSync(recent)).toBe(true);
+      expect(fs.existsSync(other)).toBe(true);
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('skips symlink entries (including TOCTOU directory-to-symlink swaps) and ignores concurrent ENOENT without warning', async () => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), 'owa-sweep-edge-'));
+    const tmpRoot = path.join(base, 'tmp');
+    const outsideTarget = path.join(base, 'outside-target');
+    const swappedTarget = path.join(base, 'swapped-target');
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    fs.mkdirSync(swappedTarget, { recursive: true });
+    fs.writeFileSync(path.join(outsideTarget, 'keep.txt'), 'keep');
+    fs.writeFileSync(path.join(swappedTarget, 'keep.txt'), 'keep');
+
+    const oldTime = new Date(Date.now() - 48 * 60 * 60 * 1000);
+    fs.utimesSync(outsideTarget, oldTime, oldTime);
+    fs.utimesSync(swappedTarget, oldTime, oldTime);
+
+    const directLink = path.join(tmpRoot, `${IMPORT_TMP_DIR_PREFIX}symlink`);
+    fs.symlinkSync(outsideTarget, directLink);
+
+    const swappedDir = path.join(tmpRoot, `${IMPORT_TMP_DIR_PREFIX}swapped`);
+    const vanishedDir = path.join(tmpRoot, `${IMPORT_TMP_DIR_PREFIX}vanished`);
+    const staleDir = path.join(tmpRoot, `${IMPORT_TMP_DIR_PREFIX}real-stale`);
+    fs.mkdirSync(swappedDir);
+    fs.mkdirSync(vanishedDir);
+    fs.mkdirSync(staleDir);
+    fs.utimesSync(swappedDir, oldTime, oldTime);
+    fs.utimesSync(vanishedDir, oldTime, oldTime);
+    fs.utimesSync(staleDir, oldTime, oldTime);
+
+    const logger = makeLogger();
+    const realLstat = fs.promises.lstat.bind(fs.promises);
+    const lstatSpy = jest.spyOn(fs.promises, 'lstat').mockImplementation(async target => {
+      const targetStr = String(target);
+      if (targetStr === swappedDir) {
+        // Simulate a TOCTOU swap: directory replaced with a symlink to an old outside directory after readdir.
+        fs.rmSync(swappedDir, { recursive: true, force: true });
+        fs.symlinkSync(swappedTarget, swappedDir);
+      } else if (targetStr === vanishedDir) {
+        // Simulate concurrent cleanup removing the directory after readdir.
+        fs.rmSync(vanishedDir, { recursive: true, force: true });
+      }
+      return realLstat(target);
+    });
+
+    try {
+      const removed = await sweepStaleImportTempDirs(tmpRoot, 24 * 60 * 60 * 1000, logger as never);
+
+      expect(removed).toBe(1);
+      expect(fs.existsSync(staleDir)).toBe(false);
+      expect(fs.lstatSync(directLink).isSymbolicLink()).toBe(true);
+      expect(fs.lstatSync(swappedDir).isSymbolicLink()).toBe(true);
+      expect(fs.existsSync(path.join(outsideTarget, 'keep.txt'))).toBe(true);
+      expect(fs.existsSync(path.join(swappedTarget, 'keep.txt'))).toBe(true);
+      expect(logger.warn).not.toHaveBeenCalled();
+    } finally {
+      lstatSpy.mockRestore();
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('importFromStream directory entries', () => {
+  const buildTarHeader = (name: string, typeflag: string, size: number): Buffer => {
+    const header = Buffer.alloc(512, 0);
+    header.write(name, 0, 100, 'utf8');
+    header.write('0000755\0', 100, 8, 'ascii');
+    header.write('0000000\0', 108, 8, 'ascii');
+    header.write('0000000\0', 116, 8, 'ascii');
+    header.write(`${size.toString(8).padStart(11, '0')}\0`, 124, 12, 'ascii');
+    header.write('00000000000\0', 136, 12, 'ascii');
+    header.fill(0x20, 148, 156); // checksum field filled with spaces before computing checksum
+    header.write(typeflag, 156, 1, 'ascii');
+    header.write('ustar\0', 257, 6, 'ascii');
+    header.write('00', 263, 2, 'ascii');
+    let checksum = 0;
+    for (let i = 0; i < 512; i++) checksum += header[i];
+    header.write(`${checksum.toString(8).padStart(6, '0')}\0 `, 148, 8, 'ascii');
+    return header;
+  };
+
+  it('skips a size-0 directory entry and imports subsequent regular files', async () => {
+    const pack = tar.pack();
+    pack.entry({ name: 'nested/', type: 'directory', size: 0 });
+    pack.entry({ name: 'nested/ok.txt', type: 'file' }, Buffer.from('hello'));
+    pack.finalize();
+
+    const written = new Map<string, Buffer>();
+    const result = await importFromStream(
+      pack.pipe(createGzip()),
+      (name, data) => {
+        written.set(name, data);
+        return Promise.resolve();
+      },
+      makeLogger() as never,
+    );
+
+    expect(result).toEqual({ imported: 1, failed: 0 });
+    expect(written.get('nested/ok.txt')?.toString('utf8')).toBe('hello');
+  });
+
+  it('rejects a crafted directory entry with non-zero size cleanly without hanging', async () => {
+    const dirHeader = buildTarHeader('bad-dir/', '5', 5);
+    const payloadBlock = Buffer.alloc(512, 0);
+    payloadBlock.write('hello', 0, 'utf8');
+    const trailer = Buffer.alloc(1024, 0);
+    const gzipped = gzipSync(Buffer.concat([dirHeader, payloadBlock, trailer]));
+
+    let timer: NodeJS.Timeout | undefined;
+    const outcome = await Promise.race([
+      importFromStream(Readable.from([gzipped]), () => Promise.resolve(), makeLogger() as never).then(
+        result => ({ kind: 'resolved' as const, result }),
+        (error: unknown) => ({ kind: 'rejected' as const, error }),
+      ),
+      new Promise<{ kind: 'hung' }>(resolve => {
+        timer = setTimeout(() => resolve({ kind: 'hung' }), 1_500);
+        timer.unref();
+      }),
+    ]).finally(() => clearTimeout(timer));
+
+    expect(outcome.kind).toBe('rejected');
+    if (outcome.kind === 'rejected') {
+      expect(outcome.error).toBeInstanceOf(Error);
+      expect((outcome.error as Error).message).toMatch(/directory entry "bad-dir\/" declares non-zero size \(5\)/);
+    }
   });
 });

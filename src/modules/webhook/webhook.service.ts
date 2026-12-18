@@ -10,6 +10,7 @@ import { createLogger } from '../../common/services/logger.service';
 import { WEBHOOK_PRUNE_SHUTDOWN_WAIT_MS } from '../../common/services/shutdown-budget';
 import { resolveSessionScope } from '../../common/security/session-scope';
 import { pruneInBatches } from '../../common/utils/batched-prune';
+import { MAX_RETENTION_DAYS, resolveSignedIntEnv } from '../../common/utils/env-int';
 import { startGuardedInterval } from '../../common/utils/guarded-interval';
 import { ListOptions, resolveListWindow } from '../../common/utils/paginate';
 import { generateDeliveryId } from './utils/idempotency.util';
@@ -73,8 +74,10 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
    */
   onModuleInit(): void {
     this.schedulePayloadPrune();
-    const parsed = Number.parseInt(process.env.WEBHOOK_FAILURE_RETENTION_DAYS ?? '', 10);
-    const retentionDays = Number.isInteger(parsed) ? Math.max(0, parsed) : 90;
+    const retentionDays = Math.min(
+      MAX_RETENTION_DAYS,
+      Math.max(0, resolveSignedIntEnv(process.env.WEBHOOK_FAILURE_RETENTION_DAYS, 90)),
+    );
     if (retentionDays <= 0) {
       this.logger.log('Webhook delivery-failure retention disabled (WEBHOOK_FAILURE_RETENTION_DAYS <= 0)');
       return;
@@ -131,6 +134,7 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
     return pruneInBatches({
       repository: this.failureRepository,
       where: { createdAt: LessThan(cutoff) },
+      payload: 'payload',
       stopped: () => this.stopped,
     });
   }
@@ -146,6 +150,7 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
       repository: this.failureRepository,
       where: { payload: Not(IsNull()), createdAt: LessThan(cutoff) },
       clear: { payload: null },
+      payload: 'payload',
       stopped: () => this.stopped,
     });
   }
@@ -285,6 +290,9 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
     opts: ListOptions & { sessionId?: string } = {},
     allowedSessions?: string[] | null,
   ): Promise<Array<WebhookDeliveryFailure & { replayable: boolean }>> {
+    if (opts.sessionId !== undefined && (typeof opts.sessionId !== 'string' || opts.sessionId.includes('\0'))) {
+      throw new BadRequestException('sessionId must be a single string without NUL bytes');
+    }
     const { limit, offset } = resolveListWindow(opts.limit, opts.offset);
     const sessionScope = resolveSessionScope(allowedSessions, opts.sessionId);
     if (sessionScope !== null && sessionScope.length === 0) return []; // requested session outside the key's scope
@@ -372,6 +380,11 @@ export class WebhookService implements OnModuleInit, OnModuleDestroy {
     await this.webhookRepository.remove(webhook, { transaction: false });
     this.delivery.invalidateOptInSubscriptions(sessionId);
     this.delivery.forgetWebhook(id);
+  }
+
+  /** Drop what this process caches for a session whose row, and the webhooks with it, are gone. */
+  forgetSession(sessionId: string): void {
+    this.delivery.forgetSession(sessionId);
   }
 
   async test(sessionId: string, webhookId: string): Promise<{ success: boolean; statusCode?: number; error?: string }> {

@@ -50,6 +50,7 @@ import {
   MEDIA_URL_PROXY_503,
   SESSION_NOT_STARTED_400,
 } from '../../common/openapi/engine-status-responses';
+import { IdempotentSend } from '../message/idempotency/idempotent-send.decorator';
 
 // Every Baileys group call maps WhatsApp's own rate-limit and server-timeout answers to 503 as well,
 // so each 503 below ends with this sentence; a throttled caller should back off, not retry at once.
@@ -85,6 +86,13 @@ const WWJS_INVITE_PREVIEW_503 =
   'no group was returned, so retry after a pause. A 500 that carries no text, which the job in the page makes up when ' +
   'its query returns no group and no error, answers 404.';
 
+// The invite code read, the revoke and the join need jobs that sit in a lazy bundle, which the adapter loads when the
+// page has none. A load that fails or stays pending says nothing of the build, so it is this 503 and not the 501 of a
+// build without the jobs. Nothing was asked of WhatsApp, so the revoke and the join are safe to repeat.
+const WWJS_INVITE_BUNDLE_503 =
+  " On whatsapp-web.js, also when the page's invite link bundle fails to load or stays pending for ten seconds: " +
+  'nothing was asked of WhatsApp, so retry after a pause.';
+
 // The subject, description and picture are the group's info: WhatsApp lets an admin edit them and, unless the group
 // restricts its info to admins, any member too. The settings and the invite routes below stay admin-only.
 const INFO_EDIT_403 =
@@ -107,8 +115,9 @@ const PARTICIPANTS_503 =
 // Shared by group creation and the four participant writes: an entry that does not name an individual
 // is rejected here rather than handed to the engine, where it produced an unnamed page-side failure.
 const PARTICIPANT_ID_400 =
-  'A participant does not name an individual. Pass a phone number, `<phone>@c.us` or `<lid>@lid`; ' +
-  'a group id or free text is rejected.';
+  'A participant does not name an individual. Pass a phone number with its country code, `<phone>@c.us` or ' +
+  '`<lid>@lid`; a group id, free text, or a number starting with 0 or 10 or holding more than 20 digits is ' +
+  'rejected.';
 
 // Only the two routes that add people to a group are paced; remove, promote and demote are not.
 const PACED_PARTICIPANT_400 =
@@ -240,7 +249,8 @@ export class GroupController {
       'WhatsApp did not answer within the request budget. The change may or may not have been applied — ' +
       'the gateway stopped waiting for a confirmation that never came.' +
       THROTTLED_503 +
-      WWJS_INVITE_JOIN_503,
+      WWJS_INVITE_JOIN_503 +
+      WWJS_INVITE_BUNDLE_503,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({
@@ -325,6 +335,7 @@ export class GroupController {
   @Capability(ApiKeyCapability.GROUPS_MANAGE)
   @Post()
   @RequireRole(ApiKeyRole.OPERATOR)
+  @IdempotentSend()
   @ApiOperation({ summary: 'Create a new group' })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
   @ApiBody({ type: CreateGroupDto })
@@ -336,12 +347,15 @@ export class GroupController {
     status: 503,
     description:
       'WhatsApp rate-limited the create (code 429); nothing was created, so retrying after a pause is safe. ' +
-      'A timed-out create is not answered 503, because the group may have been created.',
+      'A timed-out create is not answered 503, because the group may have been created. On whatsapp-web.js, also ' +
+      "when the page's New group bundle fails to load or stays pending for ten seconds: nothing was asked of " +
+      'WhatsApp, so retry after a pause.',
   })
   @ApiResponse({
     status: 501,
     description:
-      'Not supported by the active engine: whatsapp-web.js reaches a WhatsApp Web internal that no longer exists, so group creation is Baileys-only.',
+      'On whatsapp-web.js, answered when the WhatsApp Web build the session runs has no job to create a group with. ' +
+      'Nothing was asked of WhatsApp.',
   })
   async create(@Param('sessionId') sessionId: string, @Body() dto: CreateGroupDto) {
     return this.groupService.createGroup(sessionId, dto.name, dto.participants);
@@ -810,7 +824,7 @@ export class GroupController {
   @ApiParam({ name: 'groupId', description: 'Group ID' })
   @ApiResponse({ status: 200, description: 'Group invite code', type: GroupInviteCodeResponseDto })
   @ApiResponse({ status: 403, description: INVITE_CODE_403 })
-  @ApiResponse({ status: 503, description: INVITE_CODE_503 + WWJS_INVITE_READ_503 })
+  @ApiResponse({ status: 503, description: INVITE_CODE_503 + WWJS_INVITE_READ_503 + WWJS_INVITE_BUNDLE_503 })
   @ApiResponse({ status: 400, description: SESSION_NOT_STARTED_400 + NOT_A_GROUP_400 })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: GROUP_NOT_FOUND_404 })
@@ -841,9 +855,11 @@ export class GroupController {
     status: 503,
     description:
       'On Baileys, WhatsApp did not answer the invite-code revocation in time, or rate-limited or timed it out ' +
-      '(code 429 or 408); retry after a pause. On whatsapp-web.js, only when WhatsApp answers the revoke with a rate ' +
-      'limit, a timeout or a server error (408, 423, 429 or 5xx): the current code is unchanged, so retry after a pause. On ' +
-      'whatsapp-web.js a protocol timeout or a page that died mid-call answers 500 instead, since the revoke may ' +
+      '(code 429 or 408); retry after a pause. On whatsapp-web.js, when WhatsApp answers the revoke with a rate ' +
+      "limit, a timeout or a server error (408, 423, 429 or 5xx), or when the page's invite link bundle fails to " +
+      'load or stays pending for ten seconds (nothing was asked of WhatsApp): the current code is unchanged, so ' +
+      'retry after a pause. On whatsapp-web.js a protocol timeout or a page that died mid-call answers 500 ' +
+      'instead, since the revoke may ' +
       'already have rotated the code: read the current code before repeating it.',
   })
   @ApiResponse({ status: 400, description: SESSION_NOT_STARTED_400 + NOT_A_GROUP_400 })

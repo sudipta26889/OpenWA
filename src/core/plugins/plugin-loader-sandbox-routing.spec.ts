@@ -15,7 +15,7 @@ import { PluginWorkerHost, SANDBOX_MAX_QUEUED_HOOKS, SANDBOX_PACED_HOOK_LANES } 
 import { HostToWorkerMessage, PluginLogLevel, PluginWorkerChannel, WorkerToHostMessage } from './sandbox/protocol';
 import { WorkerHookHandler, WorkerHookRegistry } from './sandbox/worker-hooks';
 import { LoggerService } from '../../common/services/logger.service';
-import { PLUGIN_SEARCH_REGISTRY_PORT } from './plugin-host-ports';
+import { PLUGIN_CONVERSATION_MAPPING_PORT, PLUGIN_SEARCH_REGISTRY_PORT } from './plugin-host-ports';
 import { SearchProviderRegistry } from '../../modules/search/search-provider.registry';
 import { redactSecrets } from '../../common/services/logger.service';
 import { leastCpuMs } from '../../../test/helpers/cpu-time';
@@ -233,6 +233,34 @@ describe('PluginLoaderService — sandbox tier routing', () => {
     // A real, known event still registers.
     onHookSubscribe!('message:received');
     expect(registerSpy.mock.calls.filter(c => c[1] === 'message:received')).toHaveLength(1);
+  });
+
+  it('replaces a nested array DAG in hook-subscribe event with a bounded marker before warning', async () => {
+    const loader = makeLoader();
+    seed(loader, { builtIn: false, instance: null });
+    const warnSpy = jest
+      .spyOn((loader as unknown as { logger: { warn: jest.Mock } }).logger, 'warn')
+      .mockImplementation(() => undefined);
+
+    await loader.enablePlugin('p1');
+    const onHookSubscribe = loader.capturedOnHookSubscribe;
+    expect(onHookSubscribe).toBeDefined();
+
+    let arrDag: unknown[] = ['x'];
+    for (let i = 0; i < 30; i++) arrDag = [arrDag, arrDag];
+
+    const start = performance.now();
+    onHookSubscribe!(arrDag as unknown as string);
+    expect(performance.now() - start).toBeLessThan(2000);
+
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('unknown hook event'),
+      expect.objectContaining({
+        pluginId: 'p1',
+        event: '[non-string hook event]',
+        action: 'sandbox_unknown_hook_event',
+      }),
+    );
   });
 
   it('runs the shim at the lowest priority the worker asked for, and ignores a non-numeric one', async () => {
@@ -2046,4 +2074,69 @@ describe('PluginLoaderService - sandboxed pre-egress hook fail-closed propagatio
       ).resolves.toEqual({ continue: true, data: { input: { text: 'recovered-after-disable' } } });
     },
   );
+});
+
+describe('PluginLoaderService - handover gate', () => {
+  /** Whether p1, in a sandbox, is handed a message of a chat whose takeover `holder` holds. */
+  const handedTo = async (holder: string, setup: (loader: TestableLoader) => void = () => undefined) => {
+    const loader = makeLoader();
+    seed(loader, { builtIn: false, instance: null });
+    setup(loader);
+    const internals = loader as unknown as { moduleRef: { get: jest.Mock }; hookManager: HookManager };
+    // As the mapping service answers: the newest takeover among those held by a plugin the caller has.
+    internals.moduleRef.get.mockImplementation((token: unknown) =>
+      token === PLUGIN_CONVERSATION_MAPPING_PORT
+        ? {
+            findHandoverForChat: (
+              _sessionId: string,
+              _chatId: string,
+              has: (pluginId: string) => boolean = () => true,
+            ) => Promise.resolve(has(holder) ? { pluginId: holder, handoverState: 'human' } : null),
+          }
+        : undefined,
+    );
+    const registerSpy = jest.spyOn(internals.hookManager, 'register');
+    await loader.enablePlugin('p1');
+    loader.capturedOnHookSubscribe!('message:received');
+    const handler = registerSpy.mock.calls.find(c => c[1] === 'message:received')![2];
+
+    await handler({
+      event: 'message:received',
+      data: { chatId: 'c@c.us' },
+      sessionId: 's1',
+      timestamp: new Date(0),
+      source: 'Engine',
+    });
+
+    return loader.hosts[0].dispatchHook.mock.calls.length > 0;
+  };
+
+  // Nobody serves a takeover whose plugin was removed: the chat goes back to the plugins this node has.
+  it('hands a plugin the messages of a chat taken over by a plugin no longer installed', async () => {
+    expect(await handedTo('gone')).toBe(true);
+  });
+
+  it('keeps a plugin from a chat taken over by a plugin installed but not running', async () => {
+    const registered = (loader: TestableLoader) =>
+      (
+        loader as unknown as { pluginStorage: { getPluginEntry: jest.Mock } }
+      ).pluginStorage.getPluginEntry.mockImplementation((id: string) =>
+        id === 'paused' ? { builtIn: false } : undefined,
+      );
+
+    expect(await handedTo('paused', registered)).toBe(false);
+  });
+
+  it('keeps a plugin from a chat taken over by a running plugin', async () => {
+    const running = (loader: TestableLoader) =>
+      (loader as unknown as { plugins: Map<string, PluginInstance> }).plugins.set('p2', {
+        manifest: { ...manifest(), id: 'p2' },
+        status: PluginStatus.ENABLED,
+        config: {},
+        instance: null,
+        builtIn: false,
+      });
+
+    expect(await handedTo('p2', running)).toBe(false);
+  });
 });

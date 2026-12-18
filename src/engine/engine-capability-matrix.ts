@@ -126,10 +126,10 @@ export const CURATED_CAPABILITY_EXCEPTIONS: Record<string, MethodCapability> = {
       "wwjs Chat.clearMessages() → boolean (index.d.ts); the injected sendClearChat returns false for an unknown chat (Injected/Utils.js); baileys chatModify({clear:true,lastMessages}, jid) (Types/Chat.d.ts) — keyed to the chat's last message in memory or stored, so a chat with neither resolves false",
   },
   createGroup: {
-    wwjs: { status: 'not-available', rootCause: 'library-limitation' },
+    wwjs: { status: 'supported' },
     baileys: { status: 'supported' },
     evidence:
-      'baileys groupCreate(subject, participants) → GroupMetadata (Socket/groups.d.ts). wwjs Client.createGroup exists and is typed Promise<CreateGroupResult | string> (index.d.ts) but its injected evaluate reaches a WhatsApp Web internal that no longer exposes findImpl (Client.js) — measured live on TWO builds, 2.3000.1044858477-alpha auto-resolved and 2.3000.1044770897-alpha pinned, both TypeError "this.findImpl is not a function" reaching the caller as a bare 500. Bare and @c.us-qualified participant ids fail identically, so the id shape is not the variable, and varying the build is what separates this from registry pin drift. findImpl appears in neither the installed Client.js nor any OpenWA patcher, so it is the page\'s, not the library\'s, and cannot be patched around. Baileys creates groups normally on the same account',
+      'baileys groupCreate(subject, participants) → GroupMetadata (Socket/groups.d.ts). wwjs Client.createGroup(title, participants, {autoSendInviteV4: false}) → CreateGroupResult | string (index.d.ts); on WhatsApp Web 2.3000.1056699981 its job WAWebGroupCreateJob is defined only once WAWebNewGroupFlowLoadable has loaded, which the adapter loads in the page first, and the invitation branch the option skips reaches Chat.find, whose findImpl that build lacks (the TypeError #1261 measured). Measured live for #2186: the group was created with its participant added',
   },
   deleteContact: {
     wwjs: { status: 'supported' },
@@ -450,6 +450,12 @@ export const CURATED_CAPABILITY_EXCEPTIONS: Record<string, MethodCapability> = {
     baileys: { status: 'not-available', rootCause: 'library-limitation' },
     evidence:
       "wwjs Message.vote(selectedOptions: string[]) (index.d.ts) matches poll options BY NAME against msg.pollOptions and throws a bare STRING on a non-poll target (Message.js); baileys has no vote-send helper at all — only decryptPollVote for RECEIVING (Utils/process-message.d.ts), so sending needs a hand-built proto.Message.PollUpdateMessage with HMAC-SHA256 vote encryption keyed by the poll creation's messageSecret",
+  },
+  sendAlbumMessage: {
+    wwjs: { status: 'not-available', rootCause: 'library-limitation' },
+    baileys: { status: 'supported' },
+    evidence:
+      'wwjs 1.34.8 builds no album header or media association (0 hits for albumMessage in src/ and index.d.ts); baileys sendMessage({ album: { expectedImageCount, expectedVideoCount } }) sends the header, and a photo sent with albumParentKey (Types/Message.d.ts) gets a MEDIA_ALBUM messageAssociation to it (Utils/messages.js)',
   },
   clickButton: {
     wwjs: { status: 'not-available', rootCause: 'library-limitation' },

@@ -4,7 +4,6 @@ import {
   IsEnum,
   IsArray,
   ArrayMaxSize,
-  ArrayUnique,
   IsDateString,
   MinLength,
   Validate,
@@ -17,6 +16,7 @@ import { API_KEY_CAPABILITIES, ApiKeyCapability } from '../api-key-permissions';
 import { IsIpOrCidrConstraint } from './is-ip-or-cidr.validator';
 import { IsSessionIdConstraint } from './is-session-id.validator';
 import { IsChatIdConstraint } from './is-chat-id.validator';
+import { ArrayUnique } from './array-unique.validator';
 
 /**
  * The most chats one key may be restricted to. A chat-restricted WebSocket holds a room per allowed id, two
@@ -25,6 +25,12 @@ import { IsChatIdConstraint } from './is-chat-id.validator';
  * later, so it does not set this bound.
  */
 export const ALLOWED_CHATS_MAX = 2000;
+
+/** The most IP entries one key may hold. */
+export const ALLOWED_IPS_MAX = 2000;
+
+/** The most sessions one key may be restricted to. */
+export const ALLOWED_SESSIONS_MAX = 2000;
 
 export class CreateApiKeyDto {
   @ApiProperty({
@@ -51,10 +57,12 @@ export class CreateApiKeyDto {
   @ApiPropertyOptional({
     description: 'Allowed IP addresses (whitelist)',
     example: ['192.168.1.1', '10.0.0.0/8'],
+    maxItems: ALLOWED_IPS_MAX,
   })
   @IsOptional()
   @ToStrictArray()
   @IsArray()
+  @ArrayMaxSize(ALLOWED_IPS_MAX)
   @IsString({ each: true })
   @Validate(IsIpOrCidrConstraint, { each: true })
   allowedIps?: string[];
@@ -65,10 +73,12 @@ export class CreateApiKeyDto {
       'exact equality against the id in the request path, so a name never matches and would silently ' +
       'scope the key to nothing. Omit or leave empty to let the key reach every session.',
     example: ['0a941dac-a965-45e7-b318-74ae8be134f0', '8f3c2b1a-9d4e-4c7a-8b2f-1e6d5a4c3b2a'],
+    maxItems: ALLOWED_SESSIONS_MAX,
   })
   @IsOptional()
   @ToStrictArray()
   @IsArray()
+  @ArrayMaxSize(ALLOWED_SESSIONS_MAX)
   @IsString({ each: true })
   @ArrayUnique()
   @Validate(IsSessionIdConstraint, { each: true })
@@ -236,18 +246,20 @@ export class UpdateApiKeyDto {
   @IsEnum(ApiKeyRole)
   role?: ApiKeyRole;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ maxItems: ALLOWED_IPS_MAX })
   @IsOptional()
   @ToStrictArray()
   @IsArray()
+  @ArrayMaxSize(ALLOWED_IPS_MAX)
   @IsString({ each: true })
   @Validate(IsIpOrCidrConstraint, { each: true })
   allowedIps?: string[];
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ maxItems: ALLOWED_SESSIONS_MAX })
   @IsOptional()
   @ToStrictArray()
   @IsArray()
+  @ArrayMaxSize(ALLOWED_SESSIONS_MAX)
   @IsString({ each: true })
   @ArrayUnique()
   @Validate(IsSessionIdConstraint, { each: true })

@@ -9,6 +9,11 @@ import { ServiceUnavailableException, StreamableFile } from '@nestjs/common';
 import type { Response } from 'express';
 import { createLogger, LoggerService } from '../services/logger.service';
 import { positiveIntFromEnv } from '../utils/env-int';
+import { isSafeObjectStorageKey } from '../utils/path-safety';
+import { isReservedFallbackMarkerKey, isReservedTempFileKey } from './storage-local-files';
+
+/** Prefix for temporary tar-import staging directories under os.tmpdir(). */
+export const IMPORT_TMP_DIR_PREFIX = 'owa-tar-imp-';
 
 /** Per-entry buffer cap for an import (200 MiB — 4× the inbound media cap). Bounds a decompression bomb. */
 export const DEFAULT_IMPORT_MAX_BYTES = 200 * 1024 * 1024;
@@ -328,7 +333,16 @@ export async function importFromStream(
   let activeWriteStream: fs.WriteStream | null = null;
   let activeWriteClose: Promise<void> | null = null;
   let activeUpload: Promise<unknown> | null = null;
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'owa-tar-imp-'));
+  let tmpDir: string;
+  try {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), IMPORT_TMP_DIR_PREFIX));
+  } catch (error) {
+    // Nothing reads the archive yet, so close it here, as `fail` does once the import runs. A file still opening reports
+    // a failed open after the close, and an 'error' event nothing listens for would end the process.
+    inputStream.on('error', () => undefined);
+    inputStream.destroy();
+    throw error;
+  }
   const cleanupTmpDir = (): Promise<void> => {
     const pending: Promise<unknown>[] = [];
     if (activeWriteStream) {
@@ -380,6 +394,38 @@ export async function importFromStream(
       fail(err);
     });
 
+    const drainSkippedEntry = (stream: Readable, label: string, onEnd: () => void): void => {
+      let skippedBytes = 0;
+      let skipAborted = false;
+      stream.on('data', (chunk: Buffer) => {
+        if (skipAborted || settled) return;
+        skippedBytes += chunk.length;
+        totalBytes += chunk.length;
+        if (skippedBytes > maxEntryBytes) {
+          skipAborted = true;
+          stream.resume();
+          fail(
+            new Error(
+              `Import aborted: entry "${label}" exceeds the ${maxEntryBytes}-byte per-entry cap (STORAGE_IMPORT_MAX_BYTES)`,
+            ),
+          );
+        } else if (totalBytes > maxTotalBytes) {
+          skipAborted = true;
+          stream.resume();
+          fail(
+            new Error(
+              `Import aborted: archive exceeds the ${maxTotalBytes}-byte total cap (STORAGE_IMPORT_MAX_TOTAL_BYTES)`,
+            ),
+          );
+        }
+      });
+      stream.on('end', () => {
+        if (skipAborted || settled) return;
+        onEnd();
+      });
+      stream.resume();
+    };
+
     extract.on('entry', (header, stream, next) => {
       // Ignore late entry stream errors if extraction is aborted mid-entry.
       stream.on('error', () => undefined);
@@ -393,16 +439,43 @@ export async function importFromStream(
         return;
       }
       // Only regular files are media. A directory or link entry carries no content, and writing it
-      // through putFile would store an empty file over any existing object with that key.
-      if (header.type !== 'file' && header.type !== 'contiguous-file') {
-        logger.debug(`Skipped ${header.type ?? 'unknown'} entry: ${header.name}`);
-        stream.on('end', () => next());
+      // through putFile would store an empty file over any existing object with that key. In
+      // tar-stream, a directory header with a non-zero declared size yields a Source stream that
+      // never emits 'end', so handle directory entries explicitly before draining other non-regular
+      // entries through the byte caps.
+      if (header.type === 'directory') {
+        const declaredSize = header.size ?? 0;
         stream.resume();
+        if (declaredSize > 0) {
+          fail(
+            new Error(`Invalid tar archive: directory entry "${header.name}" declares non-zero size (${declaredSize})`),
+          );
+          return;
+        }
+        logger.debug(`Skipped directory entry: ${header.name}`);
+        next();
+        return;
+      }
+      if (header.type !== 'file' && header.type !== 'contiguous-file') {
+        drainSkippedEntry(stream, header.name, () => {
+          logger.debug(`Skipped ${header.type ?? 'unknown'} entry: ${header.name}`);
+          next();
+        });
         return;
       }
       // An archive packed with `tar -C dir .` names every entry `./…`; the export's keys have no such
       // segment, and on S3 it would become part of the object key.
       const key = header.name.replace(/^(?:\.\/)+/, '');
+      // Reject unsafe keys before creating a temp spill file so malicious entries cannot consume /tmp,
+      // while still draining and accounting their bytes against per-entry and total import caps.
+      if (!isSafeObjectStorageKey(key) || isReservedFallbackMarkerKey(key) || isReservedTempFileKey(key)) {
+        drainSkippedEntry(stream, key, () => {
+          failedCount++;
+          logger.error(`Failed to import file: ${key}`, `Error: Refusing to store an unsafe storage key: ${key}`);
+          next();
+        });
+        return;
+      }
 
       const tmpEntryPath = path.join(tmpDir, `entry-${++tmpEntrySeq}`);
       const ws = fs.createWriteStream(tmpEntryPath);
@@ -467,6 +540,9 @@ export async function importFromStream(
           const upload = options?.putStream
             ? (() => {
                 const rs = fs.createReadStream(tmpEntryPath);
+                // The upload reports its own failures. One that refuses the entry before reading leaves this open
+                // racing the delete below, and with no listener its ENOENT would end the process.
+                rs.on('error', () => undefined);
                 return options.putStream(key, rs, entryBytes).finally(() => rs.destroy());
               })()
             : fs.promises.readFile(tmpEntryPath).then(data => putFile(key, data));
@@ -508,4 +584,40 @@ export async function importFromStream(
 
     inputStream.pipe(gunzip).pipe(extract);
   });
+}
+
+/**
+ * Remove orphaned `owa-tar-imp-*` staging directories left under `tmpRoot` after an abrupt process kill.
+ * Leaves recent directories intact so an active import is never disturbed.
+ */
+export async function sweepStaleImportTempDirs(
+  tmpRoot = os.tmpdir(),
+  maxAgeMs = 24 * 60 * 60 * 1000,
+  logger?: LoggerService,
+): Promise<number> {
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(tmpRoot, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  const cutoff = Date.now() - maxAgeMs;
+  let removed = 0;
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !entry.name.startsWith(IMPORT_TMP_DIR_PREFIX)) continue;
+    const target = path.join(tmpRoot, entry.name);
+    try {
+      const stat = await fs.promises.lstat(target);
+      if (!stat.isDirectory() || stat.mtimeMs > cutoff) continue;
+      await fs.promises.rm(target, { recursive: true, force: true });
+      removed++;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | null | undefined)?.code === 'ENOENT') continue;
+      logger?.warn('Failed to sweep stale storage import temp directory', {
+        dir: entry.name,
+        error: String(error),
+      });
+    }
+  }
+  return removed;
 }

@@ -4,6 +4,7 @@ import {
   SANDBOX_MAX_QUEUED_HOOK_BYTES,
   SANDBOX_MAX_QUEUED_HOOKS,
   SANDBOX_PACED_HOOK_LANES,
+  computeSendArgsDigest,
   pacedHookLane,
 } from './plugin-worker-host';
 import {
@@ -18,6 +19,7 @@ import { WorkerHookRegistry } from './worker-hooks';
 import { WebhookRegistry } from './worker-webhooks';
 import { HookManager } from '../../hooks/hook-manager.service';
 import { HookEvent } from '../../hooks/hook.interfaces';
+import type { SearchResults } from '../../../modules/search/search.types';
 import { leastCpuMsAsync } from '../../../../test/helpers/cpu-time';
 
 /** In-memory channel double: records what the host posts, lets the test push worker replies back. */
@@ -3839,6 +3841,8 @@ describe('capability cancellation, unsettled zombie cap, idle liveness, and orig
 
       it('is the dispatch timeout, for the plugin and the delivery, when the call timer runs first', async () => {
         jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+        let monoNow = performance.now();
+        const perfSpy = jest.spyOn(performance, 'now').mockImplementation(() => monoNow);
         try {
           const ch = new FakeChannel();
           const onTimeout = jest.fn();
@@ -3846,9 +3850,9 @@ describe('capability cancellation, unsettled zombie cap, idle liveness, and orig
           const pending = webhook(host, onTimeout);
           const sent = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
 
-          // The wall clock runs ahead of the timers (a clock step; by a millisecond, rounding), so the timer the
-          // call gets for the dispatch's remaining budget comes due before the dispatch timer.
-          jest.setSystemTime(Date.now() + 2000);
+          // Monotonic elapsed time runs ahead of the dispatch timer (timer granularity or event-loop delay),
+          // so the timer the call gets for the dispatch's remaining budget comes due before the dispatch timer.
+          monoNow += 2000;
           ch.reply({
             kind: 'cap',
             id: 1,
@@ -3857,6 +3861,7 @@ describe('capability cancellation, unsettled zombie cap, idle liveness, and orig
             dispatchId: sent.dispatchId,
           });
           await microFlush();
+          monoNow += 3000;
           jest.advanceTimersByTime(3000);
           await microFlush();
           // The handler rethrows what the call it awaited rejected with, and so fails the delivery.
@@ -3871,11 +3876,13 @@ describe('capability cancellation, unsettled zombie cap, idle liveness, and orig
           expect(onTimeout).toHaveBeenCalledTimes(1);
 
           // The dispatch timer, when it comes due, finds the dispatch already ended.
+          monoNow += 2000;
           jest.advanceTimersByTime(2000);
           await microFlush();
           expect(onTimeout).toHaveBeenCalledTimes(1);
           expect(capResults(ch)).toHaveLength(1);
         } finally {
+          perfSpy.mockRestore();
           jest.useRealTimers();
         }
       });
@@ -4128,6 +4135,273 @@ describe('capability cancellation, unsettled zombie cap, idle liveness, and orig
       ch.reply({ kind: 'webhook-result', id: w2.id, status: 200 });
       await expect(d2).resolves.toMatchObject({ ok: true, status: 200 });
     });
+
+    it('matches parallel sends by payload hash even when retry delivery reorders them', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockImplementation((_verb: string, args: unknown[]) => {
+        const text = (args[0] as { text?: string })?.text;
+        return Promise.resolve({ messageId: `wamid-${text}` });
+      });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const opts = {
+        instanceId: 'inst-1',
+        route: 'chatwoot',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'del-parallel-order',
+        sessionId: 'sess-1',
+        timeoutMs: 5000,
+      };
+
+      // Attempt 1 sends alpha then beta, then fails the webhook so BullMQ retries.
+      const attempt1 = host.dispatchWebhook(opts);
+      const w1 = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+      ch.reply({
+        kind: 'cap',
+        id: 1,
+        verb: 'conversation.send',
+        args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'alpha' }],
+        dispatchId: w1.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 2,
+        verb: 'conversation.send',
+        args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'beta' }],
+        dispatchId: w1.dispatchId,
+      });
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(2);
+      ch.reply({ kind: 'webhook-result', id: w1.id, status: 500, error: 'transient' });
+      await expect(attempt1).resolves.toMatchObject({ ok: false, status: 500 });
+
+      // Attempt 2 sends beta before alpha: each must resolve to its own prior outcome without re-sending.
+      const attempt2 = host.dispatchWebhook(opts);
+      const w2 = ch.sent.filter((m): m is Extract<HostToWorkerMessage, { kind: 'webhook' }> => m.kind === 'webhook')[1];
+      ch.reply({
+        kind: 'cap',
+        id: 3,
+        verb: 'conversation.send',
+        args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'beta' }],
+        dispatchId: w2.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 4,
+        verb: 'conversation.send',
+        args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'alpha' }],
+        dispatchId: w2.dispatchId,
+      });
+      // A second identical alpha within the same attempt gets ordinal #1 and sends fresh.
+      ch.reply({
+        kind: 'cap',
+        id: 5,
+        verb: 'conversation.send',
+        args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'alpha' }],
+        dispatchId: w2.dispatchId,
+      });
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(3);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 3)).toMatchObject({
+        ok: true,
+        result: { messageId: 'wamid-beta' },
+      });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 4)).toMatchObject({
+        ok: true,
+        result: { messageId: 'wamid-alpha' },
+      });
+      ch.reply({ kind: 'webhook-result', id: w2.id, status: 200 });
+      await expect(attempt2).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+
+    it('deduplicates outbound send caps across retries when plain object keys are reordered while preserving special types and handling cycles', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ messageId: 'wamid-reordered' });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const opts = {
+        instanceId: 'inst-1',
+        route: 'chatwoot',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'del-key-order',
+        sessionId: 'sess-1',
+        timeoutMs: 5000,
+      };
+
+      const sentAt = new Date('2026-01-01T00:00:00.000Z');
+      const payload1 = {
+        sessionId: 'sess-1',
+        chatId: '123@c.us',
+        type: 'text',
+        text: 'hello',
+        meta: { b: 2, a: 1, stamp: sentAt, bytes: Buffer.from([1, 2, 3]), seq: 42n },
+      };
+      const payload2 = {
+        meta: { seq: 42n, bytes: Buffer.from([1, 2, 3]), stamp: new Date(sentAt.getTime()), a: 1, b: 2 },
+        text: 'hello',
+        type: 'text',
+        chatId: '123@c.us',
+        sessionId: 'sess-1',
+      };
+
+      const attempt1 = host.dispatchWebhook(opts);
+      const w1 = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+      ch.reply({ kind: 'cap', id: 1, verb: 'conversation.send', args: [payload1], dispatchId: w1.dispatchId });
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(1);
+      ch.reply({ kind: 'webhook-result', id: w1.id, status: 500, error: 'transient' });
+      await expect(attempt1).resolves.toMatchObject({ ok: false, status: 500 });
+
+      const attempt2 = host.dispatchWebhook(opts);
+      const w2 = ch.sent.filter((m): m is Extract<HostToWorkerMessage, { kind: 'webhook' }> => m.kind === 'webhook')[1];
+      ch.reply({ kind: 'cap', id: 2, verb: 'conversation.send', args: [payload2], dispatchId: w2.dispatchId });
+      // Also verify cyclic payloads do not crash digest normalization.
+      const cyclic: Record<string, unknown> = { sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'cycle' };
+      cyclic.self = cyclic;
+      ch.reply({ kind: 'cap', id: 3, verb: 'conversation.send', args: [cyclic], dispatchId: w2.dispatchId });
+      await flush();
+
+      expect(dispatcher).toHaveBeenCalledTimes(2);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 2)).toMatchObject({
+        ok: true,
+        result: { messageId: 'wamid-reordered' },
+      });
+      ch.reply({ kind: 'webhook-result', id: w2.id, status: 200 });
+      await expect(attempt2).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+  });
+
+  describe('postMessage error cleanup', () => {
+    it('clears pending entries and timers when postMessage throws across control calls', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+      try {
+        const ch = new FakeChannel();
+        const onUnresponsive = jest.fn();
+        ch.postMessage = () => {
+          throw new Error('port closed');
+        };
+        const host = new PluginWorkerHost(
+          ch,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          5000,
+          100,
+          onUnresponsive,
+        );
+
+        await expect(host.load('plugin.js', undefined, 500)).rejects.toThrow('port closed');
+        await expect(host.runLifecycle('onEnable', 500)).rejects.toThrow('port closed');
+        await expect(
+          host.dispatchSearch({ query: { q: 'hello', limit: 5, offset: 0 }, timeoutMs: 500 }),
+        ).resolves.toEqual({ ok: false, error: 'port closed' });
+        await expect(host.healthCheck(500)).resolves.toEqual({ healthy: false, message: 'port closed' });
+        expect(() => host.sendConfigChange({ a: 1 })).not.toThrow();
+
+        // Trigger probeLiveness path directly via internal hook and confirm no leaked timer fires.
+        (host as unknown as { probeLiveness: () => void }).probeLiveness();
+        jest.advanceTimersByTime(10_000);
+        expect(onUnresponsive).not.toHaveBeenCalled();
+
+        const internal = host as unknown as {
+          pending: Map<unknown, unknown>;
+          searchPending: Map<unknown, unknown>;
+          healthPending: Map<unknown, unknown>;
+          readyWaiters: unknown[];
+          probe: unknown;
+        };
+        expect(internal.pending.size).toBe(0);
+        expect(internal.searchPending.size).toBe(0);
+        expect(internal.healthPending.size).toBe(0);
+        expect(internal.readyWaiters).toHaveLength(0);
+        expect(internal.probe).toBeUndefined();
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('falls back to error cap-result when cap-result payload cannot be cloned by postMessage', async () => {
+      const ch = new FakeChannel();
+      const origPost = ch.postMessage.bind(ch);
+      ch.postMessage = (msg: HostToWorkerMessage) => {
+        if (msg.kind === 'cap-result' && msg.ok && typeof msg.result === 'function') {
+          throw new Error('result could not be cloned');
+        }
+        origPost(msg);
+      };
+      const dispatcher = jest.fn().mockResolvedValue(() => 'uncloneable');
+      new PluginWorkerHost(ch, dispatcher);
+
+      ch.reply({ kind: 'cap', id: 42, verb: 'storage.get', args: ['k'] });
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 42)).toEqual({
+        kind: 'cap-result',
+        id: 42,
+        ok: false,
+        error: 'result could not be cloned',
+      });
+    });
+
+    it('swallows postMessage errors on early-return cap rejections with zero unhandled rejection', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const ch = new FakeChannel();
+        ch.postMessage = () => {
+          throw new Error('port closed');
+        };
+        const hostNoDispatcher = new PluginWorkerHost(ch, undefined, undefined, undefined, undefined, undefined, 1);
+
+        // Non-string verb early return
+        ch.reply({ kind: 'cap', id: 1, verb: 123 as unknown as string, args: [] });
+        // Missing capDispatcher early return
+        ch.reply({ kind: 'cap', id: 2, verb: 'storage.get', args: ['k'] });
+
+        const ch2 = new FakeChannel();
+        ch2.postMessage = () => {
+          throw new Error('port closed');
+        };
+        const hanging = jest.fn(() => new Promise(() => undefined));
+        const hostLimited = new PluginWorkerHost(ch2, hanging, undefined, undefined, undefined, undefined, 1);
+        // Occupy the single in-flight cap slot so the next call hits maxInFlightCaps early return.
+        ch2.reply({ kind: 'cap', id: 10, verb: 'storage.get', args: ['k'] });
+        ch2.reply({ kind: 'cap', id: 11, verb: 'storage.get', args: ['k'] });
+        // Unknown dispatchId early return (after freeing or on a separate host without limit)
+        const ch3 = new FakeChannel();
+        ch3.postMessage = () => {
+          throw new Error('port closed');
+        };
+        const hostCtx = new PluginWorkerHost(ch3, jest.fn().mockResolvedValue(null));
+        ch3.reply({ kind: 'cap', id: 20, verb: 'storage.get', args: ['k'], dispatchId: 'expired-id' });
+        ch3.reply({ kind: 'cap', id: 21, verb: 'net.fetch', args: ['https://a.example'], netScopeId: 'forged' });
+
+        await new Promise(resolve => setImmediate(resolve));
+        await new Promise(resolve => setImmediate(resolve));
+        expect(unhandled).toEqual([]);
+        await hostNoDispatcher.terminate();
+        await hostLimited.terminate();
+        await hostCtx.terminate();
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    });
   });
 
   describe('floated hook netScopeId and pre-result dispatchId clearing', () => {
@@ -4243,6 +4517,1535 @@ describe('capability cancellation, unsettled zombie cap, idle liveness, and orig
       expect(whCap).toBeDefined();
       expect(whCap.dispatchId).toBeUndefined();
       expect(whCap.netScopeId).toBeUndefined();
+    });
+
+    it('preserves own __proto__ properties in send dedup digests instead of hashing them as empty objects', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValueOnce({ id: 'm-1' }).mockResolvedValueOnce({ id: 'm-2' });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const reqBase = {
+        instanceId: 'inst-1',
+        route: 'events',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'd-proto',
+        sessionId: 'sess-1',
+        timeoutMs: 5000,
+      };
+
+      const d1 = host.dispatchWebhook(reqBase);
+      const m1 = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+      ch.reply({
+        kind: 'cap',
+        id: 1,
+        verb: 'messages.sendText',
+        args: ['sess-1', 'c@c.us', JSON.parse('{"__proto__":{"a":1}}')],
+        dispatchId: m1.dispatchId,
+      });
+      await flush();
+      ch.reply({ kind: 'webhook-result', id: m1.id, status: 200 });
+      await d1;
+
+      const d2 = host.dispatchWebhook(reqBase);
+      const webhooks = ch.sent.filter(
+        (m): m is Extract<HostToWorkerMessage, { kind: 'webhook' }> => m.kind === 'webhook',
+      );
+      const m2 = webhooks[1];
+      ch.reply({
+        kind: 'cap',
+        id: 2,
+        verb: 'messages.sendText',
+        args: ['sess-1', 'c@c.us', {}],
+        dispatchId: m2.dispatchId,
+      });
+      await flush();
+      ch.reply({ kind: 'webhook-result', id: m2.id, status: 200 });
+      await d2;
+
+      // Distinct payloads (own __proto__ vs empty object) must not collide in webhook send deduplication.
+      expect(dispatcher).toHaveBeenCalledTimes(2);
+    });
+
+    it('coalesces duplicate webhook sends while an earlier attempt is still in flight even past the dedup TTL', async () => {
+      const ch = new FakeChannel();
+      let resolveFirst!: (val: unknown) => void;
+      const dispatcher = jest.fn(
+        () =>
+          new Promise(resolve => {
+            resolveFirst = resolve;
+          }),
+      );
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      let fakeNow = 1_700_000_000_000;
+      const nowSpy = jest.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+      try {
+        const d1 = host.dispatchWebhook({
+          instanceId: 'inst-1',
+          route: 'chatwoot',
+          method: 'POST',
+          headers: {},
+          query: {},
+          body: '{}',
+          rawBody: '{}',
+          verified: true,
+          deliveryId: 'del-slow-ttl',
+          sessionId: 'sess-1',
+          timeoutMs: 30_000,
+        });
+        const w1 = ch.sent.filter(
+          (m): m is Extract<HostToWorkerMessage, { kind: 'webhook' }> => m.kind === 'webhook',
+        )[0];
+
+        ch.reply({
+          kind: 'cap',
+          id: 1,
+          verb: 'conversation.send',
+          args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'slow', idempotencyKey: 'slow-k' }],
+          dispatchId: w1.dispatchId,
+        });
+        await flush();
+        expect(dispatcher).toHaveBeenCalledTimes(1);
+
+        // Advance wall clock past the 15-minute dedup TTL while the first send is still pending.
+        // A wall-clock jump must not eat into the monotonic dispatch deadline even under a 50ms delay.
+        fakeNow += 16 * 60 * 1000;
+
+        // A real retry dispatch with the same deliveryId arrives after the wall-clock TTL elapsed
+        // while w1's original send is still in flight; both w2 and w1 must coalesce onto the same send.
+        const d2 = host.dispatchWebhook({
+          instanceId: 'inst-1',
+          route: 'chatwoot',
+          method: 'POST',
+          headers: {},
+          query: {},
+          body: '{}',
+          rawBody: '{}',
+          verified: true,
+          deliveryId: 'del-slow-ttl',
+          sessionId: 'sess-1',
+          timeoutMs: 30_000,
+        });
+        const w2 = ch.sent.filter(
+          (m): m is Extract<HostToWorkerMessage, { kind: 'webhook' }> => m.kind === 'webhook',
+        )[1];
+        expect(w2.dispatchId).not.toBe(w1.dispatchId);
+
+        ch.reply({
+          kind: 'cap',
+          id: 2,
+          verb: 'conversation.send',
+          args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'slow', idempotencyKey: 'slow-k' }],
+          dispatchId: w2.dispatchId,
+        });
+        ch.reply({
+          kind: 'cap',
+          id: 3,
+          verb: 'conversation.send',
+          args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'slow', idempotencyKey: 'slow-k' }],
+          dispatchId: w1.dispatchId,
+        });
+        await new Promise(resolve => setTimeout(resolve, 50));
+        await flush();
+        expect(dispatcher).toHaveBeenCalledTimes(1);
+
+        resolveFirst({ messageId: 'wamid-slow-once' });
+        await flush();
+
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 1)).toMatchObject({
+          ok: true,
+          result: { messageId: 'wamid-slow-once' },
+        });
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 2)).toMatchObject({
+          ok: true,
+          result: { messageId: 'wamid-slow-once' },
+        });
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 3)).toMatchObject({
+          ok: true,
+          result: { messageId: 'wamid-slow-once' },
+        });
+
+        ch.reply({ kind: 'webhook-result', id: w1.id, status: 200 });
+        ch.reply({ kind: 'webhook-result', id: w2.id, status: 200 });
+        await expect(d1).resolves.toMatchObject({ ok: true, status: 200 });
+        await expect(d2).resolves.toMatchObject({ ok: true, status: 200 });
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('coalesces concurrent waiters onto a single fresh retry after an in-flight send rejects without fan-out', async () => {
+      const ch = new FakeChannel();
+      const pending: Array<{ resolve: (v: unknown) => void; reject: (e: Error) => void }> = [];
+      const dispatcher = jest.fn(
+        () =>
+          new Promise((resolve, reject) => {
+            pending.push({ resolve, reject });
+          }),
+      );
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const d1 = host.dispatchWebhook({
+        instanceId: 'inst-1',
+        route: 'chatwoot',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'del-fanout',
+        sessionId: 'sess-1',
+        timeoutMs: 10_000,
+      });
+      const w1 = ch.sent.filter((m): m is Extract<HostToWorkerMessage, { kind: 'webhook' }> => m.kind === 'webhook')[0];
+
+      // Launch Attempt 0 plus 3 concurrent waiters sharing the same idempotencyKey.
+      for (const id of [1, 2, 3, 4]) {
+        ch.reply({
+          kind: 'cap',
+          id,
+          verb: 'conversation.send',
+          args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'hi', idempotencyKey: 'shared-k' }],
+          dispatchId: w1.dispatchId,
+        });
+      }
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(1);
+
+      // Attempt 0 fails: Waiter 1 must start ONE shared retry and Waiters 2 & 3 must coalesce onto it.
+      pending[0].reject(new Error('transient-0'));
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(2);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 1)).toMatchObject({
+        ok: false,
+        error: 'transient-0',
+      });
+
+      pending[1].resolve({ messageId: 'wamid-retry-once' });
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(2);
+      for (const id of [2, 3, 4]) {
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === id)).toMatchObject({
+          ok: true,
+          result: { messageId: 'wamid-retry-once' },
+        });
+      }
+
+      // If the shared retry ALSO fails, waiters must all reject instead of cascading into 3 serial retries.
+      for (const id of [10, 11, 12, 13]) {
+        ch.reply({
+          kind: 'cap',
+          id,
+          verb: 'conversation.send',
+          args: [{ sessionId: 'sess-1', chatId: '123@c.us', type: 'text', text: 'hi', idempotencyKey: 'shared-fail' }],
+          dispatchId: w1.dispatchId,
+        });
+      }
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(3);
+
+      pending[2].reject(new Error('fail-0'));
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(4);
+
+      pending[3].reject(new Error('fail-1'));
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(4);
+      for (const id of [11, 12, 13]) {
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === id)).toMatchObject({
+          ok: false,
+          error: 'fail-1',
+        });
+      }
+
+      ch.reply({ kind: 'webhook-result', id: w1.id, status: 200 });
+      await expect(d1).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+  });
+
+  describe('bounded host-side storage capability queue', () => {
+    it('queues storage.* calls up to maxInFlightCaps * 2, drains FIFO, and rejects calls past the ceiling', async () => {
+      const ch = new FakeChannel();
+      const order: string[] = [];
+      const resolvers: Array<(v: unknown) => void> = [];
+      const dispatcher = jest.fn((verb: string, args: unknown[]) => {
+        order.push(`${verb}:${String(args[0])}`);
+        return new Promise(resolve => {
+          resolvers.push(resolve);
+        });
+      });
+      // maxInFlightCaps = 2 => total admitted ceiling (active + queued) = 4.
+      new PluginWorkerHost(ch, dispatcher, undefined, undefined, undefined, undefined, 2);
+
+      ch.reply({ kind: 'cap', id: 1, verb: 'storage.set', args: ['k1', 1] });
+      ch.reply({ kind: 'cap', id: 2, verb: 'storage.get', args: ['k2'] });
+      ch.reply({ kind: 'cap', id: 3, verb: 'storage.delete', args: ['k3'] });
+      ch.reply({ kind: 'cap', id: 4, verb: 'storage.list', args: ['k4'] });
+      // 5th storage call exceeds maxInFlightCaps * 2 (4) and must reject immediately.
+      ch.reply({ kind: 'cap', id: 5, verb: 'storage.get', args: ['k5'] });
+      // Non-storage call while at maxInFlightCaps must still reject immediately at limit 2.
+      ch.reply({ kind: 'cap', id: 6, verb: 'messages.sendText', args: ['s', 'c', 'hi'] });
+      await flush();
+
+      expect(order).toEqual(['storage.set:k1', 'storage.get:k2']);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 5)).toMatchObject({
+        ok: false,
+        error: 'capability call rejected: too many concurrent capability calls (limit 2)',
+      });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 6)).toMatchObject({
+        ok: false,
+        error: 'capability call rejected: too many concurrent capability calls (limit 2)',
+      });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 3)).toBeUndefined();
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 4)).toBeUndefined();
+
+      // Completing call 1 drains queued call 3 (FIFO).
+      resolvers[0]('r1');
+      await flush();
+      expect(order).toEqual(['storage.set:k1', 'storage.get:k2', 'storage.delete:k3']);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 1)).toMatchObject({ ok: true, result: 'r1' });
+
+      // Completing call 2 drains queued call 4 (FIFO).
+      resolvers[1]('r2');
+      await flush();
+      expect(order).toEqual(['storage.set:k1', 'storage.get:k2', 'storage.delete:k3', 'storage.list:k4']);
+
+      resolvers[2]('r3');
+      resolvers[3]('r4');
+      await flush();
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 3)).toMatchObject({ ok: true, result: 'r3' });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 4)).toMatchObject({ ok: true, result: 'r4' });
+    });
+
+    it('rejects a queued-tier storage call with an invalid dispatchId immediately on arrival', async () => {
+      const ch = new FakeChannel();
+      const resolvers: Array<(v: unknown) => void> = [];
+      const dispatcher = jest.fn(() => new Promise(resolve => resolvers.push(resolve)));
+      new PluginWorkerHost(ch, dispatcher, undefined, undefined, undefined, undefined, 1);
+
+      ch.reply({ kind: 'cap', id: 1, verb: 'storage.get', args: ['k1'] });
+      ch.reply({ kind: 'cap', id: 2, verb: 'storage.get', args: ['k2'], dispatchId: 'unknown-dispatch' });
+      await flush();
+
+      expect(dispatcher).toHaveBeenCalledTimes(1);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 2)).toMatchObject({
+        ok: false,
+        error: 'capability call rejected: unknown or expired dispatch context',
+      });
+
+      resolvers[0]('r1');
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(1);
+    });
+
+    it('drops queued storage calls without dispatching or posting when terminated or on worker exit', async () => {
+      // Case 1: terminate()
+      const ch1 = new FakeChannel();
+      const resolvers1: Array<(v: unknown) => void> = [];
+      const dispatcher1 = jest.fn(() => new Promise(resolve => resolvers1.push(resolve)));
+      const host1 = new PluginWorkerHost(ch1, dispatcher1, undefined, undefined, undefined, undefined, 1);
+
+      ch1.reply({ kind: 'cap', id: 1, verb: 'storage.set', args: ['k1', 1] });
+      ch1.reply({ kind: 'cap', id: 2, verb: 'storage.set', args: ['k2', 2] });
+      await flush();
+      expect(dispatcher1).toHaveBeenCalledTimes(1);
+
+      const sentBeforeTerminate = ch1.sent.length;
+      await host1.terminate();
+      resolvers1[0]('late');
+      await flush();
+
+      expect(dispatcher1).toHaveBeenCalledTimes(1);
+      expect(ch1.sent.length).toBe(sentBeforeTerminate);
+
+      // Case 2: unexpected worker exit
+      const ch2 = new FakeChannel();
+      const resolvers2: Array<(v: unknown) => void> = [];
+      const dispatcher2 = jest.fn(() => new Promise(resolve => resolvers2.push(resolve)));
+      new PluginWorkerHost(ch2, dispatcher2, undefined, undefined, undefined, undefined, 1);
+
+      ch2.reply({ kind: 'cap', id: 1, verb: 'storage.set', args: ['k1', 1] });
+      ch2.reply({ kind: 'cap', id: 2, verb: 'storage.set', args: ['k2', 2] });
+      await flush();
+      expect(dispatcher2).toHaveBeenCalledTimes(1);
+
+      const sentBeforeExit = ch2.sent.length;
+      ch2.crash(1);
+      resolvers2[0]('late');
+      await flush();
+
+      expect(dispatcher2).toHaveBeenCalledTimes(1);
+      expect(ch2.sent.length).toBe(sentBeforeExit);
+    });
+
+    it('evicts queued storage.set calls when their owning webhook dispatch times out and never dispatches them', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+      try {
+        const ch = new FakeChannel();
+        const resolvers: Array<(v: unknown) => void> = [];
+        const dispatcher = jest.fn(() => new Promise(resolve => resolvers.push(resolve)));
+        const host = new PluginWorkerHost(ch, dispatcher, undefined, undefined, undefined, undefined, 1);
+
+        // Occupy the single active slot with an unrelated storage call.
+        ch.reply({ kind: 'cap', id: 1, verb: 'storage.get', args: ['blocker'] });
+        await flush();
+        expect(dispatcher).toHaveBeenCalledTimes(1);
+
+        // Start a webhook dispatch and queue a storage.set belonging to it behind the blocker.
+        const webhookPending = host.dispatchWebhook({
+          instanceId: 'inst-1',
+          route: 'events',
+          method: 'POST',
+          headers: {},
+          query: {},
+          body: '{}',
+          rawBody: '{}',
+          verified: true,
+          deliveryId: 'del-queued-timeout',
+          sessionId: 'sess-1',
+          timeoutMs: 500,
+        });
+        const webhookMsg = ch.last() as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+        ch.reply({
+          kind: 'cap',
+          id: 2,
+          verb: 'storage.set',
+          args: ['stale', { written: true }],
+          dispatchId: webhookMsg.dispatchId,
+        });
+        await flush();
+        expect(dispatcher).toHaveBeenCalledTimes(1);
+
+        // Webhook times out while call 2 is still queued: call 2 is evicted and answered with timeout.
+        jest.advanceTimersByTime(500);
+        await expect(webhookPending).resolves.toMatchObject({ ok: false, status: 504 });
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 2)).toMatchObject({
+          ok: false,
+          error: 'webhook dispatch timed out after 500ms',
+        });
+
+        // Freeing the blocker slot must never dispatch the stale webhook write.
+        resolvers[0]('unblocked');
+        await flush();
+        expect(dispatcher).toHaveBeenCalledTimes(1);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('skips and fails a queued webhook storage call whose deadline has elapsed during drain', async () => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+      let monoNow = performance.now();
+      const perfSpy = jest.spyOn(performance, 'now').mockImplementation(() => monoNow);
+      try {
+        const ch = new FakeChannel();
+        const resolvers: Array<(v: unknown) => void> = [];
+        const dispatcher = jest.fn(() => new Promise(resolve => resolvers.push(resolve)));
+        const host = new PluginWorkerHost(ch, dispatcher, undefined, undefined, undefined, undefined, 1);
+
+        ch.reply({ kind: 'cap', id: 1, verb: 'storage.get', args: ['blocker'] });
+        await flush();
+
+        const webhookPending = host.dispatchWebhook({
+          instanceId: 'inst-1',
+          route: 'events',
+          method: 'POST',
+          headers: {},
+          query: {},
+          body: '{}',
+          rawBody: '{}',
+          verified: true,
+          deliveryId: 'del-drain-deadline',
+          sessionId: 'sess-1',
+          timeoutMs: 500,
+        });
+        const webhookMsg = ch.last() as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+        ch.reply({
+          kind: 'cap',
+          id: 2,
+          verb: 'storage.set',
+          args: ['stale', { written: true }],
+          dispatchId: webhookMsg.dispatchId,
+        });
+        await flush();
+
+        // Advance monotonic clock past the webhook deadline before the timer callback fires, then free slot 1.
+        monoNow += 600;
+        resolvers[0]('unblocked');
+        await flush();
+
+        expect(dispatcher).toHaveBeenCalledTimes(1);
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 2)).toMatchObject({
+          ok: false,
+          error: expect.stringMatching(/webhook dispatch timed out/) as string,
+        });
+        await expect(webhookPending).resolves.toMatchObject({ ok: false, status: 504 });
+      } finally {
+        perfSpy.mockRestore();
+        jest.useRealTimers();
+      }
+    });
+
+    it('does not produce an unhandled rejection when postMessage throws on cap error reply or drain', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown): void => {
+        unhandled.push(reason);
+      };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const ch = new FakeChannel();
+        const dispatcher = jest.fn().mockRejectedValueOnce(new Error('storage failure'));
+        new PluginWorkerHost(ch, dispatcher, undefined, undefined, undefined, undefined, 1);
+
+        jest.spyOn(ch, 'postMessage').mockImplementation(() => {
+          throw new Error('channel closing');
+        });
+
+        ch.reply({ kind: 'cap', id: 1, verb: 'storage.set', args: ['k', 1] });
+        await flush();
+        await new Promise(resolve => setImmediate(resolve));
+
+        expect(dispatcher).toHaveBeenCalledTimes(1);
+        expect(unhandled).toEqual([]);
+
+        // Also cover drainQueuedStorageCaps() failing an expired queued webhook cap on a throwing channel.
+        jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] });
+        let monoNow = performance.now();
+        const perfSpy = jest.spyOn(performance, 'now').mockImplementation(() => monoNow);
+        try {
+          const ch2 = new FakeChannel();
+          const resolvers2: Array<(v: unknown) => void> = [];
+          const dispatcher2 = jest.fn(() => new Promise(resolve => resolvers2.push(resolve)));
+          const host2 = new PluginWorkerHost(ch2, dispatcher2, undefined, undefined, undefined, undefined, 1);
+
+          ch2.reply({ kind: 'cap', id: 10, verb: 'storage.get', args: ['blocker'] });
+          await flush();
+          const wh2 = host2.dispatchWebhook({
+            instanceId: 'inst-1',
+            route: 'events',
+            method: 'POST',
+            headers: {},
+            query: {},
+            body: '{}',
+            rawBody: '{}',
+            verified: true,
+            deliveryId: 'del-closing-channel',
+            sessionId: 'sess-1',
+            timeoutMs: 500,
+          });
+          const wh2Msg = ch2.last() as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+          ch2.reply({ kind: 'cap', id: 11, verb: 'storage.set', args: ['k2', 2], dispatchId: wh2Msg.dispatchId });
+          await flush();
+
+          jest.spyOn(ch2, 'postMessage').mockImplementation(() => {
+            throw new Error('channel closing');
+          });
+          monoNow += 600;
+          resolvers2[0]('unblocked');
+          await flush();
+          await expect(wh2).resolves.toMatchObject({ ok: false, status: 504 });
+          await new Promise(resolve => setImmediate(resolve));
+          expect(dispatcher2).toHaveBeenCalledTimes(1);
+          expect(unhandled).toEqual([]);
+        } finally {
+          perfSpy.mockRestore();
+          jest.useRealTimers();
+        }
+      } finally {
+        process.off('unhandledRejection', onUnhandled);
+      }
+    });
+  });
+
+  describe('structured-clone DAG and capability authorization guards', () => {
+    const flush = (): Promise<void> => new Promise(resolve => setImmediate(resolve));
+
+    const buildBinaryDag = (levels: number, leaf: unknown = { x: 'a' }): Record<string, unknown> => {
+      let node: unknown = leaf;
+      for (let i = 0; i < levels; i++) {
+        node = { a: node, b: node };
+      }
+      return node as Record<string, unknown>;
+    };
+
+    it('aborts webhook send dedup digesting on a 30-level binary DAG quickly without hanging', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ messageId: 'should-not-run' });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const pending = host.dispatchWebhook({
+        instanceId: 'inst-1',
+        route: 'events',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'del-dag-30',
+        sessionId: 'sess-1',
+        timeoutMs: 5000,
+      });
+      const whMsg = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+
+      const dag30 = buildBinaryDag(30);
+      const start = performance.now();
+      ch.reply({
+        kind: 'cap',
+        id: 1,
+        verb: 'conversation.send',
+        args: [dag30],
+        dispatchId: whMsg.dispatchId,
+      });
+      await flush();
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(dispatcher).not.toHaveBeenCalled();
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 1)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/capability arguments rejected|digest limit/i) as string,
+      });
+
+      ch.reply({ kind: 'webhook-result', id: whMsg.id, status: 200 });
+      await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+
+    it('aborts webhook send dedup digesting on a 20-level binary DAG via visited-node budget', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ messageId: 'should-not-run' });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const pending = host.dispatchWebhook({
+        instanceId: 'inst-1',
+        route: 'events',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'del-dag-20',
+        sessionId: 'sess-1',
+        timeoutMs: 5000,
+      });
+      const whMsg = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+
+      const dag20 = buildBinaryDag(20);
+      const start = performance.now();
+      ch.reply({
+        kind: 'cap',
+        id: 2,
+        verb: 'messages.sendText',
+        args: ['sess-1', '123@c.us', dag20],
+        dispatchId: whMsg.dispatchId,
+      });
+      await flush();
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(dispatcher).not.toHaveBeenCalled();
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 2)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/expanded node count|visited node count|expanded size/i) as string,
+      });
+
+      ch.reply({ kind: 'webhook-result', id: whMsg.id, status: 200 });
+      await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+
+    it('rejects unauthorized send capability calls before running webhook send dedup digesting', async () => {
+      const ch = new FakeChannel();
+      const baseDispatcher = jest.fn().mockResolvedValue({ messageId: 'should-not-run' });
+      const assertAuthorized = jest.fn((verb: string) => {
+        if (verb === 'messages.sendText' || verb === 'conversation.send') {
+          const perm = verb === 'conversation.send' ? 'conversation:send' : 'messages:send';
+          throw new Error(`Plugin demo is missing the '${perm}' permission required for this capability.`);
+        }
+      });
+      const dispatcher = Object.assign(baseDispatcher, { assertAuthorized });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const pending = host.dispatchWebhook({
+        instanceId: 'inst-1',
+        route: 'events',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'del-unauth-dag',
+        sessionId: 'sess-1',
+        timeoutMs: 5000,
+      });
+      const whMsg = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+
+      const poisonArg = Object.defineProperty({}, 'trap', {
+        enumerable: true,
+        get() {
+          throw new Error('normalizeForDigest should not inspect args for unauthorized verb');
+        },
+      });
+      const dag30 = buildBinaryDag(30, poisonArg);
+
+      ch.reply({
+        kind: 'cap',
+        id: 10,
+        verb: 'conversation.send',
+        args: [dag30],
+        dispatchId: whMsg.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 11,
+        verb: 'messages.sendText',
+        args: ['sess-1', '123@c.us', dag30],
+        dispatchId: whMsg.dispatchId,
+      });
+      await flush();
+
+      expect(assertAuthorized).toHaveBeenCalledTimes(2);
+      expect(baseDispatcher).not.toHaveBeenCalled();
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 10)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/missing the 'conversation:send' permission/) as string,
+      });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 11)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/missing the 'messages:send' permission/) as string,
+      });
+
+      ch.reply({ kind: 'webhook-result', id: whMsg.id, status: 200 });
+      await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+
+    it.each([
+      ['30-level DAG (depth/node ceiling)', 30],
+      ['20-level DAG (node/byte ceiling under depth limit)', 20],
+    ])('rejects a %s on hook-result quickly without adopting data', async (_label, levels) => {
+      const ch = new FakeChannel();
+      const host = new PluginWorkerHost(ch);
+
+      const pending = host.dispatchHook({
+        event: 'webhook:before',
+        data: { payload: { ok: true } },
+        sessionId: 'sess-1',
+        source: 'WebhookService',
+        timeoutMs: 5000,
+      });
+      const sent = ch.sent.find(m => m.kind === 'hook') as Extract<HostToWorkerMessage, { kind: 'hook' }>;
+
+      const dag = buildBinaryDag(levels);
+      const start = performance.now();
+      ch.reply({
+        kind: 'hook-result',
+        id: sent.id,
+        continue: true,
+        data: { payload: dag },
+      });
+      const result = await pending;
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(result.continue).toBe(true);
+      expect(result.data).toBeUndefined();
+      expect(result.error).toMatch(/hook-result payload rejected/i);
+    });
+
+    it.each([
+      ['30-level DAG (depth/node ceiling)', 30],
+      ['20-level DAG (node/byte ceiling under depth limit)', 20],
+    ])('rejects a %s on search-result quickly with ok:false', async (_label, levels) => {
+      const ch = new FakeChannel();
+      const host = new PluginWorkerHost(ch);
+
+      const pending = host.dispatchSearch({ query: { q: 'hello' }, timeoutMs: 5000 });
+      const sent = ch.sent.find(m => m.kind === 'search') as Extract<HostToWorkerMessage, { kind: 'search' }>;
+
+      const dag = buildBinaryDag(levels);
+      const start = performance.now();
+      ch.reply({
+        kind: 'search-result',
+        id: sent.id,
+        ok: true,
+        results: {
+          hits: [],
+          total: 0,
+          tookMs: 1,
+          provider: 'plugin:p',
+          extra: dag,
+        } as unknown as SearchResults,
+      });
+      const result = await pending;
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(result).toEqual({
+        ok: false,
+        error: expect.stringMatching(/search-result payload rejected/i) as string,
+      });
+    });
+
+    it('aborts webhook send dedup digesting at the tighter 10k node digest limit on a 14-level DAG', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ messageId: 'should-not-run' });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const pending = host.dispatchWebhook({
+        instanceId: 'inst-1',
+        route: 'events',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'del-dag-14',
+        sessionId: 'sess-1',
+        timeoutMs: 5000,
+      });
+      const whMsg = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+
+      // 14-level binary DAG has 32,767 nodes: under the 50k cap-arg bound, above the 10k digest bound.
+      const dag14 = buildBinaryDag(14, 'x');
+      const start = performance.now();
+      ch.reply({
+        kind: 'cap',
+        id: 21,
+        verb: 'conversation.send',
+        args: [dag14],
+        dispatchId: whMsg.dispatchId,
+      });
+      await flush();
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(dispatcher).not.toHaveBeenCalled();
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 21)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/digest limit.*visited node count/i) as string,
+      });
+
+      ch.reply({ kind: 'webhook-result', id: whMsg.id, status: 200 });
+      await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+
+    it('bounds non-enumerable Error.cause and boxed or primitive BigInt payloads during webhook send digesting', async () => {
+      const bigError = new Error('e', { cause: Buffer.alloc(2 * 1024 * 1024) });
+      const boxedBig = Object(1n << 8_000_000n) as unknown;
+      const singleBoxedOverLimit = Object(1n << 16_000_000n) as unknown;
+      const primitiveOverLimit = 1n << 16_000_000n;
+
+      // Direct digest budget enforcement against an explicit 1 MiB ceiling.
+      const directStart = performance.now();
+      for (const payload of [[bigError], [boxedBig, boxedBig], [singleBoxedOverLimit], [primitiveOverLimit]]) {
+        expect(() => computeSendArgsDigest(payload, 1024 * 1024)).toThrow(/digest limit.*expanded size/i);
+      }
+      expect(performance.now() - directStart).toBeLessThan(2000);
+
+      // End-to-end host enforcement against verb-aligned budgets (4 MiB for messages.sendText and BigInt ceiling).
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ messageId: 'ok' });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const pending = host.dispatchWebhook({
+        instanceId: 'inst-1',
+        route: 'events',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'del-error-bigint-digest',
+        sessionId: 'sess-1',
+        timeoutMs: 5000,
+      });
+      const whMsg = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+
+      const overTextError = new Error('e', { cause: Buffer.alloc(5 * 1024 * 1024) });
+      const boxed3MiB = Object(1n << 24_000_000n) as unknown;
+      const overBigIntBoxed = Object(1n << 36_000_000n) as unknown;
+      const overBigIntPrimitive = 1n << 36_000_000n;
+
+      const start = performance.now();
+      ch.reply({
+        kind: 'cap',
+        id: 30,
+        verb: 'messages.sendText',
+        args: [overTextError],
+        dispatchId: whMsg.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 31,
+        verb: 'messages.sendText',
+        args: [boxed3MiB, boxed3MiB],
+        dispatchId: whMsg.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 32,
+        verb: 'conversation.send',
+        args: [overBigIntBoxed],
+        dispatchId: whMsg.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 33,
+        verb: 'conversation.send',
+        args: [overBigIntPrimitive],
+        dispatchId: whMsg.dispatchId,
+      });
+      await flush();
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(dispatcher).not.toHaveBeenCalled();
+      for (const id of [30, 31, 32, 33]) {
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === id)).toMatchObject({
+          ok: false,
+          error: expect.stringMatching(/(?:capability arguments rejected|digest limit).*expanded size/i) as string,
+        });
+      }
+
+      // Cyclic Error.cause does not recurse infinitely and still allows dispatch.
+      const cyclicErr = new Error('loop');
+      (cyclicErr as { cause?: unknown }).cause = cyclicErr;
+      ch.reply({
+        kind: 'cap',
+        id: 34,
+        verb: 'conversation.send',
+        args: [cyclicErr],
+        dispatchId: whMsg.dispatchId,
+      });
+      await flush();
+      expect(dispatcher).toHaveBeenCalledTimes(1);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 34)).toMatchObject({ ok: true });
+
+      ch.reply({ kind: 'webhook-result', id: whMsg.id, status: 200 });
+      await expect(pending).resolves.toMatchObject({ ok: true, status: 200 });
+    });
+
+    it('streams digests for >1 MiB webhook-dispatched conversation.send and messages.sendText/reply payloads and deduplicates retries', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest
+        .fn()
+        .mockResolvedValueOnce({ messageId: 'wamid-media-big' })
+        .mockResolvedValueOnce({ messageId: 'wamid-text-big' })
+        .mockResolvedValueOnce({ messageId: 'wamid-reply-big' });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      const opts = {
+        instanceId: 'inst-1',
+        route: 'chatwoot',
+        method: 'POST',
+        headers: {},
+        query: {},
+        body: '{}',
+        rawBody: '{}',
+        verified: true,
+        deliveryId: 'del-large-send',
+        sessionId: 'sess-1',
+        timeoutMs: 5000,
+      };
+
+      const bigMediaBuf = Buffer.alloc(2.5 * 1024 * 1024, 0x42);
+      const bigMediaDataUri = `data:image/jpeg;base64,${'A'.repeat(2 * 1024 * 1024)}`;
+      const bigText = 'T'.repeat(1.5 * 1024 * 1024);
+
+      const attempt1 = host.dispatchWebhook(opts);
+      const w1 = ch.sent.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+      ch.reply({
+        kind: 'cap',
+        id: 40,
+        verb: 'conversation.send',
+        args: [
+          {
+            sessionId: 'sess-1',
+            chatId: '123@c.us',
+            type: 'image',
+            mediaUrl: bigMediaDataUri,
+            attachment: bigMediaBuf,
+          },
+        ],
+        dispatchId: w1.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 41,
+        verb: 'messages.sendText',
+        args: ['sess-1', '123@c.us', bigText],
+        dispatchId: w1.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 42,
+        verb: 'messages.reply',
+        args: ['sess-1', '123@c.us', 'orig-1', bigText],
+        dispatchId: w1.dispatchId,
+      });
+      await flush();
+
+      expect(dispatcher).toHaveBeenCalledTimes(3);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 40)).toMatchObject({
+        ok: true,
+        result: { messageId: 'wamid-media-big' },
+      });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 41)).toMatchObject({
+        ok: true,
+        result: { messageId: 'wamid-text-big' },
+      });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 42)).toMatchObject({
+        ok: true,
+        result: { messageId: 'wamid-reply-big' },
+      });
+      ch.reply({ kind: 'webhook-result', id: w1.id, status: 500, error: 'retry' });
+      await attempt1;
+
+      // Retry with reordered object keys and fresh copies of the >1 MiB buffers/strings must deduplicate.
+      const attempt2 = host.dispatchWebhook(opts);
+      const w2 = ch.sent.filter((m): m is Extract<HostToWorkerMessage, { kind: 'webhook' }> => m.kind === 'webhook')[1];
+      ch.reply({
+        kind: 'cap',
+        id: 43,
+        verb: 'conversation.send',
+        args: [
+          {
+            attachment: Buffer.alloc(2.5 * 1024 * 1024, 0x42),
+            mediaUrl: `data:image/jpeg;base64,${'A'.repeat(2 * 1024 * 1024)}`,
+            type: 'image',
+            chatId: '123@c.us',
+            sessionId: 'sess-1',
+          },
+        ],
+        dispatchId: w2.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 44,
+        verb: 'messages.sendText',
+        args: ['sess-1', '123@c.us', 'T'.repeat(1.5 * 1024 * 1024)],
+        dispatchId: w2.dispatchId,
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 45,
+        verb: 'messages.reply',
+        args: ['sess-1', '123@c.us', 'orig-1', 'T'.repeat(1.5 * 1024 * 1024)],
+        dispatchId: w2.dispatchId,
+      });
+      await flush();
+
+      expect(dispatcher).toHaveBeenCalledTimes(3);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 43)).toMatchObject({
+        ok: true,
+        result: { messageId: 'wamid-media-big' },
+      });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 44)).toMatchObject({
+        ok: true,
+        result: { messageId: 'wamid-text-big' },
+      });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 45)).toMatchObject({
+        ok: true,
+        result: { messageId: 'wamid-reply-big' },
+      });
+      ch.reply({ kind: 'webhook-result', id: w2.id, status: 200 });
+      await expect(attempt2).resolves.toMatchObject({ ok: true, status: 200 });
+
+      // Digest distinguishes Buffer vs Uint8Array and respects pool slices identically.
+      const pool = Buffer.alloc(16, 0xaa);
+      pool.set([1, 2, 3], 2);
+      pool.set([1, 2, 3], 10);
+      expect(computeSendArgsDigest([pool.subarray(2, 5)])).toBe(computeSendArgsDigest([pool.subarray(10, 13)]));
+      expect(computeSendArgsDigest([Buffer.from([1, 2, 3])])).not.toBe(
+        computeSendArgsDigest([new Uint8Array([1, 2, 3])]),
+      );
+    });
+
+    it('bounds non-index own keys on Arrays and backing ArrayBuffers of small TypedArray/DataView slices', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ ok: true });
+      const host = new PluginWorkerHost(ch, dispatcher);
+
+      // Array with a >4 MiB string attached as a non-index property (arr.length === 0).
+      const arrayWithLargeProp: unknown[] = [];
+      (arrayWithLargeProp as unknown as Record<string, unknown>).hidden = 'X'.repeat(5 * 1024 * 1024);
+
+      // Array with a 20-level binary DAG attached as a non-index property.
+      const arrayWithDagProp: unknown[] = [];
+      (arrayWithDagProp as unknown as Record<string, unknown>).bomb = buildBinaryDag(20);
+
+      // Array with a non-index numeric-looking key ("4294967295" is >= 2^32 - 1, not an array index).
+      const arrayWithLargeNumericProp: unknown[] = [];
+      (arrayWithLargeNumericProp as unknown as Record<string, unknown>)['4294967295'] = 'Y'.repeat(5 * 1024 * 1024);
+
+      // 1-byte Uint8Array and 1-byte DataView slicing a 64 MiB backing ArrayBuffer.
+      const hugeBacking = new ArrayBuffer(64 * 1024 * 1024);
+      const tinyUint8Slice = new Uint8Array(hugeBacking, 0, 1);
+      const tinyDataViewSlice = new DataView(hugeBacking, 0, 1);
+
+      // 1-byte view over a 64 MiB SharedArrayBuffer.
+      const hugeShared = new SharedArrayBuffer(64 * 1024 * 1024);
+      const tinySharedSlice = new Uint8Array(hugeShared, 0, 1);
+
+      const start = performance.now();
+      ch.reply({ kind: 'cap', id: 50, verb: 'messages.sendText', args: [arrayWithLargeProp] });
+      ch.reply({ kind: 'cap', id: 51, verb: 'messages.sendText', args: [arrayWithDagProp] });
+      ch.reply({ kind: 'cap', id: 52, verb: 'messages.sendText', args: [arrayWithLargeNumericProp] });
+      ch.reply({ kind: 'cap', id: 53, verb: 'messages.sendText', args: [tinyUint8Slice] });
+      ch.reply({ kind: 'cap', id: 54, verb: 'messages.sendText', args: [tinyDataViewSlice] });
+      ch.reply({ kind: 'cap', id: 55, verb: 'messages.sendText', args: [tinySharedSlice] });
+      await flush();
+      expect(performance.now() - start).toBeLessThan(2000);
+
+      expect(dispatcher).not.toHaveBeenCalled();
+      for (const id of [50, 51, 52, 53, 54, 55]) {
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === id)).toMatchObject({
+          ok: false,
+          error: expect.stringMatching(/capability arguments rejected/i) as string,
+        });
+      }
+
+      // Also enforce on hook-result payloads.
+      const hookPending = host.dispatchHook({
+        event: 'message:sending',
+        data: { body: 'hi' },
+        sessionId: 'sess-1',
+        source: 'MessageService',
+        timeoutMs: 5000,
+        failClosed: true,
+      });
+      const hookMsg = ch.last() as Extract<HostToWorkerMessage, { kind: 'hook' }>;
+      ch.reply({ kind: 'hook-result', id: hookMsg.id, continue: true, data: { view: tinyDataViewSlice } });
+      const hookRes = await hookPending;
+      expect(hookRes.data).toBeUndefined();
+      expect(hookRes.error).toMatch(/hook-result payload rejected/i);
+
+      // Many small views sharing one 8 KiB backing slab are NOT double-counted and still pass.
+      const sharedSlab = Buffer.allocUnsafe(8192);
+      const manySmallViews = Array.from({ length: 1000 }, (_, i) => sharedSlab.subarray(i % 4096, (i % 4096) + 4));
+      ch.reply({ kind: 'cap', id: 56, verb: 'messages.sendText', args: [manySmallViews] });
+      // Cyclic extra key on an Array does not infinite-loop.
+      const cyclicArr: unknown[] = [1];
+      (cyclicArr as unknown as Record<string, unknown>).self = cyclicArr;
+      ch.reply({ kind: 'cap', id: 57, verb: 'messages.sendText', args: [cyclicArr] });
+      await flush();
+
+      expect(dispatcher).toHaveBeenCalledTimes(2);
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 56)).toMatchObject({ ok: true });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 57)).toMatchObject({ ok: true });
+    });
+
+    it.each([false, true])(
+      'preserves unmodified >4 MiB base64 media hooks without copying data back (failClosed=%s)',
+      async failClosed => {
+        const ch = new FakeChannel();
+        const host = new PluginWorkerHost(ch);
+        const reg = new WorkerHookRegistry(msg => ch.reply(msg));
+        reg.register('message:received', () => ({ continue: true }));
+
+        const origPost = ch.postMessage.bind(ch);
+        ch.postMessage = message => {
+          origPost(message);
+          if (message.kind === 'hook') {
+            void reg.handleHook(message);
+          }
+        };
+
+        const mediaPayload = {
+          id: 'msg-media-1',
+          chatId: '628@c.us',
+          body: 'photo',
+          media: { mimetype: 'image/jpeg', data: 'B'.repeat(6 * 1024 * 1024) },
+        };
+        const result = await host.dispatchHook({
+          event: 'message:received',
+          data: mediaPayload,
+          sessionId: 'sess-1',
+          source: 'Engine',
+          timeoutMs: 5000,
+          failClosed,
+        });
+
+        expect(result).toEqual({ continue: true });
+        expect(result.error).toBeUndefined();
+      },
+    );
+
+    it.each([false, true])(
+      'accepts legitimately modified >4 MiB base64 media hook-results while still rejecting DAG bombs (failClosed=%s)',
+      async failClosed => {
+        const ch = new FakeChannel();
+        const host = new PluginWorkerHost(ch);
+        const mediaPayload = {
+          id: 'msg-media-2',
+          chatId: '628@c.us',
+          body: 'original caption',
+          media: { mimetype: 'image/jpeg', data: 'C'.repeat(6 * 1024 * 1024) },
+        };
+
+        const modifiedPending = host.dispatchHook({
+          event: 'message:sending',
+          data: mediaPayload,
+          sessionId: 'sess-1',
+          source: 'MessageService',
+          timeoutMs: 5000,
+          failClosed,
+        });
+        const sentModified = ch.last() as Extract<HostToWorkerMessage, { kind: 'hook' }>;
+        const rewritten = { ...mediaPayload, body: 'redacted caption' };
+        ch.reply({ kind: 'hook-result', id: sentModified.id, continue: true, data: rewritten });
+        const modifiedRes = await modifiedPending;
+        expect(modifiedRes.error).toBeUndefined();
+        expect(modifiedRes.continue).toBe(true);
+        expect((modifiedRes.data as { body: string }).body).toBe('redacted caption');
+
+        // A 20-level DAG bomb returned on the same >4 MiB hook is still rejected immediately by maxNodes.
+        const dagPending = host.dispatchHook({
+          event: 'message:sending',
+          data: mediaPayload,
+          sessionId: 'sess-1',
+          source: 'MessageService',
+          timeoutMs: 5000,
+          failClosed,
+        });
+        const sentDag = ch.last() as Extract<HostToWorkerMessage, { kind: 'hook' }>;
+        const start = performance.now();
+        ch.reply({ kind: 'hook-result', id: sentDag.id, continue: true, data: buildBinaryDag(20) });
+        const dagRes = await dagPending;
+        expect(performance.now() - start).toBeLessThan(2000);
+        expect(dagRes.data).toBeUndefined();
+        expect(dagRes.error).toMatch(/hook-result payload rejected/i);
+      },
+    );
+
+    it('rejects structured-clone DAG bombs on cap IPC requests across net.fetch, conversation.send, storage.list, and storage.set', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ ok: true });
+      new PluginWorkerHost(ch, dispatcher);
+
+      const buildArrayDag = (levels: number): unknown[] => {
+        let node: unknown[] = ['x'];
+        for (let i = 0; i < levels; i++) node = [node, node];
+        return node;
+      };
+      const undefinedObj: Record<string, unknown> = {};
+      for (let i = 0; i < 1000; i++) undefinedObj[`k${i}`] = undefined;
+      const undefinedDag = new Array(55_000).fill(undefinedObj);
+
+      const cases: Array<{ id: number; verb: string; args: unknown[] }> = [
+        { id: 101, verb: 'net.fetch', args: ['https://api.example.com', { body: buildArrayDag(25) }] },
+        {
+          id: 102,
+          verb: 'conversation.send',
+          args: [{ sessionId: 's1', chatId: 'c@c.us', idempotencyKey: 'k1', text: buildArrayDag(25) }],
+        },
+        { id: 103, verb: 'storage.list', args: [buildArrayDag(25)] },
+        { id: 104, verb: 'storage.set', args: ['bomb', undefinedDag] },
+      ];
+
+      const start = performance.now();
+      for (const c of cases) {
+        ch.reply({ kind: 'cap', id: c.id, verb: c.verb, args: c.args });
+      }
+      ch.reply({ kind: 'cap', id: 105, verb: 'storage.list', args: buildBinaryDag(25) as unknown as unknown[] });
+      await flush();
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(dispatcher).not.toHaveBeenCalled();
+      for (const c of cases) {
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === c.id)).toMatchObject({
+          ok: false,
+          error: expect.stringMatching(/capability arguments rejected/i) as string,
+        });
+      }
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 105)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/arguments must be an array/i) as string,
+      });
+    });
+
+    it('still permits legitimate >4 MiB media and storage payloads on net.fetch, conversation.send, and storage.set', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ ok: true });
+      new PluginWorkerHost(ch, dispatcher);
+
+      const largeBinary = new Uint8Array(6 * 1024 * 1024);
+      const largeDataUri = `data:image/jpeg;base64,${'A'.repeat(6 * 1024 * 1024)}`;
+      const largeStorageStr = 'S'.repeat(6 * 1024 * 1024);
+
+      ch.reply({
+        kind: 'cap',
+        id: 201,
+        verb: 'net.fetch',
+        args: ['https://api.example.com/upload', { body: largeBinary }],
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 202,
+        verb: 'conversation.send',
+        args: [{ sessionId: 's1', chatId: 'c@c.us', type: 'image', mediaUrl: largeDataUri }],
+      });
+      ch.reply({ kind: 'cap', id: 203, verb: 'storage.set', args: ['big-value', largeStorageStr] });
+      await flush();
+
+      expect(dispatcher).toHaveBeenCalledTimes(3);
+      for (const id of [201, 202, 203]) {
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === id)).toMatchObject({ ok: true });
+      }
+    });
+
+    it('permits storage.set arguments above 50,000 and up to 100,000 expanded nodes while keeping depth 32 and rejecting 100,001', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ ok: true });
+      new PluginWorkerHost(ch, dispatcher);
+
+      const fullBuffer = {
+        target: 'f'.repeat(64),
+        rows: Array.from({ length: 5000 }, (_, i) => [
+          '2026-12-16T02:12:41.000Z',
+          'session-1',
+          'message:received',
+          'in',
+          `62812${i}@c.us`,
+          `62812${i}@c.us`,
+          '6281200000000@c.us',
+          'Sender Name',
+          'false',
+          'text',
+          'hello',
+          `3EB0${i}ABCDEF0123456789`,
+          '',
+          '',
+        ]),
+        savedAt: 1_797_000_000_000,
+      };
+      // 10,000 compact rows of 8 cells each: 6 + 10,000 * 9 = 90,006 expanded nodes (> 50,000 and <= 100,000).
+      const compactTenThousandRows = {
+        target: 'f'.repeat(64),
+        rows: Array.from({ length: 10_000 }, (_, i) => [
+          '2026-12-16T02:12:41.000Z',
+          'session-1',
+          'in',
+          `62812${i}@c.us`,
+          'text',
+          'hello',
+          `3EB0${i}`,
+          '',
+        ]),
+        savedAt: 1_797_000_000_000,
+      };
+      // args array (1) + key (1) + value array (1) + 99,997 elements = 100,000 nodes.
+      const exact100k = Array.from({ length: 99_997 }, (_, i) => i);
+      const over100k = Array.from({ length: 99_998 }, (_, i) => i);
+
+      let depth31: unknown = 1;
+      for (let i = 0; i < 31; i++) depth31 = { c: depth31 };
+      const depth32: unknown = { c: depth31 };
+
+      ch.reply({ kind: 'cap', id: 301, verb: 'storage.set', args: ['buffer', fullBuffer] });
+      ch.reply({ kind: 'cap', id: 302, verb: 'storage.set', args: ['buffer:compact', compactTenThousandRows] });
+      ch.reply({ kind: 'cap', id: 303, verb: 'storage.set', args: ['exact-100k', exact100k] });
+      ch.reply({ kind: 'cap', id: 304, verb: 'storage.set', args: ['depth-31', depth31] });
+      ch.reply({ kind: 'cap', id: 305, verb: 'storage.set', args: ['over-100k', over100k] });
+      ch.reply({ kind: 'cap', id: 306, verb: 'storage.set', args: ['depth-32', depth32] });
+      await flush();
+
+      expect(dispatcher).toHaveBeenCalledTimes(4);
+      for (const id of [301, 302, 303, 304]) {
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === id)).toMatchObject({ ok: true });
+      }
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 305)).toMatchObject({
+        ok: false,
+        error: 'capability arguments rejected: expanded node count exceeds 100000',
+      });
+      expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === 306)).toMatchObject({
+        ok: false,
+        error: 'capability arguments rejected: nesting depth exceeds 32',
+      });
+    });
+
+    it('keeps the 50,000 expanded-node argument budget for non-storage.set capability verbs', async () => {
+      const ch = new FakeChannel();
+      const dispatcher = jest.fn().mockResolvedValue({ ok: true });
+      new PluginWorkerHost(ch, dispatcher);
+
+      ch.reply({
+        kind: 'cap',
+        id: 401,
+        verb: 'net.fetch',
+        args: ['https://api.example.com', { items: Array.from({ length: 49_997 }, (_, i) => i) }],
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 402,
+        verb: 'conversation.send',
+        args: [{ sessionId: 's1', chatId: 'c@c.us', items: Array.from({ length: 49_998 }, (_, i) => i) }],
+      });
+      ch.reply({
+        kind: 'cap',
+        id: 403,
+        verb: 'storage.list',
+        args: [Array.from({ length: 49_999 }, (_, i) => i)],
+      });
+      await flush();
+
+      expect(dispatcher).not.toHaveBeenCalled();
+      for (const id of [401, 402, 403]) {
+        expect(ch.sent.find(m => m.kind === 'cap-result' && m.id === id)).toMatchObject({
+          ok: false,
+          error: 'capability arguments rejected: expanded node count exceeds 50000',
+        });
+      }
+    });
+
+    it('sanitizes nested array DAGs in hook-subscribe.event and webhook-subscribe.route before invoking callbacks', () => {
+      const ch = new FakeChannel();
+      const onHookSubscribe = jest.fn();
+      const onWebhookSubscribe = jest.fn();
+      new PluginWorkerHost(ch, undefined, onHookSubscribe, onWebhookSubscribe);
+
+      let dag: unknown[] = ['x'];
+      for (let i = 0; i < 30; i++) dag = [dag, dag];
+
+      const start = performance.now();
+      ch.reply({
+        kind: 'hook-subscribe',
+        event: dag as unknown as string,
+        priority: dag as unknown as number,
+      });
+      ch.reply({
+        kind: 'webhook-subscribe',
+        route: dag as unknown as string,
+      });
+      const elapsedMs = performance.now() - start;
+
+      expect(elapsedMs).toBeLessThan(2000);
+      expect(onHookSubscribe).toHaveBeenCalledWith('[non-string worker value]', undefined);
+      expect(onWebhookSubscribe).toHaveBeenCalledWith('[non-string worker value]');
+    });
+
+    it('fails fast on webhook, search, healthCheck, load, runLifecycle, and sendConfigChange once terminate() starts', async () => {
+      const ch = new FakeChannel();
+      const host = new PluginWorkerHost(ch);
+      // terminate() sets terminated=true immediately; FakeChannel does not emit exit automatically,
+      // reproducing the async teardown window before worker exit arrives.
+      await host.terminate();
+
+      const beforeSent = ch.sent.length;
+      await expect(
+        host.dispatchWebhook({
+          instanceId: 'inst-1',
+          route: '/hook',
+          method: 'POST',
+          headers: {},
+          query: {},
+          body: '{}',
+          rawBody: '{}',
+          verified: true,
+          deliveryId: 'd1',
+          timeoutMs: 5000,
+        }),
+      ).resolves.toEqual({ ok: false, status: 502 });
+      await expect(host.dispatchSearch({ query: { q: 'hi' }, timeoutMs: 5000 })).resolves.toEqual({
+        ok: false,
+        error: 'plugin worker is no longer running',
+      });
+      await expect(host.healthCheck(5000)).resolves.toEqual({
+        healthy: false,
+        message: 'plugin worker is no longer running',
+      });
+      await expect(host.load('/plugin/index.js', undefined, 5000)).rejects.toThrow(/no longer running/);
+      await expect(host.runLifecycle('onEnable', 5000)).rejects.toThrow(/no longer running/);
+      host.sendConfigChange({ a: 1 });
+
+      const onQueued = jest.fn();
+      await expect(
+        host.dispatchHook({
+          event: 'message:persisted',
+          data: { chatId: '1@c.us', body: 'late' },
+          sessionId: 's1',
+          source: 'test',
+          timeoutMs: 5000,
+          onQueued,
+        }),
+      ).resolves.toEqual({ continue: true, error: 'plugin worker is no longer running' });
+      expect(onQueued).not.toHaveBeenCalled();
+
+      expect(ch.sent.length).toBe(beforeSent);
+    });
+
+    it('drains parked paced roomWaiters immediately on terminate() and worker exit with zero leaked timers', async () => {
+      for (const teardown of ['terminate', 'exit'] as const) {
+        jest.useFakeTimers();
+        try {
+          const ch = new FakeChannel();
+          const host = new PluginWorkerHost(ch);
+          // First dispatch occupies the lane turn; next SANDBOX_MAX_QUEUED_HOOKS fill the waitForRoom tally.
+          const first = host.dispatchHook({
+            event: 'message:deleted',
+            data: { chatId: '1@c.us', id: '0' },
+            sessionId: 's1',
+            source: 'test',
+            timeoutMs: 60_000,
+            waitForRoom: true,
+            burstId: 1,
+          });
+          await Promise.resolve();
+          const queued: Array<Promise<{ continue: boolean; error?: string }>> = [];
+          for (let i = 0; i < SANDBOX_MAX_QUEUED_HOOKS; i++) {
+            queued.push(
+              host.dispatchHook({
+                event: 'message:deleted',
+                data: { chatId: '1@c.us', id: `q-${i}` },
+                sessionId: 's1',
+                source: 'test',
+                timeoutMs: 60_000,
+                waitForRoom: true,
+                burstId: 1,
+              }),
+            );
+          }
+          const waiterQueued = jest.fn();
+          const waiter = host.dispatchHook({
+            event: 'message:deleted',
+            data: { chatId: '1@c.us', id: 'waiter' },
+            sessionId: 's1',
+            source: 'test',
+            timeoutMs: 60_000,
+            waitForRoom: true,
+            burstId: 1,
+            onQueued: waiterQueued,
+          });
+          expect(waiterQueued).not.toHaveBeenCalled();
+
+          if (teardown === 'terminate') {
+            await host.terminate();
+            // Emit exit after terminate so the first in-flight hook settles too.
+            ch.crash(0);
+          } else {
+            ch.crash(1);
+          }
+
+          await expect(waiter).resolves.toEqual({ continue: true, error: 'plugin worker is no longer running' });
+          expect(waiterQueued).toHaveBeenCalledTimes(1);
+          expect(jest.getTimerCount()).toBe(0);
+
+          await first;
+          await Promise.all(queued);
+        } finally {
+          jest.useRealTimers();
+        }
+      }
     });
   });
 });

@@ -5,7 +5,14 @@ import { Readable } from 'stream';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import type { IncomingMessage } from '../../engine/interfaces/whatsapp-engine.interface';
 import { MessageProjector } from '../session/message-projector.service';
-import { SendTextMessageDto, SendMediaMessageDto, SendAudioMessageDto, MessageResponseDto } from './dto';
+import {
+  SendTextMessageDto,
+  SendMediaMessageDto,
+  SendAudioMessageDto,
+  SendAlbumMessageDto,
+  MessageResponseDto,
+  AlbumResponseDto,
+} from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import { MEDIA_FILENAME_MAX_LENGTH } from './dto/send-message.dto';
 import { ReplyMessageDto, ClickButtonDto } from './dto/message-actions.dto';
@@ -13,6 +20,7 @@ import { Message } from './entities/message.entity';
 import { HookManager, applySendingGate } from '../../core/hooks';
 import { SendPacingService } from './send-pacing.service';
 import { createLogger } from '../../common/services/logger.service';
+import { resolveNonNegativeIntEnv } from '../../common/utils/env-int';
 import { resolveJidCandidates as expandJidCandidates } from '../../engine/identity/jid-candidates';
 import {
   SERIALIZED_MESSAGE_ID,
@@ -21,6 +29,7 @@ import {
   messageIdByAuthor,
   messageIdInChat,
   parseWaId,
+  sendChatId,
 } from '../../engine/identity/wa-id';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import { ChatMediaArchiveService } from '../chat-media/chat-media-archive.service';
@@ -34,6 +43,13 @@ import { SessionWriteScope } from '../../common/utils/session-write-scope';
 import type { PluginMessagePort } from '../../core/plugins/plugin-host-ports';
 import { MessageWindow, messageTimeBoundarySeconds, validateMessageWindow } from './message-window';
 import { engineChatOf } from './engine-chat-of';
+import {
+  LARGE_ROW_BYTES,
+  countOffThread,
+  rawManyOffThread,
+  warmFind,
+  warmQuery,
+} from '../../database/off-thread-reads';
 
 // Re-exported for existing importers (bulk send shares the rendered-template cap with the send path).
 export { DEFAULT_TEMPLATE_RENDER_MAX_CHARS } from './message-send.service';
@@ -89,8 +105,10 @@ export interface GetMessagesOptions extends MessageWindow {
 export const DEFAULT_MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES = 8 * 1024 * 1024;
 
 export function resolveMessageListInlineMediaBudgetBytes(): number {
-  const parsed = Number.parseInt(process.env.MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES ?? '', 10);
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : DEFAULT_MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES;
+  return resolveNonNegativeIntEnv(
+    process.env.MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES,
+    DEFAULT_MESSAGE_LIST_INLINE_MEDIA_BUDGET_BYTES,
+  );
 }
 
 /** `metadata.media.data` holds `base64 || url`, so a pointer must never be mistaken for a payload. */
@@ -276,6 +294,10 @@ export class MessageService implements PluginMessagePort {
     return this.sender.sendImage(sessionId, dto);
   }
 
+  sendAlbum(sessionId: string, dto: SendAlbumMessageDto): Promise<AlbumResponseDto> {
+    return this.sender.sendAlbum(sessionId, dto);
+  }
+
   sendVideo(sessionId: string, dto: SendMediaMessageDto): Promise<MessageResponseDto> {
     return this.sender.sendVideo(sessionId, dto);
   }
@@ -355,6 +377,15 @@ export class MessageService implements PluginMessagePort {
     options: GetMessagesOptions = {},
   ): Promise<{ messages: Message[]; total: number; unknownTimestampTotal?: number }> {
     const { chatId, from, after, inlineMedia } = options;
+    if (chatId !== undefined && (typeof chatId !== 'string' || chatId.includes('\0'))) {
+      throw new BadRequestException('chatId must be a single string without NUL bytes');
+    }
+    if (from !== undefined && (typeof from !== 'string' || from.includes('\0'))) {
+      throw new BadRequestException('from must be a single string without NUL bytes');
+    }
+    if (after !== undefined && (typeof after !== 'string' || after.includes('\0'))) {
+      throw new BadRequestException('after must be a single string without NUL bytes');
+    }
     validateMessageWindow(options);
     const messageTimeOrder = options.orderBy === 'timestamp';
     // Sanitize pagination: a non-finite limit/offset — e.g. `?limit=abc` -> NaN —
@@ -452,7 +483,7 @@ export class MessageService implements PluginMessagePort {
     // Unknown times cannot belong to a verified time window. Count the gap within the same
     // non-time filters, before applying time bounds, without loading message bodies.
     const unknownTimestampTotal = hasTimeSelection
-      ? await query.clone().andWhere('message.timestamp IS NULL').getCount()
+      ? await countOffThread(query.clone().andWhere('message.timestamp IS NULL'))
       : undefined;
     if (messageTimeOrder) narrow('message.timestamp IS NOT NULL');
     // Integer seconds preserve both boundaries with ceil; fractional bigint parameters fail on PostgreSQL.
@@ -468,7 +499,7 @@ export class MessageService implements PluginMessagePort {
     const inlineMediaBudget = inlineMedia === false ? 0 : resolveMessageListInlineMediaBudgetBytes();
 
     // `total` keeps its documented meaning, rows matching the filters, so count before narrowing.
-    const total = await query.clone().getCount();
+    const total = await countOffThread(query.clone());
 
     if (after !== undefined) {
       // A selection cursor must name a row inside this same selection, not merely a row from the
@@ -482,7 +513,7 @@ export class MessageService implements PluginMessagePort {
           options.direction !== undefined ||
           options.type !== undefined ||
           options.messageId !== undefined) &&
-        !(await cursorQuery.clone().andWhere('message.id = :cursorId', { cursorId: after }).getCount())
+        !(await countOffThread(cursorQuery.clone().andWhere('message.id = :cursorId', { cursorId: after })))
       ) {
         throw new BadRequestException('Unknown cursor for this message selection');
       }
@@ -503,8 +534,9 @@ export class MessageService implements PluginMessagePort {
     // The page is picked by id only. Each row's metadata can hold a whole base64 payload, so the
     // rows themselves are read in bounded chunks below, sized from a second, id-keyed statement.
     // The size stays out of the ordered one: a sort evaluates its result columns for every matching
-    // row, so a size there would be computed across the whole chat, not just this page.
-    const pageIds = (await query.select('message.id', 'id').getRawMany<{ id: string }>()).map(r => r.id);
+    // row, so a size there would be computed across the whole chat, not just this page. On SQLite
+    // these reads, and the counts above, are made on a reader thread: they walk rows past their media.
+    const pageIds = (await rawManyOffThread<{ id: string }>(query.select('message.id', 'id'))).map(r => r.id);
     const page = await this.readMetadataSizes(sessionId, pageIds);
 
     // An anchor that does not exist (or belongs to another session) makes the row comparison NULL,
@@ -538,13 +570,14 @@ export class MessageService implements PluginMessagePort {
     pageIds: string[],
   ): Promise<Array<{ id: string; metadataLength: number | string | null }>> {
     if (pageIds.length === 0) return [];
-    const sizes = await this.messageRepository
-      .createQueryBuilder('message')
-      .select('message.id', 'id')
-      .addSelect('OCTET_LENGTH(message.metadata)', 'metadataLength')
-      .where('message.id IN (:...pageIds)', { pageIds })
-      .andWhere(`${this.byPrimaryKey('message.sessionId')} = :sessionId`, { sessionId })
-      .getRawMany<{ id: string; metadataLength: number | string | null }>();
+    const sizes = await rawManyOffThread<{ id: string; metadataLength: number | string | null }>(
+      this.messageRepository
+        .createQueryBuilder('message')
+        .select('message.id', 'id')
+        .addSelect('OCTET_LENGTH(message.metadata)', 'metadataLength')
+        .where('message.id IN (:...pageIds)', { pageIds })
+        .andWhere(`${this.byPrimaryKey('message.sessionId')} = :sessionId`, { sessionId }),
+    );
     const sizeById = new Map(sizes.map(r => [r.id, r.metadataLength]));
     return pageIds.map(id => ({ id, metadataLength: sizeById.get(id) ?? null }));
   }
@@ -575,6 +608,7 @@ export class MessageService implements PluginMessagePort {
         .where(`${this.byPrimaryKey('message.sessionId')} = :sessionId`, { sessionId })
         .andWhere('message.id IN (:...chunkIds)', { chunkIds: chunk });
       for (const [clause, parameters] of filters) query.andWhere(this.byPrimaryKey(clause), parameters);
+      if (chunkBytes >= LARGE_ROW_BYTES) await warmQuery(query);
       const rows = await query.getMany();
       const byId = new Map(rows.map(row => [row.id, row]));
       for (const id of chunk) {
@@ -696,6 +730,9 @@ export class MessageService implements PluginMessagePort {
     range?: ByteRange,
   ): Promise<{ stream: Readable; size?: number; totalSize?: number; mimetype: string }> {
     const chatIds = await this.resolveJidCandidates(chatId);
+    const where = { sessionId, chatId: In(chatIds), waMessageId: messageId };
+    // Ahead of both reads of the row below: its inline media precedes the columns they read.
+    await warmFind(this.messageRepository, { where });
     const media = await this.chatMediaArchive?.getMedia(sessionId, chatIds, messageId);
     if (media && this.storageService) {
       try {
@@ -717,9 +754,7 @@ export class MessageService implements PluginMessagePort {
     // Match across dialects like getMessages does: an outbound row stores the caller's literal
     // chatId (REST persist) or the engine-neutral form (own-send echo) depending on which writer
     // won the persist race, so a literal match would 404 on half the rows this fallback exists for.
-    const row = await this.messageRepository.findOne({
-      where: { sessionId, chatId: In(chatIds), waMessageId: messageId },
-    });
+    const row = await this.messageRepository.findOne({ where });
     const inline = (row?.metadata as { media?: { data?: unknown; mimetype?: unknown; omitted?: unknown } })?.media;
     if (
       // A revoked message's media is gone, even on a row cleared before revokes dropped it.
@@ -982,8 +1017,15 @@ export class MessageService implements PluginMessagePort {
     const engine = this.getEngine(sessionId);
     // An edit replaces the text the recipient sees, so it is content leaving the account and goes
     // through the same moderation chokepoint as every other sender. A plugin can rewrite `body`
-    // here exactly as it can for a first send.
-    const finalDto = await this.applySendingGate(sessionId, 'edit', dto);
+    // here exactly as it can for a first send. Pacing and plugins read the chat as a send files it, as for every other
+    // sender; the gate puts that chat back, and the edit acts on the chat its caller named.
+    const gated = await this.applySendingGate(
+      sessionId,
+      'edit',
+      { ...dto, chatId: sendChatId(dto.chatId) },
+      dto.chatId,
+    );
+    const finalDto = { ...gated, chatId: dto.chatId };
     const chatId = await this.engineChatOf(sessionId, finalDto);
     const result = finalDto.mentions?.length
       ? await engine.editMessage(chatId, finalDto.messageId, finalDto.body, finalDto.mentions)
@@ -1007,7 +1049,12 @@ export class MessageService implements PluginMessagePort {
    * same core/hooks/sending-gate implementation (shared with StatusService too), so no outbound
    * sender skips moderation.
    */
-  private async applySendingGate<T extends object>(sessionId: string, type: string, input: T): Promise<T> {
+  private async applySendingGate<T extends object>(
+    sessionId: string,
+    type: string,
+    input: T,
+    writtenAs: string,
+  ): Promise<T> {
     // Pacing runs BEFORE the plugin gate, so a send that policy forbids never reaches a plugin at
     // all — plugins should not be asked to moderate, or given the chance to rewrite, traffic that is
     // not going to be sent. The consequence is deliberate and documented in the hook contract: a
@@ -1018,8 +1065,14 @@ export class MessageService implements PluginMessagePort {
     // its persisted row still drained the cold budget. Edit carries a chatId too; the edited
     // message's own row already makes that chat warm, so the cold rule is a no-op there. An edit
     // writes no row, so it is judged against the caps without being held as a new send.
+    // Its history is also read under the id as its caller wrote it, where an earlier version filed its sends.
     const target = input as { chatId?: string; toChatId?: string };
-    await this.pacing.assertSendAllowed(sessionId, target.chatId ?? target.toChatId, { hold: false });
+    const chatId = target.chatId ?? target.toChatId;
+    await this.pacing.assertSendAllowed(
+      sessionId,
+      chatId,
+      writtenAs === chatId ? { hold: false } : { hold: false, writtenAs },
+    );
     return applySendingGate(this.hookManager, sessionId, type, input, 'MessageService');
   }
 

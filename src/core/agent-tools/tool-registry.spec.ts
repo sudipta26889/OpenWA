@@ -59,6 +59,7 @@ describe('v1 tool surface snapshot', () => {
       'MessageSendText',
       'MessageSendImage',
       'MessageSendVideo',
+      'MessageSendAlbum',
       'MessageSendAudio',
       'MessageSendDocument',
       'MessageSendLocation',
@@ -95,12 +96,17 @@ describe('v1 tool surface snapshot', () => {
       'LabelRemoveFromChat',
       'AutomationRuleFindAll',
       'AutomationRuleFindOne',
+      'TemplateFindAll',
+      'TemplateFindOne',
+      'TemplateCreate',
+      'TemplateUpdate',
+      'TemplateDelete',
     ].sort();
 
     const actualNames = [...allAgentTools({} as never)].map(t => t.name).sort();
 
     expect(actualNames).toEqual(expected);
-    expect(expected).toHaveLength(54);
+    expect(expected).toHaveLength(60);
   });
 
   it('places GroupGetInviteCode in the write tier so read-only mounts exclude it', () => {
@@ -115,6 +121,17 @@ describe('v1 tool surface snapshot', () => {
     expect(inviteTool?.sessionScoped).toBe(true);
     expect(readOnlyNames).not.toContain('GroupGetInviteCode');
     expect(fullNames).toContain('GroupGetInviteCode');
+  });
+
+  it('mounts the template reads by default and keeps the template writes out of a read-only mount', () => {
+    const reg = new ToolRegistryService(allAgentTools({} as never));
+    const readOnlyNames = reg.list({ readOnly: true }).map(t => t.name);
+
+    expect(readOnlyNames).toEqual(expect.arrayContaining(['TemplateFindAll', 'TemplateFindOne']));
+    for (const write of ['TemplateCreate', 'TemplateUpdate', 'TemplateDelete']) {
+      expect(readOnlyNames).not.toContain(write);
+      expect(reg.list({ readOnly: false }).map(t => t.name)).toContain(write);
+    }
   });
 
   it('marks read tools returning user-authored WhatsApp text with returnsUntrustedContent', () => {
@@ -132,6 +149,11 @@ describe('v1 tool surface snapshot', () => {
       'ContactFindOne',
       'GroupFindAll',
       'GroupFindOne',
+      // Not WhatsApp text, but text an agent on a write mount can store for a later agent to read.
+      'TemplateFindAll',
+      'TemplateFindOne',
+      // A write, but it answers with the whole row: the fields the caller did not send come back as stored.
+      'TemplateUpdate',
     ];
     for (const name of untrustedToolNames) {
       expect(reg.get(name)?.returnsUntrustedContent).toBe(true);

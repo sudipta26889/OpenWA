@@ -19,9 +19,7 @@ OpenWA supports two database backends that can be selected at deployment time:
 | **SQLite**     | Development, personal bot, low-resource VPS | 1-5      | ❌                 |
 | **PostgreSQL** | Production, multi-session, high volume      | 5+       | ✅                 |
 
-The PostgreSQL row covers the data database only. The main database (`api_keys`, `audit_logs`, `browser_sessions`) is
-always a SQLite file on each node, and running more than one replica is not supported yet; see
-[13 - Horizontal Scaling Guide](./13-horizontal-scaling.md).
+The PostgreSQL row covers both the data database (`DATABASE_TYPE=postgres`) and the opt-in PostgreSQL main database (`MAIN_DATABASE_TYPE=postgres`). By default `MAIN_DATABASE_TYPE` stays `sqlite` (`./data/main.sqlite`) so existing single-node PostgreSQL installs keep their keys untouched; setting `MAIN_DATABASE_TYPE=postgres` moves `api_keys`, `audit_logs`, `browser_sessions`, `plugin_registry`, and `plugin_kv` into PostgreSQL for multi-replica HA. See [13 - Horizontal Scaling Guide](./13-horizontal-scaling.md).
 
 > [!NOTE]
 > **SQLite as a Production Option**
@@ -43,13 +41,14 @@ OpenWA v0.2+ implements a **dual-database architecture** that separates boot con
 ┌─────────────────────────────────────────────────────────────────┐
 │                        OpenWA Application                        │
 ├─────────────────────────────┬───────────────────────────────────┤
-│      Main DB (SQLite)       │        Data DB (Pluggable)        │
-│  Default ./data/main.sqlite │   SQLite or PostgreSQL (config)   │
+│      Main DB (Pluggable)    │        Data DB (Pluggable)        │
+│ SQLite default / PostgreSQL │   SQLite or PostgreSQL (config)   │
 ├─────────────────────────────┼───────────────────────────────────┤
 │ • api_keys                  │ • sessions                        │
 │ • audit_logs                │ • webhooks                        │
 │ • browser_sessions          │ • messages                        │
-│                             │ • message_batches                 │
+│ • plugin_registry           │ • message_batches                 │
+│ • plugin_kv                 │ • message_batch_results           │
 │                             │ • templates                       │
 │                             │ • status_updates                  │
 │                             │ • webhook_delivery_failures       │
@@ -63,35 +62,49 @@ OpenWA v0.2+ implements a **dual-database architecture** that separates boot con
 │                             │ • lid_mappings (engine)           │
 │                             │ • chat_states (engine)            │
 │                             │ • automation_rules                │
+│                             │ • pacing_chat_spellings           │
 └─────────────────────────────┴───────────────────────────────────┘
 ```
 
-| Component   | Database             | Location                       | Purpose                                                      |
-| ----------- | -------------------- | ------------------------------ | ------------------------------------------------------------ |
-| **Main DB** | SQLite (always)      | `./data/main.sqlite` (default) | Boot-critical config, API keys, browser sessions, audit logs |
-| **Data DB** | SQLite or PostgreSQL | Configurable                   | User data, sessions, messages, webhooks                      |
+| Component   | Database                              | Location                       | Purpose                                                                              |
+| ----------- | ------------------------------------- | ------------------------------ | ------------------------------------------------------------------------------------ |
+| **Main DB** | SQLite (default) or PostgreSQL opt-in | `./data/main.sqlite` (default) | Boot-critical config, API keys, browser sessions, audit logs, plugin registry and KV |
+| **Data DB** | SQLite or PostgreSQL                  | Configurable                   | User data, sessions, messages, webhooks                                              |
 
-The main DB is unconditionally SQLite, but its _path_ is not fixed: `MAIN_DATABASE_NAME` overrides the
-`./data/main.sqlite` default, and is honoured by both the runtime connection factory
-(`src/config/configuration.ts`) and the CLI DataSource (`src/database/data-source-main.ts`). Each
-process opens its own main DB file and nothing replicates it, so in a multi-node deployment API keys
-and audit logs are per node: a key created, revoked or narrowed on one node is unchanged on the
-others.
+The main DB defaults to SQLite (`MAIN_DATABASE_TYPE=sqlite`), with `MAIN_DATABASE_NAME` overriding the
+`./data/main.sqlite` default in both the runtime connection factory (`src/config/configuration.ts`) and
+the CLI DataSource (`src/database/data-source-main.ts`). Opting into `MAIN_DATABASE_TYPE=postgres` places
+the main tables in PostgreSQL (inheriting `DATABASE_HOST`, `DATABASE_PORT`, `DATABASE_USERNAME`,
+`DATABASE_PASSWORD`, `DATABASE_NAME`, `POSTGRES_SCHEMA`, SSL, pool, and timeout settings by default, with
+optional `MAIN_DATABASE_HOST`, `MAIN_DATABASE_PORT`, `MAIN_DATABASE_USERNAME`, `MAIN_DATABASE_PASSWORD`,
+`MAIN_DATABASE_NAME`, and `MAIN_DATABASE_SCHEMA` overrides) under its own `migrations_main` ledger so
+multiple replicas share API keys, browser sessions, audit logs, plugin registry state, and plugin KV.
+When switching the data database from PostgreSQL to SQLite through the infrastructure config API while
+`MAIN_DATABASE_TYPE=postgres` has no explicit `MAIN_DATABASE_NAME` override, OpenWA automatically copies
+the existing PostgreSQL `DATABASE_NAME` into `MAIN_DATABASE_NAME` before clearing `DATABASE_NAME` so the
+main connection stays pointed at the same PostgreSQL database instead of falling back to `openwa`.
+Existing single-node PostgreSQL deployments (`DATABASE_TYPE=postgres` alone) keep `MAIN_DATABASE_TYPE=sqlite`
+and do not lose their keys on upgrade; when moving an existing SQLite `main.sqlite` install onto
+`MAIN_DATABASE_TYPE=postgres`, run `npm run migrate:main-to-postgres` (or `node --run migrate:main-to-postgres:prod`
+in the container image) before any node boots on the PostgreSQL main to copy `api_keys`, `audit_logs`,
+`plugin_registry`, and `plugin_kv` without overwriting rows already present (differences are reported; see
+[11.3](./11-operational-runbooks.md#runbook-migrate-main-database-sqlite-to-postgresql)).
 
 > [!IMPORTANT]
 > **Why Dual-Database?**
 >
-> The Main DB is always SQLite to ensure the application can bootstrap without external dependencies:
+> Keeping `main` on its own connection separates control-plane state (API keys, browser sessions, audit logs, and plugin registry/KV) from bulk messaging data:
 >
-> - API keys needed for authentication before any external DB connection
-> - Audit logs must persist even if Data DB fails
-> - Enables switching Data DB type without losing authentication
+> - Single-node installs bootstrap without external dependencies and can switch Data DB backends without losing authentication
+> - Multi-replica HA installs opt into `MAIN_DATABASE_TYPE=postgres` so every replica shares control-plane state and migrations stay isolated on `migrations_main`
 
 #### SQLite Journal Mode (WAL)
 
 OpenWA opens all file-backed SQLite databases (`main.sqlite`, `openwa.sqlite`, and CLI migration connections) in **WAL** (`Write-Ahead Logging`) mode with `PRAGMA synchronous = NORMAL` and `PRAGMA journal_size_limit = 67108864` by default (a log that grew while a long read such as a data export held it back is cut to 64 MiB once it starts over), tightening the database file to mode `0600` before enabling WAL so the `-wal` and `-shm` sidecars inherit owner-only permissions. During clean shutdown, OpenWA runs `PRAGMA wal_checkpoint(TRUNCATE)` on each initialized SQLite connection so committed WAL frames are flushed back into the main database file. When the filesystem cannot hold WAL, SQLite keeps the journal mode it had, and OpenWA uses `synchronous = FULL`, as under any mode but WAL, and logs a warning naming that mode at boot; the gateway still starts.
 
 For deployments storing SQLite files on network filesystems (such as NFS or SMB) where WAL shared-memory locking is unsupported, set `SQLITE_JOURNAL_MODE=DELETE`. OpenWA explicitly runs `PRAGMA journal_mode = DELETE` and `PRAGMA synchronous = FULL` on open, converting an existing WAL database cleanly back to rollback-journal mode.
+
+A message that keeps its media inline stores it ahead of most of its columns, and SQLite reads from the disk on the thread that asks, so on a large history read from a slow disk a statement over such rows holds the whole gateway while it reads. With a file-backed data database in WAL mode, the reads that walk those rows (statistics, search, message lists, media downloads, batch status and the chat list after a restart) are made on worker threads that read the same file beside the shared connection, and the rows a receipt, reaction, edit, delete, history sync, retention prune, chat purge, session delete or restore changes are read by a worker thread first, so the main thread finds them cached, as are the webhook delivery rows a delivery, the sweep of stranded deliveries or a redrive reads. A worker thread reads the data committed before its statement; with `SQLITE_JOURNAL_MODE=DELETE`, an in-memory database, a transaction open on the shared connection or a restore holding it, these reads run on the main thread as before, and so do they for a minute after a worker thread could not open the file or ended before it answered.
 
 | Setting               | Default | Allowed Values  | Description                                                               |
 | --------------------- | ------- | --------------- | ------------------------------------------------------------------------- |
@@ -211,7 +224,7 @@ connectedAt!: Date | null;
 ```
 
 > [!NOTE]
-> Main DB entities (api_keys, audit_logs) use native SQLite `datetime` type since they always remain in SQLite.
+> Main DB entities (`api_keys`, `audit_logs`, `browser_sessions`, `plugin_registry`, `plugin_kv`) use `mainDateColumnType()`: native `datetime` on SQLite (default) and native UTC `timestamp` when `MAIN_DATABASE_TYPE=postgres`.
 
 #### Timestamps on PostgreSQL are UTC
 
@@ -219,7 +232,7 @@ Every timestamp column on the PostgreSQL data connection is `timestamp without t
 
 - a JS `Date` parameter is bound as UTC (`parseInputDatesAsUTC`), so an app-written column such as `sessions.connectedAt` holds UTC wall-clock time whatever zone the host runs in;
 - a naive timestamp is parsed back as UTC, through a parser registered for the scalar `timestamp` OID only (the `timestamp[]` OID keeps the driver's array parser; the schema has no such column);
-- every pooled connection issues `SET TIME ZONE 'UTC'` on connect, through the pool's own connect hook so that a socket failure or a refused statement fails the acquire instead of the process. That is what makes the server-side `DEFAULT now()` behind each `@CreateDateColumn`/`@UpdateDateColumn` write UTC too. Boot reads the effective `TimeZone` back, at two instants six months apart so a zone that merely reads +00 in winter is caught, and fails if it is not UTC; a pin that a pooler or a server-side default overrode cannot pass unnoticed.
+- every pooled connection issues `SET TIME ZONE 'UTC'` on connect, and `SET datestyle = 'ISO'` with it (the parsers read only the ISO output style, and under a server, database or role default of another style every timestamp would read as null), through the pool's own connect hook so that a socket failure or a refused statement fails the acquire instead of the process. That is what makes the server-side `DEFAULT now()` behind each `@CreateDateColumn`/`@UpdateDateColumn` write UTC too. Boot reads the effective `TimeZone` back, at two instants six months apart so a zone that merely reads +00 in winter is caught, and fails if it is not UTC; a zone that a pooler or a server-side default overrode cannot pass unnoticed.
 
 Three `@CreateDateColumn`/`@UpdateDateColumn` columns are filled by the app rather than by that default: `lid_mappings.updatedAt`, `chat_states.updatedAt` and `baileys_stored_messages.createdAt` reach the database through an `upsert` (for a negative `lid_mappings` result, an insert and an update) that passes the value, so the default behind them never fires and they follow the binding rule above instead of the session zone.
 
@@ -328,7 +341,7 @@ erDiagram
     }
 ```
 
-Only `webhooks`, `templates`, `automation_rules` and `baileys_stored_messages` declare an `ON DELETE CASCADE` foreign key to `sessions.id`. `messages`, `message_batches`, `chat_states`, `status_updates`, `webhook_outbox_events`, `webhook_delivery_failures`, `integration_delivery_failures` and `send_idempotency_keys` reference it through a plain `sessionId` (`session_id` on `message_batches`) with no foreign key. Deleting a session through the API removes their rows explicitly; a raw `DELETE FROM sessions` leaves them behind.
+Only `webhooks`, `templates`, `automation_rules`, `pacing_chat_spellings` and `baileys_stored_messages` declare an `ON DELETE CASCADE` foreign key to `sessions.id`, and `message_batch_results` declares an `ON DELETE CASCADE` foreign key to `message_batches.id`. `messages`, `message_batches`, `chat_states`, `status_updates`, `webhook_outbox_events`, `webhook_delivery_failures`, `integration_delivery_failures` and `send_idempotency_keys` reference it through a plain `sessionId` (`session_id` on `message_batches`) with no foreign key. Deleting a session through the API removes their rows explicitly; a raw `DELETE FROM sessions` leaves them behind.
 
 ## 5.3 Table Specifications
 
@@ -366,6 +379,18 @@ CREATE TABLE sessions (
     "claimedAt" TIMESTAMP,
     "nodeUrl" VARCHAR(2048),
     "leaseExpiresAt" TIMESTAMP,
+    -- Per-node credential placement affinity added by 1792700000000-AddSessionPairedNode: the node
+    -- whose local RWO auth volume holds this linked session's WhatsApp credentials, and its internal
+    -- URL for forwarding start/delete requests while stopped or unowned. NULL before first READY and
+    -- cleared on logout/unlink. Scrubbed from backup exports and preserved for destination sessions
+    -- on in-place restore.
+    "pairedNodeId" VARCHAR(190),
+    "pairedNodeUrl" VARCHAR(2048),
+    -- SHA-256 fingerprint of the active credential set and the READY timestamp it belongs to, added
+    -- by 1792900000000-AddSessionPairedCredential. NULL before first READY on this release and
+    -- cleared with pairedNodeId/pairedNodeUrl; trusted only while pairedCredentialAt = connectedAt.
+    "pairedCredential" VARCHAR(64),
+    "pairedCredentialAt" TIMESTAMP,
     -- 'stopped' after POST /stop or /force-kill, NULL again after an explicit POST /start. Boot
     -- auto-start and the takeover sweep skip a stopped row. Server-owned: not in any session
     -- response, only in the /api/infra/export-data backup. A DELETE writes 'deleting', read the
@@ -510,6 +535,7 @@ CREATE TABLE webhooks (
   "presence.update",
   "event.response",
   "poll.vote",
+  "chat.update",
   "group.join",
   "group.leave",
   "group.update",
@@ -543,6 +569,26 @@ CREATE TABLE automation_rules (
     "createdAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     "updatedAt" TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 );
+```
+
+---
+
+### 5.3.2b pacing_chat_spellings
+
+Pairs of chat ids the send-pacing cold-reachout rule reads as one contact of a session: a number
+WhatsApp resolved to another (`written` to `filed`), or an id an earlier version filed sends under as
+written. A row is stored once a send shows the pairing, while send pacing has a cold-reachout cap, so
+history under either id still counts after a restart.
+
+```sql
+CREATE TABLE pacing_chat_spellings (
+    "sessionId" VARCHAR NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    written VARCHAR NOT NULL,
+    filed VARCHAR NOT NULL,
+    "createdAt" TIMESTAMP NOT NULL DEFAULT NOW(),
+    PRIMARY KEY ("sessionId", written)
+);
+CREATE INDEX "IDX_pacing_chat_spellings_filed" ON pacing_chat_spellings ("sessionId", filed);
 ```
 
 ---
@@ -586,10 +632,12 @@ CREATE INDEX "IDX_messages_session_chat_timestamp_id" ON messages("sessionId", "
 CREATE INDEX "IDX_messages_session_direction_timestamp_id" ON messages("sessionId", "direction", "timestamp", "id");   -- the same, filtered by direction
 CREATE INDEX "IDX_messages_sessionId_status" ON messages("sessionId", status);   -- per-session status counts
 CREATE INDEX "IDX_messages_sessionId_direction_createdAt" ON messages("sessionId", direction, "createdAt");   -- send-pacing daily outgoing counts
-CREATE INDEX "IDX_messages_status_createdAt" ON messages(status, "createdAt");   -- pending-message reaper sweep
-CREATE INDEX "IDX_befd307485dbf0559d17e4a4d2" ON messages(status);
+CREATE INDEX "IDX_messages_status_createdAt" ON messages(status, "createdAt");   -- pending-message reaper sweep (also covers status-only lookups)
+CREATE INDEX "IDX_messages_createdAt_direction_sessionId" ON messages("createdAt", direction, "sessionId");   -- overview, time-series, and message-stats aggregates
+CREATE INDEX "IDX_messages_sessionId_chatId_direction_createdAt" ON messages("sessionId", "chatId", direction, "createdAt");   -- send-pacing cold-reachout queries and chat direction filters
 CREATE INDEX "IDX_messages_createdAt" ON messages("createdAt");   -- createdAt-only stats aggregates
 CREATE INDEX "IDX_messages_mediaPath" ON messages("mediaPath") WHERE "mediaPath" IS NOT NULL;   -- partial; chat-media orphan sweep
+CREATE INDEX "IDX_messages_mediaPath_createdAt_id" ON messages("createdAt", id) WHERE "mediaPath" IS NOT NULL;   -- partial; archived-media cursor scans
 CREATE INDEX "IDX_messages_echoOf" ON messages("echoOf") WHERE "echoOf" IS NOT NULL;   -- partial; pending-message reaper's merge of sent rows
 
 -- Inbound dedup (issue #464): one row per ("sessionId", "waMessageId").
@@ -619,7 +667,7 @@ CREATE UNIQUE INDEX "UQ_messages_sessionId_waMessageId"
 
 ### 5.3.5 api_keys
 
-Stores API keys for authentication. Lives on the **main** (always-SQLite) connection.
+Stores API keys for authentication. Lives on the **main** connection (SQLite by default, or PostgreSQL when `MAIN_DATABASE_TYPE=postgres`).
 
 ```sql
 CREATE TABLE api_keys (
@@ -650,7 +698,7 @@ CREATE UNIQUE INDEX "IDX_api_keys_keyHash" ON api_keys("keyHash");
 
 ### 5.3.6 audit_logs
 
-Consolidated audit trail for API-key, session, send-pacing, rate-limit, queue-dashboard, integration-instance, plugin-management and infrastructure events. This is the **only** audit table — there are no separate `session_logs`, `webhook_logs`, or `api_key_logs` tables. Lives on the **main** (always-SQLite) connection.
+Consolidated audit trail for API-key, session, send-pacing, rate-limit, queue-dashboard, integration-instance, plugin-management and infrastructure events. This is the **only** audit table; there are no separate `session_logs`, `webhook_logs`, or `api_key_logs` tables. Lives on the **main** connection (SQLite by default, or PostgreSQL when `MAIN_DATABASE_TYPE=postgres`).
 
 ```sql
 CREATE TABLE audit_logs (
@@ -724,7 +772,7 @@ authoritative list, with the reason for each. The `error` severity is reserved t
 
 ### 5.3.7 message_batches
 
-Tracks bulk/batch message jobs. A single table holds the job state plus its messages, options, progress, and per-message results as JSON columns (there are **no** separate `batch_jobs` / `batch_job_messages` tables).
+Tracks bulk/batch message jobs. The job row holds its state, messages, options, and progress counters; per-item outcomes are written to the normalized child table `message_batch_results` (§5.3.7a). The nullable `results` JSON column remains on `message_batches` for backward compatibility with pre-migration rows and older backup archives.
 
 ```sql
 CREATE TABLE message_batches (
@@ -732,10 +780,10 @@ CREATE TABLE message_batches (
     batch_id VARCHAR NOT NULL,
     session_id VARCHAR NOT NULL,
     status VARCHAR NOT NULL DEFAULT 'pending',   -- pending | processing | completed | cancelled | failed
-    messages JSONB NOT NULL,                     -- [{ chatId, type, content, variables? }]
+    messages JSONB NOT NULL,                     -- [{ chatId, writtenAs?, type, content, variables? }]
     options JSONB,                               -- { delayBetweenMessages, randomizeDelay, stopOnError }
     progress JSONB,                              -- { total, sent, failed, pending, cancelled }
-    results JSONB,                               -- [{ chatId, status, messageId?, error?, sentAt? }]
+    results JSONB,                               -- legacy fallback: [{ chatId, status, messageId?, error?, sentAt? }]
     current_index INTEGER NOT NULL DEFAULT 0,
     created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
@@ -749,7 +797,9 @@ CREATE INDEX "IDX_message_batches_session_id_status" ON message_batches(session_
 ```
 
 > [!NOTE]
-> Batch-id uniqueness is **scoped to the session**, not global — one session cannot deny a batch id to another, so the same `batch_id` may exist under different sessions.
+> Batch-id uniqueness is **scoped to the session**, not global: one session cannot deny a batch id to another, so the same `batch_id` may exist under different sessions.
+
+Each `messages` entry holds its `chatId` in the form a send first files it under, and `writtenAs`, the id as the request wrote it, when the two differ. Both stay in the row and in a data export.
 
 **Batch Status Values:**
 
@@ -760,6 +810,23 @@ CREATE INDEX "IDX_message_batches_session_id_status" ON message_batches(session_
 | `completed`  | All messages processed         |
 | `cancelled`  | Job cancelled by user          |
 | `failed`     | Job failed (fatal error)       |
+
+### 5.3.7a message_batch_results
+
+Per-item outcomes for `message_batches`, normalized so each processed item performs an O(1) upsert instead of rewriting the full `results` JSON array on `message_batches`. Cascade-deletes when its parent batch row is pruned or deleted with its session. All columns are camelCase.
+
+```sql
+CREATE TABLE message_batch_results (
+    "batchDbId" VARCHAR NOT NULL REFERENCES message_batches(id) ON DELETE CASCADE,
+    "itemIndex" INTEGER NOT NULL,
+    "chatId" VARCHAR(255) NOT NULL,
+    status VARCHAR(20) NOT NULL,                 -- sent | failed
+    "messageId" VARCHAR(255),                    -- nullable; assigned on sent items
+    error TEXT,                                  -- nullable JSON { code, message } on failed items
+    "sentAt" VARCHAR(40),                        -- nullable ISO-8601 UTC timestamp
+    PRIMARY KEY ("batchDbId", "itemIndex")
+);
+```
 
 ---
 
@@ -778,7 +845,7 @@ The data connection also owns:
 - **`integration_delivery_failures`**: DLQ-of-record for failed inbound (ingress) deliveries, the rows the instance redrive replays; only the ingress path writes it, and only as `inbound`. A data import restores each row's `direction` as stored, and redrive replays only `inbound` rows (`src/modules/integration/entities/integration-delivery-failure.entity.ts`). `claimedAt` is set while a redrive dispatches the row and cleared when it retires the row or puts it back; a data import restores rows without it.
 - **`baileys_stored_messages`** — Baileys engine message store — the serialized WAMessage proto (`src/engine/adapters/baileys-stored-message.entity.ts`); present only when the Baileys engine is used. With `STORE_EPHEMERAL_MESSAGES=false` it keeps no copy of a message received in a disappearing-messages chat; what the account sent there through the API's message send routes (a product send included) or typed on its phone, and a status, keep theirs. (Credentials live on the filesystem, not here.)
 - **`lid_mappings`** — LID↔phone-number identity mappings (`src/engine/identity/lid-mapping.entity.ts`).
-- **`chat_states`** (engine): per-session mute, archive and pin state of each Baileys chat (`src/engine/adapters/baileys-chat-state.entity.ts`), keyed `(sessionId, chatId)`. `chatId` is the person's phone JID (`<phone>@s.whatsapp.net`) whenever their lid resolves, so a state WhatsApp syncs under the lid and one set through the phone number land on the same row; it stays `<lid>@lid` while the lid is unresolved, and a row found under the lid later is folded onto the phone JID on the chat's next change (reads and the fold take each field from the newest row that observed it: `observed` lists the fields a row has seen, and null, on a row not written since the column was added, means the fields it holds a set value for; the next write that can read the row records the list). WhatsApp does not re-deliver that state, so it is kept in backups. A chat deleted on the phone or through the API keeps its row with the state reset and `deletedAt` set (epoch ms): the gateway keeps the chat's stored messages, and one from before the deletion must neither key a chat write nor list the chat again. A later message re-creates the chat and the row goes, so it starts clean.
+- **`chat_states`** (engine): per-session mute, archive and pin state of each Baileys chat (`src/engine/adapters/baileys-chat-state.entity.ts`), keyed `(sessionId, chatId)`. `chatId` is the person's phone JID (`<phone>@s.whatsapp.net`) whenever their lid resolves, so a state WhatsApp syncs under the lid and one set through the phone number land on the same row; it stays `<lid>@lid` while the lid is unresolved, and for a lid whose phone the gateway maps to more than one lid (a reassigned number: each holder's chat keeps its own row, and reads the phone's row as well, which holds what was written before the phone gained its second lid); otherwise a row found under the lid later is folded onto the phone JID on the chat's next change (reads and the fold take each field from the newest row that observed it: `observed` lists the fields a row has seen, and null, on a row not written since the column was added, means the fields it holds a set value for; the next write that can read the row records the list). WhatsApp does not re-deliver that state, so it is kept in backups. A chat deleted on the phone or through the API keeps its row with the state reset and `deletedAt` set to the deletion's date (epoch ms: the time of the newest message it covered, or of a later send it named; when it was made is kept in memory only): the gateway keeps the chat's stored messages, and one from before the deletion must neither key a chat write nor list the chat again. A later message re-creates the chat, which starts clean: `deletedAt` clears and, for the chat of a person (a phone or a lid), the row holds the deletion's date in `deletionFloor` (just under the message's own time when that is earlier), the floor of the chat's messages, so what the deleted conversation left under another spelling of the chat stays out of the list while the chat's other spelling holds a message from after it, a restart included. A group or a channel has no other spelling but keeps the floor all the same, which refuses an update of the chat from before the deletion after a restart too. A deletion the gateway learns of after the message that re-created the chat sets no `deletedAt`, and resets the mute, archive and pin an action set before the deletion was made while the process still holds that action's time; when another spelling of the contact holds a message the deletion covered or named and none from after the range it covered, it leaves in `deletionFloor` the end of the range it covered, or the time of the latest send it named when that is later, held below the earliest message after that range among the newest ones the gateway keeps for each spelling of the chat. A row that holds nothing but the floor is no chat by itself and is not listed, and the next deletion of the chat resets it. A mute, archive, pin or unread mark set after the deletion re-creates it too when the gateway hears of it once it has applied the deletion, and its row keeps that state beside `deletedAt` and the date in `deletionFloor` too, which lists the chat after a restart as well, whatever its state says by then, until a later message clears it, moving the date to `deletionFloor` for the chat of a person (after a restart too), as the date is the floor of the messages the chat has none newer than; one it hears of in the same sync as the deletion, or before it, leaves the chat listed, with only the states set before the deletion was made reset, as above.
 
 `lid_mappings.isReported` distinguishes engine mapping reports from cache-only display data. Phone/LID alias authorization, candidate expansion and list filters use only reported mappings. A conflicting cached phone revokes alias trust without replacing the stored phone, and a later actual report restores it. The migration conservatively marks older mixed-origin rows as display data; backups carry the flag, and older backups restore with alias access disabled until a new report arrives.
 
@@ -793,13 +860,13 @@ On SQLite that index can stop matching `messages` after a table rebuild, and a s
 
 ### 5.3.9 browser_sessions
 
-Opaque server-side sessions minted by `POST /api/auth/session` for the web dashboard's `HttpOnly; SameSite=Strict` `openwa_session` cookie. Lives on the **main** (always-SQLite) connection so dashboard sessions stay node-local alongside `api_keys`. The raw API key is never stored in the cookie or in this table; every request re-validates the bound `api_keys` row and its current role, IP, and session scopes.
+Opaque server-side sessions minted by `POST /api/auth/session` for the web dashboard's `HttpOnly; SameSite=Strict` `openwa_session` cookie. Lives on the **main** connection (node-local on SQLite by default, or shared across replicas when `MAIN_DATABASE_TYPE=postgres`). The raw API key is never stored in the cookie or in this table; every request re-validates the bound `api_keys` row and its current role, IP, and session scopes.
 
 ```sql
 CREATE TABLE browser_sessions (
     id VARCHAR PRIMARY KEY,
     "tokenHash" VARCHAR(64) NOT NULL,              -- SHA-256(pepper + rawToken), UNIQUE index
-    "apiKeyId" VARCHAR(36) NOT NULL,               -- FK-like reference to api_keys.id on the same node
+    "apiKeyId" VARCHAR(36) NOT NULL,               -- FK-like reference to api_keys.id on the main connection
     "createdAt" DATETIME NOT NULL DEFAULT (datetime('now')),
     "expiresAt" DATETIME NOT NULL,                 -- bounded by DASHBOARD_SESSION_TTL_MS (default 12h)
     "revokedAt" DATETIME                           -- set on logout or when the bound API key is revoked/deleted
@@ -808,6 +875,44 @@ CREATE TABLE browser_sessions (
 CREATE UNIQUE INDEX "UQ_browser_sessions_tokenHash" ON browser_sessions("tokenHash");
 CREATE INDEX "IDX_browser_sessions_apiKeyId" ON browser_sessions("apiKeyId");
 CREATE INDEX "IDX_browser_sessions_expiresAt" ON browser_sessions("expiresAt");
+```
+
+---
+
+### 5.3.10 plugin_registry
+
+Stores serialized plugin registry metadata (`PluginRegistryEntry`: operator enablement, base config, session activation, and per-session config overrides) when `MAIN_DATABASE_TYPE=postgres`. On SQLite (`MAIN_DATABASE_TYPE=sqlite`), the table exists in the schema but `PluginStorageService` continues using `<dataDir>/plugins/registry.json`.
+
+In PostgreSQL HA mode:
+
+- **Boot hydration ordering:** `PluginLoaderService.onModuleInit` and `EngineFactory.onModuleInit` await `PluginStorageService` hydration before scanning installed packages or registering built-in engines, so a first-boot one-time idempotent import of an existing local `registry.json` into an empty `plugin_registry` table completes before built-in engine rows are written.
+- **Cross-replica consistency and resync:** mutations to wildcard/base and per-session plugin config serialize through PostgreSQL row-locked transactions (`SELECT ... FROM "plugin_registry" WHERE "pluginId" = $1 FOR UPDATE`) so concurrent replicas do not clobber disjoint keys or re-introduce stale values. Replicas broadcast changes over Redis pub/sub (`openwa:plugin-registry:changed`) and run a periodic 15-second resync fallback (`PLUGIN_REGISTRY_RESYNC_INTERVAL_MS` / `plugins.registryResyncIntervalMs`, default `15000` ms) to converge even if a Redis notification was dropped.
+- **Peer uninstall reconciliation:** when a plugin is uninstalled on one replica, remote reconciliation unloads its live runtime on peer pods; on-disk package directories under `PLUGINS_DIR` remain pod-local, so operators retiring a third-party plugin in HA should remove the bundle from peer pods or deploy an image without it so `scanAtBoot()` does not rediscover it on restart.
+- **Migrating from SQLite `main.sqlite`:** run `npm run migrate:main-to-postgres` (source install) or `node --run migrate:main-to-postgres:prod` (container image) before any node boots with `MAIN_DATABASE_TYPE=postgres` to copy `api_keys`, `audit_logs`, `plugin_registry`, and `plugin_kv` without overwriting rows already present (differences are reported; see [11.3](./11-operational-runbooks.md#runbook-migrate-main-database-sqlite-to-postgresql)).
+
+```sql
+CREATE TABLE plugin_registry (
+    "pluginId" VARCHAR(120) PRIMARY KEY,
+    "entryJson" TEXT NOT NULL,
+    "updatedAt" TIMESTAMP NOT NULL
+);
+```
+
+---
+
+### 5.3.11 plugin_kv
+
+Stores per-plugin `ctx.storage` key-value entries when `MAIN_DATABASE_TYPE=postgres`, enforcing `PLUGIN_STORAGE_MAX_BYTES` transactionally across replicas with a per-plugin PostgreSQL advisory lock. On SQLite (`MAIN_DATABASE_TYPE=sqlite`), `PluginStorageService` continues storing KV files under `<dataDir>/plugins/<pluginId>/`.
+
+```sql
+CREATE TABLE plugin_kv (
+    "pluginId" VARCHAR(120) NOT NULL,
+    "storageKey" VARCHAR(255) NOT NULL,
+    "valueJson" TEXT NOT NULL,
+    "byteSize" INTEGER NOT NULL,
+    "updatedAt" TIMESTAMP NOT NULL,
+    PRIMARY KEY ("pluginId", "storageKey")
+);
 ```
 
 ---
@@ -824,14 +929,15 @@ These indexes are the ones declared on the entities (see §5.3); the rows below 
 | Get session by name                                | `sessions.name` (UNIQUE)                                                                                                                  | High      |
 | List messages by session (paged)                   | `("sessionId", "createdAt")` composite                                                                                                    | Very High |
 | List a chat's messages (paged)                     | `IDX_messages_sessionId_chatId_createdAt`                                                                                                 | Very High |
-| Send-pacing chat history probes                    | `IDX_messages_sessionId_chatId_createdAt`                                                                                                 | Very High |
+| Send-pacing chat history probes                    | `IDX_messages_sessionId_chatId_createdAt`, `IDX_messages_sessionId_chatId_direction_createdAt`                                            | Very High |
 | Send-pacing daily outgoing counts                  | `IDX_messages_sessionId_direction_createdAt`                                                                                              | Very High |
 | Per-session message status counts                  | `IDX_messages_sessionId_status`                                                                                                           | Medium    |
 | Pending-message reaper sweep                       | `IDX_messages_status_createdAt`                                                                                                           | High      |
 | List messages by message time                      | `IDX_messages_session_timestamp_id` and its chat / direction variants                                                                     | High      |
 | Search / stats by chat                             | `"chatId"`                                                                                                                                | Medium    |
 | Ack/dedup a message                                | `UQ_messages_sessionId_waMessageId` (UNIQUE)                                                                                              | Very High |
-| Message stats over a date range                    | `IDX_messages_createdAt`                                                                                                                  | Medium    |
+| Message stats over a date range                    | `IDX_messages_createdAt`, `IDX_messages_createdAt_direction_sessionId`                                                                    | Medium    |
+| Archived-media cursor scans                        | `IDX_messages_mediaPath_createdAt_id` (partial)                                                                                           | Medium    |
 | Find a session's webhooks                          | `IDX_webhooks_sessionId`                                                                                                                  | Very High |
 | Webhook delivery-failure prune and list            | `IDX_webhook_delivery_failures_createdAt`, `IDX_webhook_delivery_failures_sessionId_createdAt`                                            | Medium    |
 | Batch orphan recovery, prune, and session reap     | `IDX_message_batches_status_created_at`, `IDX_message_batches_session_id_status`                                                          | Medium    |
@@ -851,8 +957,11 @@ CREATE INDEX        "IDX_messages_session_direction_timestamp_id" ON messages("s
 CREATE INDEX        "IDX_messages_sessionId_status"       ON messages("sessionId", status);
 CREATE INDEX        "IDX_messages_sessionId_direction_createdAt" ON messages("sessionId", direction, "createdAt");
 CREATE INDEX        "IDX_messages_status_createdAt"       ON messages(status, "createdAt");
+CREATE INDEX        "IDX_messages_createdAt_direction_sessionId" ON messages("createdAt", direction, "sessionId");
+CREATE INDEX        "IDX_messages_sessionId_chatId_direction_createdAt" ON messages("sessionId", "chatId", direction, "createdAt");
 CREATE UNIQUE INDEX "UQ_messages_sessionId_waMessageId"   ON messages("sessionId", "waMessageId");
 CREATE INDEX        "IDX_messages_createdAt"              ON messages("createdAt");
+CREATE INDEX        "IDX_messages_mediaPath_createdAt_id" ON messages("createdAt", id) WHERE "mediaPath" IS NOT NULL;
 
 -- webhooks: the dispatch path filters by session on every emitted event
 CREATE INDEX "IDX_webhooks_sessionId" ON webhooks("sessionId");
@@ -966,28 +1075,29 @@ flowchart LR
 
 OpenWA runs **two separate TypeORM connections**, each with its own migrations directory and CLI DataSource:
 
-| Connection | DataSource            | Migrations dir                  | Owns                                                                                                                                                                                                                                                                                                                                                      |
-| ---------- | --------------------- | ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **main**   | `data-source-main.ts` | `src/database/migrations-main/` | `api_keys`, `audit_logs`, `browser_sessions`, always SQLite (`./data/main.sqlite` by default)                                                                                                                                                                                                                                                             |
-| **data**   | `data-source.ts`      | `src/database/migrations/`      | `sessions`, `webhooks`, `messages`, `message_batches`, `templates`, `status_updates`, `automation_rules`, `webhook_delivery_failures`, `webhook_outbox_events`, `send_idempotency_keys`, the integration tables (`plugin_instances`, `ingress_events`, `conversation_mappings`, `integration_delivery_failures`), engine tables, SQLite **or** PostgreSQL |
+| Connection | DataSource            | Migrations dir                  | Owns                                                                                                                                                                                                                                                                                                                                                                                                        |
+| ---------- | --------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **main**   | `data-source-main.ts` | `src/database/migrations-main/` | `api_keys`, `audit_logs`, `browser_sessions`, `plugin_registry`, `plugin_kv`, SQLite by default (`./data/main.sqlite`) or opt-in PostgreSQL (`MAIN_DATABASE_TYPE=postgres`, ledger `migrations_main`)                                                                                                                                                                                                       |
+| **data**   | `data-source.ts`      | `src/database/migrations/`      | `sessions`, `webhooks`, `messages`, `message_batches`, `message_batch_results`, `templates`, `status_updates`, `automation_rules`, `pacing_chat_spellings`, `webhook_delivery_failures`, `webhook_outbox_events`, `send_idempotency_keys`, the integration tables (`plugin_instances`, `ingress_events`, `conversation_mappings`, `integration_delivery_failures`), engine tables, SQLite **or** PostgreSQL |
 
 Migrations are hand-authored and idempotent (`IF NOT EXISTS`) so they are safe to adopt on a database originally created by `synchronize`. The two connections differ in how schema is managed:
 
 - **data** — `synchronize` defaults **off**, so this connection is migration-managed by default. On PostgreSQL `migrationsRun` is hardcoded on, and `DATABASE_SYNCHRONIZE=true` is rejected outright at boot validation (it would drop the migration-created `body_ts` tsvector column that `/search` depends on). The PostgreSQL chain runs at boot under a session-level advisory lock, so replicas that start together apply it once (`src/database/pg-boot-migrations.ts`); a PgBouncer in transaction pooling mode runs each transaction on whichever server connection is free, so the lock does not stay with the session that took it: point the data connection at PostgreSQL directly or at a pooler in session mode. On SQLite there is no such rejection and `migrationsRun` is the inverse of `synchronize` — so an opted-in `DATABASE_SYNCHRONIZE=true` switches the data connection to entity-synchronized schema and turns its migration chain **off**. These still run at every boot, in this order: the deduplication of terminal `webhook_delivery_failures` rows (once that table exists), ahead of the schema synchronization; after it, the check of the SQLite full-text index with a rebuild when it no longer matches `messages` (the `RepairSqliteMessageFts` note in [§5.3.8](#538-other-data-connection-tables)); unless `SEARCH_ENABLED=false`, the search provider, which creates `messages_fts` when it is missing, re-indexes it when it holds rows `messages` no longer has, adds the rows it lacks and replaces its three sync triggers; and the conversion of legacy message types (`MessageTypeBackfillService`). With `SEARCH_CONTAINS_ENABLED=true` the provider also builds `messages_trgm` in batches once the HTTP listener is up, creating it when it is missing and emptying and refilling it when its row count or its triggers do not match.
 
-  The data connection sends no session setting in the startup packet, which PgBouncer refuses for `statement_timeout`: the zone, the runtime `statement_timeout` and a custom schema's `search_path` are set by a statement on each new connection, and the boot lock connection turns `statement_timeout` off the same way, so PgBouncer in session mode needs no `ignore_startup_parameters` entry.
+  The data connection sends no session setting in the startup packet, which PgBouncer refuses for `statement_timeout`: the zone and the date style, the runtime `statement_timeout` and a custom schema's `search_path` are set by a statement on each new connection, and the boot lock connection turns `statement_timeout` off the same way, so PgBouncer in session mode needs no `ignore_startup_parameters` entry.
 
-- **main**: migration-managed by default, like data: `migrations-main/` creates and upgrades `api_keys` / `audit_logs` at boot. The chain is idempotent, so a `main.sqlite` an earlier release built with synchronize is adopted in place on the first boot (rows kept, missing columns added, the ledger written). `MAIN_DATABASE_SYNCHRONIZE=true` additionally synchronizes after the chain, for development; it cannot add an entity column that has no migration yet, because the missing-column check below refuses the boot first, so write the migration in `migrations-main/`. Boot logs a warning when it is set under `NODE_ENV=production`. Before any provider reads the file, boot refuses to start (in both modes) when the ledger records a migration this release does not ship (a newer release upgraded the file) or when an entity column is still missing after the chain ran (an older release rebuilt the table, so its values are gone, or the column has no migration yet); the error names the migration or column. For a newer ledger or a rebuilt table, the remedy is restoring `main.sqlite` from the backup taken before the downgrade or upgrade; for a column with no migration yet, it is adding one in `migrations-main/`. For a table rebuilt without `api_keys.allowedChats` and no backup, stop the instance, delete that migration's ledger row from the file the error names (the `MAIN_DATABASE_NAME` path, `data/main.sqlite` by default) and start it. On a source install that is `sqlite3 data/main.sqlite "DELETE FROM migrations WHERE name = 'AddApiKeyAllowedChats1786600000000'"`. On the compose deployment the file lives in the `openwa-data` volume, not on the host, and a stopped container cannot be exec'd into, so run the CLI in a one-off container of the service: `docker compose stop openwa-api && docker compose run --rm --no-deps openwa-api sqlite3 /app/data/main.sqlite "DELETE FROM migrations WHERE name = 'AddApiKeyAllowedChats1786600000000'"` (with `MAIN_DATABASE_NAME` set, use that path under `/app`). On the Helm chart, scale the StatefulSet to 0 and start the `openwa-restore` helper pod on the release's data PVC as [11 - Runbook: Restore from Backup](./11-operational-runbooks.md#runbook-restore-from-backup) does, run `kubectl exec openwa-restore -- sqlite3 /app/data/main.sqlite "DELETE FROM migrations WHERE name = 'AddApiKeyAllowedChats1786600000000'"`, then delete the pod and scale back to 1. Then the chain re-creates `api_keys.allowedChats` empty, which means every chat, so re-apply each key's `allowedChats` before exposing the API. A file whose ledger does not record the lost column's migration (0.23.6 and 0.23.7 wrote the ledger only with `MAIN_DATABASE_SYNCHRONIZE=false`) is not detected: the column comes back empty, which means every chat, so each key's `allowedChats` must be re-applied. Never delete or rename a `migrations-main/` file: its ledger row would read as a newer release's.
+- **main**: migration-managed by default, like data: `migrations-main/` creates and upgrades `api_keys`, `audit_logs`, `browser_sessions`, `plugin_registry`, and `plugin_kv` at boot. When `MAIN_DATABASE_TYPE=postgres`, the chain records applied migrations in its own `migrations_main` ledger (isolated from `data`'s `migrations` table when sharing a database/schema), runs under a dedicated session advisory lock (`POSTGRES_MAIN_BOOT_MIGRATION_LOCK_KEYS`), pins every pooled connection to UTC, verifies columns via `information_schema.columns`, and rejects `MAIN_DATABASE_SYNCHRONIZE=true` at boot validation. On SQLite (the default), the chain is idempotent, so a `main.sqlite` an earlier release built with synchronize is adopted in place on the first boot (rows kept, missing columns added, the ledger written). `MAIN_DATABASE_SYNCHRONIZE=true` additionally synchronizes after the chain, for development; it cannot add an entity column that has no migration yet, because the missing-column check below refuses the boot first, so write the migration in `migrations-main/`. Boot logs a warning when it is set under `NODE_ENV=production`. Before any provider reads the file, boot refuses to start (in both modes) when the ledger records a migration this release does not ship (a newer release upgraded the file) or when an entity column is still missing after the chain ran (an older release rebuilt the table, so its values are gone, or the column has no migration yet); the error names the migration or column. For a newer ledger or a rebuilt table, the remedy is restoring `main.sqlite` from the backup taken before the downgrade or upgrade; for a column with no migration yet, it is adding one in `migrations-main/`. For a table rebuilt without `api_keys.allowedChats` and no backup, stop the instance, delete that migration's ledger row from the file the error names (the `MAIN_DATABASE_NAME` path, `data/main.sqlite` by default) and start it. On a source install that is `sqlite3 data/main.sqlite "DELETE FROM migrations WHERE name = 'AddApiKeyAllowedChats1786600000000'"`. On the compose deployment the file lives in the `openwa-data` volume, not on the host, and a stopped container cannot be exec'd into, so run the CLI in a one-off container of the service: `docker compose stop openwa-api && docker compose run --rm --no-deps openwa-api sqlite3 /app/data/main.sqlite "DELETE FROM migrations WHERE name = 'AddApiKeyAllowedChats1786600000000'"` (with `MAIN_DATABASE_NAME` set, use that path under `/app`). On the Helm chart, scale the StatefulSet to 0 and start the `openwa-restore` helper pod on the release's data PVC as [11 - Runbook: Restore from Backup](./11-operational-runbooks.md#runbook-restore-from-backup) does, run `kubectl exec openwa-restore -- sqlite3 /app/data/main.sqlite "DELETE FROM migrations WHERE name = 'AddApiKeyAllowedChats1786600000000'"`, then delete the pod and scale back to 1. Then the chain re-creates `api_keys.allowedChats` empty, which means every chat, so re-apply each key's `allowedChats` before exposing the API. A file whose ledger does not record the lost column's migration (0.23.6 and 0.23.7 wrote the ledger only with `MAIN_DATABASE_SYNCHRONIZE=false`) is not detected: the column comes back empty, which means every chat, so each key's `allowedChats` must be re-applied. Never delete or rename a `migrations-main/` file: its ledger row would read as a newer release's.
 
 ### Migration Files
 
 ```
-src/database/migrations-main/      # main connection (auth + audit, SQLite)
+src/database/migrations-main/      # main connection (auth, audit, plugins; SQLite or PostgreSQL)
 ├── 1779900000000-CreateAuthAuditTables.ts   # creates api_keys + audit_logs
 ├── 1786600000000-AddApiKeyAllowedChats.ts   # adds api_keys.allowedChats
 ├── 1786610000000-DropSynchronizeIndexDuplicates.ts  # drops synchronize-named duplicate indexes
 ├── 1792000000000-CreateBrowserSessions.ts   # creates browser_sessions (HttpOnly dashboard cookie store)
-└── 1794000000000-AddApiKeyDeniedPermissions.ts  # adds api_keys.deniedPermissions (capability blocklist)
+├── 1794000000000-AddApiKeyDeniedPermissions.ts  # adds api_keys.deniedPermissions (capability blocklist)
+└── 1795000000000-CreatePluginRegistryAndKvTables.ts  # creates plugin_registry + plugin_kv for shared plugin state
 
 src/database/migrations/           # data connection (pluggable)
 ├── 1770108659848-AddMessageStatus.ts
@@ -1044,7 +1154,13 @@ src/database/migrations/           # data connection (pluggable)
 ├── 1792000000000-AddMessageEngineRef.ts   # messages.engineRef, the engine's chat of a message a hook filed under another
 ├── 1792100000000-AddWebhookOutboxEngineRef.ts   # webhook_outbox_events.engineRef, the same for the message a delivery carries
 ├── 1792200000000-AddMessageEchoOf.ts   # messages.echoOf, the echo row an API send's row is still to be merged onto
-└── 1792300000000-AddIntegrationDeliveryFailureClaimedAt.ts   # integration_delivery_failures.claimedAt, when a redrive took the row for its dispatch
+├── 1792300000000-AddIntegrationDeliveryFailureClaimedAt.ts   # integration_delivery_failures.claimedAt, when a redrive took the row for its dispatch
+├── 1792400000000-AddPacingChatSpellings.ts   # pacing_chat_spellings, the chat ids send pacing reads as one contact
+├── 1792500000000-AddChatStateDeletionFloor.ts   # chat_states.deletionFloor (the date of a deletion a message has since re-created the chat of)
+├── 1792600000000-AddMessageBatchResultsAndMessageIndexes.ts   # message_batch_results child table + messages stats/pacing/mediaPath indexes + drops redundant messages(status) index
+├── 1792700000000-AddSessionPairedNode.ts   # nullable sessions.pairedNodeId (varchar(190)) + pairedNodeUrl (varchar(2048)) per-node credential affinity
+├── 1792800000000-ScopeTerminalWebhookFailureIndexByEvent.ts   # scopes UQ_webhook_delivery_failures_terminal by (webhookId, idempotencyKey, event)
+└── 1792900000000-AddSessionPairedCredential.ts   # nullable sessions.pairedCredential (varchar(64)) + pairedCredentialAt (timestamp/text) READY-bound credential fingerprint
 ```
 
 > [!NOTE]
@@ -1079,7 +1195,7 @@ export class AddMessagesWaMessageIdUnique1781300000000 implements MigrationInter
 
 ### Retention Policies
 
-Seven tables have an automated _time-based_ retention job, across six services: **`audit_logs`**, **`status_updates`**, **`webhook_delivery_failures`**, **`webhook_outbox_events`** (settled rows only), **`ingress_events`**, **`integration_delivery_failures`** and **`send_idempotency_keys`**. Separately, **`baileys_stored_messages`** is capped per session rather than by age: each write keeps the newest `BAILEYS_MESSAGE_STORE_LIMIT` rows (default 5000) for that session and deletes the rest. Everything else is kept indefinitely (api keys, sessions, webhooks, pending and processing batches, templates, plugin instances, chat states, automation rules) and is removed only by user action (e.g. deleting a session) or operational backup/restore. Conversation mappings and lid mappings are kept indefinitely as well, and deleting a session leaves them in place on purpose: a re-paired session is rebound to its provider conversations, and lid mappings are a global cache (see [`DELETE /api/sessions/:sessionId`](./06-api-specification.md#delete-apisessionssessionid)). An unlink of a Baileys session's account, through `POST /api/sessions/:sessionId/logout` or initiated by WhatsApp, also deletes that session's `baileys_stored_messages` and `chat_states` rows (see that route in [06 - API Specification](./06-api-specification.md)). Two more, `messages` and finished `message_batches`, have an opt-in time-based job (`MESSAGE_RETENTION_DAYS`, off by default); until it is set they are kept indefinitely too.
+Seven tables have an automated _time-based_ retention job, across six services: **`audit_logs`**, **`status_updates`**, **`webhook_delivery_failures`**, **`webhook_outbox_events`** (settled rows only), **`ingress_events`**, **`integration_delivery_failures`** and **`send_idempotency_keys`**. Separately, **`baileys_stored_messages`** is capped per session rather than by age: each write keeps the newest `BAILEYS_MESSAGE_STORE_LIMIT` rows (default 5000) for that session and deletes the rest. Everything else is kept indefinitely (api keys, sessions, webhooks, pending and processing batches, templates, plugin instances, chat states, automation rules, send-pacing chat spellings) and is removed only by user action (e.g. deleting a session) or operational backup/restore. Conversation mappings and lid mappings are kept indefinitely as well, and deleting a session leaves them in place on purpose: a re-paired session is rebound to its provider conversations, and lid mappings are a global cache (see [`DELETE /api/sessions/:sessionId`](./06-api-specification.md#delete-apisessionssessionid)). An unlink of a Baileys session's account, through `POST /api/sessions/:sessionId/logout` or initiated by WhatsApp, also deletes that session's `baileys_stored_messages` and `chat_states` rows (see that route in [06 - API Specification](./06-api-specification.md)). Two more, `messages` and finished `message_batches`, have an opt-in time-based job (`MESSAGE_RETENTION_DAYS`, off by default); until it is set they are kept indefinitely too.
 
 | Data Type                     | Default Retention | Configurable                                                    |
 | ----------------------------- | ----------------- | --------------------------------------------------------------- |
@@ -1131,7 +1247,7 @@ The other interval-based prunes are the same shape: one prune at startup, then a
 - **`messages`** and finished **`message_batches`**: `MessageRetentionService` (`src/modules/message/message-retention.service.ts`), window `MESSAGE_RETENTION_DAYS` (default 0, which keeps everything; boot rejects a value above 36500). Messages are deleted by `createdAt` in batches of 500 ids, at most 200 batches per run, so a run deletes at most 100,000 messages, and finished batches the same way; a run that hits either limit logs a warning and is followed by another a minute later until the backlog is cleared. Pending and processing batches are never pruned. Once enabled, send pacing treats a contact silent for longer than the window as a new (cold) contact again, stats totals and search results shrink, archived media files are reclaimed by the chat-media orphan sweep, and a history sync does not write back messages older than the window. Search plugins get no `message:deleted` for pruned rows, so an external index keeps its copies.
 - **`send_idempotency_keys`**: `SendIdempotencyService` (`src/modules/message/idempotency/send-idempotency.service.ts`) deletes rows past `expiresAt` (24 hours after the claim) on an hourly `setInterval`, with no startup run: a claim that collides with an expired row deletes it and claims the key itself, so a late prune never blocks a send.
 
-Every prune above, the audit-log cleanup included, removes its backlog in statements of 500 ids (`pruneInBatches`, `src/common/utils/batched-prune.ts`) and not in one. SQLite runs a statement on the event loop, so one `DELETE` over a backlog (a start after a long stop, a shorter window, receivers that were down for days) held the whole process for as long as it ran, and on PostgreSQL one that outlasts `statement_timeout` is cancelled and never shrinks the backlog. On SQLite the prune pauses 5 ms between statements, so requests are answered during it; on PostgreSQL one read of up to 10,000 ids feeds twenty statements. A service that is shutting down ends its prune at the next statement, and the rows it did not reach wait for the next run.
+Every prune above, the audit-log cleanup included, removes its backlog in statements of 500 ids (`pruneInBatches`, `src/common/utils/batched-prune.ts`) and not in one. SQLite runs a statement on the event loop, so one `DELETE` over a backlog (a start after a long stop, a shorter window, receivers that were down for days) held the whole process for as long as it ran, and on PostgreSQL one that outlasts `statement_timeout` is cancelled and never shrinks the backlog. On SQLite a statement also stops at 4 MiB of stored payload, a larger row going alone, since it reads every page of the rows it frees; the audit log and `send_idempotency_keys` hold no payload. On SQLite the prune pauses 5 ms between statements, so requests are answered during it; on PostgreSQL one read of up to 10,000 ids feeds twenty statements. A service that is shutting down ends its prune at the next statement, and the rows it did not reach wait for the next run.
 
 ### Status-Update TTL Sweep
 

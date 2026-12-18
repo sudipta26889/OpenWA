@@ -1,7 +1,7 @@
 import { Injectable, HttpException, HttpStatus, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectRepository, InjectDataSource } from '@nestjs/typeorm';
-import { Repository, DataSource, FindOptionsWhere, IsNull, type UpdateResult } from 'typeorm';
+import { Repository, DataSource, FindOptionsWhere, IsNull, Not, type EntityManager, type UpdateResult } from 'typeorm';
 import { Session, SessionStatus } from './entities/session.entity';
 import { EngineFactory } from '../../engine/engine.factory';
 import { EngineRegistry } from '../../engine/engine-registry.service';
@@ -41,9 +41,11 @@ import {
   StopMarks,
   type StopHooks,
 } from './session-engine-controls';
-import { SessionOwnershipService, nodeOwnsSession } from './session-ownership.service';
+import { SessionOwnershipService, nodeOwnsSession, normalizeNodeUrl } from './session-ownership.service';
+import { credentialState, type CredentialState, type CredentialStateRow } from './session-credential-state';
 import { PhoneWrites } from './session-phone-writes';
 import { SessionRows } from './session-row-park';
+import { clampCodePoints, SESSION_PUSH_NAME_MAX_LENGTH } from './push-name.util';
 import { RecoveryQueue } from '../../common/utils/recovery-queue';
 
 /**
@@ -120,9 +122,11 @@ export const QR_AUDIT_READERS_PER_CODE = 32;
 export function resolveReconnectConfig(
   config: { maxReconnectAttempts?: unknown; reconnectBaseDelay?: unknown } | null,
 ): { maxAttempts: number; baseDelay: number } {
-  // null, undefined and a blank string mean "unset" (GET /config reports the unlimited default as null), not
-  // the 0 that Number() makes of them; a numeric string a create body stored still coerces.
-  const toNumber = (v: unknown): number => (v == null || (typeof v === 'string' && v.trim() === '') ? NaN : Number(v));
+  // null, undefined, blank strings, and non-numeric types (booleans, arrays, objects, symbols)
+  // mean "unset" (GET /config reports the unlimited default as null), not the 0/1/TypeError that
+  // Number() makes of them; a numeric string a create body stored still coerces.
+  const toNumber = (v: unknown): number =>
+    typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN;
   const baseRaw = toNumber(config?.reconnectBaseDelay);
   // Floored like maxAttempts: a row stored before the create body was validated can hold a fraction, and
   // GET /config reports this value to clients that decode it as an integer.
@@ -233,7 +237,7 @@ const TERMINAL_UNLINK_REASONS = new Set(['LOGOUT', 'UNPAIRED', 'UNPAIRED_IDLE', 
 export function readyRowUpdate(phone: string, pushName: string, at: Date) {
   return {
     status: SessionStatus.READY,
-    ...(phone ? { phone, pushName } : {}),
+    ...(phone ? { phone, pushName: clampCodePoints(pushName, SESSION_PUSH_NAME_MAX_LENGTH) } : {}),
     connectedAt: at,
     lastActiveAt: at,
   };
@@ -331,6 +335,10 @@ export class SessionEngineLifecycle {
   // session's (see SessionEngineWiringHost.keepsRetired). Dropped when the session is deleted, when its claim is lost to
   // a peer, and when an engine of it clears an unlink.
   private readonly keepingRetired = new Map<string, WeakSet<IWhatsAppEngine>>();
+  // Engines that have reached READY at least once. Monotonic per engine instance: a transient
+  // disconnect clears reconnectState.readyAt, so clearPairedNodeAfterRelink checks this set
+  // instead of readyAt to avoid wiping freshly persisted paired-node affinity.
+  private readonly everReadyEngines = new WeakSet<IWhatsAppEngine>();
 
   // The ONE-SHOT budget for an automatic stuck-auth credential reset, hoisted out of the adapter
   // instance and keyed by session id. recoverFromStuckAuth() (a generation that authenticated but
@@ -448,7 +456,8 @@ export class SessionEngineLifecycle {
       isLiveEngine: (id, engine) => this.isLiveEngine(id, engine),
       isOperatorTeardown: (id, engine) => this.operatorTeardowns.get(id) === engine,
       ownsSession: id => this.ownsSession(id),
-      keepsRetired: (id, engine) => this.keepingRetired.get(id)?.has(engine) === true,
+      keepsRetired: (id, engine) =>
+        !this.ownership?.hasLostLease?.(id) && this.keepingRetired.get(id)?.has(engine) === true,
       forgetRetired: id => {
         this.keepingRetired.delete(id);
       },
@@ -522,15 +531,19 @@ export class SessionEngineLifecycle {
       rows: this.rows,
       cancelReconnect: id => this.cancelReconnect(id),
       retryFailedStart: (id, session) => this.retryFailedStart(id, session),
+      hasEngineBeenReady: engine => this.everReadyEngines.has(engine),
       initializeEngine: (id, session) => this.initializeEngine(id, session),
       isSessionRetired: id => this.isSessionRetired(id),
       nodeId: this.ownership?.nodeId,
+      ownsPairing: this.ownership ? row => this.ownership!.ownsPairing(row) : undefined,
       bindingEpoch: id => this.bindingEpochs.get(id) ?? 0,
       forgetBindingEpoch: id => {
         this.bindingEpochs.delete(id);
         this.phoneWrites.forget(id);
         this.rows.forget(id);
         this.keepingRetired.delete(id);
+        this.eventWiring.forget(id);
+        this.watchdog.clear(id);
       },
       retireKeeping: (id, engine) => this.retireKeeping(id, engine),
       forgetClaim: (id, ownsClaim) => this.ownership?.forget(id, ownsClaim),
@@ -560,8 +573,26 @@ export class SessionEngineLifecycle {
   // settlement profile the inline methods had (the Task-1 delegate rule above).
 
   /** Delegate: SessionEngineControls.start. */
-  start(id: string, options?: { explicit?: boolean; stoppedSince?: () => boolean }): Promise<Session> {
+  start(
+    id: string,
+    options?: { explicit?: boolean; relink?: boolean; stoppedSince?: () => boolean },
+  ): Promise<Session> {
     return this.controls.start(id, options);
+  }
+
+  /** Whether this node's local auth volume holds persisted credentials for `id` under the active engine. */
+  hasLocalCredentials(id: string): boolean {
+    return this.engineFactory.hasAuthCredentials(id);
+  }
+
+  /** Whether the wired EngineFactory exposes credential fingerprinting for superseded-credential checks. */
+  hasCredentialFingerprint(): boolean {
+    return typeof this.engineFactory.credentialFingerprint === 'function';
+  }
+
+  /** Classify local credentials for `id` against the session row's recorded pairing fingerprint. */
+  credentialState(id: string, row: CredentialStateRow): CredentialState {
+    return credentialState(this.engineFactory, id, row);
   }
 
   /** Delegate: SessionEngineControls.stop. */
@@ -615,6 +646,11 @@ export class SessionEngineLifecycle {
   /** Delegate: SessionEngineControls.holdDelete. */
   holdDelete(id: string): () => void {
     return this.controls.holdDelete(id);
+  }
+
+  /** Delegate: SessionEngineControls.refuseDeleteDuringRestore. */
+  refuseDeleteDuringRestore(id: string, manager?: EntityManager): Promise<void> | undefined {
+    return this.controls.refuseDeleteDuringRestore(id, manager);
   }
 
   /**
@@ -850,10 +886,7 @@ export class SessionEngineLifecycle {
     if (!this.ownsSession(id)) return false;
     if (!this.ownership) return true;
     try {
-      if (typeof this.ownership.hasLiveOwnClaim === 'function') {
-        return await this.ownership.hasLiveOwnClaim(id);
-      }
-      return await this.sessionRepository.exists({ where: { id, nodeId: this.ownership.nodeId } });
+      return await this.ownership.hasLiveOwnClaim(id);
     } catch (error) {
       this.logger.warn('Failed to confirm row ownership before emitting engine side effects', {
         sessionId: id,
@@ -1044,7 +1077,7 @@ export class SessionEngineLifecycle {
           try {
             ({ affected } = await this.sessionRepository.update(ours, { status: SessionStatus.DISCONNECTED }));
           } catch (error) {
-            this.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, error, { owners: this.rows.owners() });
+            this.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, error, { owners: this.rows.owners(true) });
             throw error;
           } finally {
             live.end();
@@ -1159,6 +1192,7 @@ export class SessionEngineLifecycle {
       });
       return;
     }
+    this.everReadyEngines.add(engine);
 
     // Clear any stale failure reason on success. READY also ends the pending attempt: a reconnect
     // still armed (the watchdog reported this engine, then it recovered on its own) would tear the
@@ -1254,6 +1288,22 @@ export class SessionEngineLifecycle {
         error: err instanceof Error ? err.message : String(err),
       });
     const statusLive = this.rows.begin(id, 'status');
+    const pairedCredential = this.engineFactory.credentialFingerprint?.(id) || null;
+    const pairedCredentialAt = pairedCredential ? at : null;
+    const pairedAffinity = this.ownership
+      ? {
+          pairedNodeId: this.ownership.nodeId,
+          pairedNodeUrl: this.ownership.nodeUrl ? normalizeNodeUrl(this.ownership.nodeUrl) : null,
+          pairedCredential,
+          pairedCredentialAt,
+        }
+      : undefined;
+    const parkedPairedAffinity = pairedAffinity
+      ? {
+          ...pairedAffinity,
+          pairedCredentialAt: pairedCredentialAt ? pairedCredentialAt.toISOString() : null,
+        }
+      : undefined;
     const writeStatus = (): Promise<UpdateResult> => {
       const statusKept = this.rows.kept(id, 'status');
       return this.sessionRepository.update(where, { status, connectedAt, lastActiveAt }).then(
@@ -1279,14 +1329,46 @@ export class SessionEngineLifecycle {
           const live = this.rows.begin(id, 'phone');
           const issue = (): Promise<void> => {
             const bindingKept = this.rows.kept(id, 'phone');
-            return this.sessionRepository.update(where, binding).then(
+            return this.sessionRepository.update(where, { ...binding, ...pairedAffinity }).then(
               result => {
                 live.end();
                 const landed = (result as { affected?: number } | undefined)?.affected !== 0;
                 if (landed) this.rows.landed(id, 'phone', linked, bindingKept);
               },
               (error: unknown) => {
-                this.rows.keepSet(id, 'phone', linked, error, { owners, with: { pushName: binding.pushName } });
+                this.rows.keepSet(id, 'phone', linked, error, {
+                  owners,
+                  with: { pushName: binding.pushName, ...parkedPairedAffinity },
+                });
+                live.end();
+                throw error;
+              },
+            );
+          };
+          return live.wait ? live.wait.then(issue) : issue();
+        })
+        .catch(persistFailed);
+    } else if (pairedAffinity) {
+      // Serialized with logout, terminal unlink, and parked phone writes so a READY that could not report
+      // the phone number still fences on phone IS NOT NULL and strips any superseded paired-node affinity.
+      const boundWhere: FindOptionsWhere<Session> = {
+        id,
+        nodeId: pairedAffinity.pairedNodeId,
+        phone: Not(IsNull()),
+      };
+      void this.phoneWrites
+        .run(id, () => {
+          const live = this.rows.begin(id, 'phone');
+          const issue = (): Promise<void> => {
+            const superseded = this.rows.kept(id, 'phone');
+            return this.sessionRepository.update(boundWhere, pairedAffinity).then(
+              result => {
+                live.end();
+                const landed = (result as { affected?: number } | undefined)?.affected !== 0;
+                if (landed) this.rows.pairedNodeWritten(id, superseded);
+              },
+              (error: unknown) => {
+                this.rows.keepPairedAffinity(id, parkedPairedAffinity!, error, { owners });
                 live.end();
                 throw error;
               },
@@ -1333,10 +1415,11 @@ export class SessionEngineLifecycle {
    * not land after this one.
    */
   private handleEnginePushName(id: string, engine: IWhatsAppEngine, pushName: string): void {
-    if (!pushName || !this.isLiveEngine(id, engine) || !this.ownsSession(id)) return;
+    const clamped = pushName ? clampCodePoints(pushName, SESSION_PUSH_NAME_MAX_LENGTH) : '';
+    if (!clamped || !this.isLiveEngine(id, engine) || !this.ownsSession(id)) return;
     const where = this.ownedRowWhere(id);
     void this.phoneWrites
-      .run(id, () => this.sessionRepository.update(where, { pushName }))
+      .run(id, () => this.sessionRepository.update(where, { pushName: clamped }))
       .then(() => this.rows.pushNameWritten(id))
       .catch(err =>
         this.logger.warn('Failed to store the synced push name', {
@@ -1648,7 +1731,16 @@ export class SessionEngineLifecycle {
         const live = this.rows.begin(id, 'phone');
         const issue = (): Promise<void> => {
           const superseded = this.rows.kept(id, 'phone');
-          return this.sessionRepository.update(where, { phone: null }).then(
+          const patch = this.ownership
+            ? {
+                phone: null,
+                pairedNodeId: null,
+                pairedNodeUrl: null,
+                pairedCredential: null,
+                pairedCredentialAt: null,
+              }
+            : { phone: null };
+          return this.sessionRepository.update(where, patch).then(
             result => {
               live.end();
               if ((result as { affected?: number } | undefined)?.affected !== 0) {
@@ -1656,7 +1748,19 @@ export class SessionEngineLifecycle {
               }
             },
             (error: unknown) => {
-              this.rows.keepSet(id, 'phone', null, error, { owners: this.rows.owners() });
+              this.rows.keepSet(id, 'phone', null, error, {
+                owners: this.rows.owners(ownRowsOnly),
+                ...(this.ownership
+                  ? {
+                      with: {
+                        pairedNodeId: null,
+                        pairedNodeUrl: null,
+                        pairedCredential: null,
+                        pairedCredentialAt: null,
+                      },
+                    }
+                  : {}),
+              });
               live.end();
               throw error;
             },
@@ -1915,24 +2019,31 @@ export class SessionEngineLifecycle {
    * A peer writes no local stop mark, and delete() drops its own mark before a slow init resolves,
    * so the post-init decision also reads the durable record and the current claim.
    */
-  private async isSessionRetired(id: string): Promise<boolean> {
+  private async isSessionRetired(id: string, { renewLapsed = false } = {}): Promise<boolean> {
     if (this.stoppingSessions.has(id)) {
       return true;
     }
-    if (this.ownership?.isPostgres) {
-      return !(await this.ownership.hasLiveOwnClaim(id));
+    if (this.ownership) {
+      if (this.ownership.isPostgres) {
+        if (await this.ownership.hasLiveOwnClaim(id)) return false;
+        return renewLapsed ? !(await this.ownership.renewOwnClaimIfUncontested(id)) : true;
+      }
+      const session = await this.sessionRepository.findOne({ where: { id } });
+      if (
+        session == null ||
+        !!session.desiredState ||
+        session.nodeId !== this.ownership.nodeId ||
+        session.leaseExpiresAt == null
+      ) {
+        return true;
+      }
+      if (session.leaseExpiresAt > new Date()) {
+        return false;
+      }
+      return renewLapsed ? !(await this.ownership.renewOwnClaimIfUncontested(id)) : true;
     }
     const session = await this.sessionRepository.findOne({ where: { id } });
-    return (
-      session == null ||
-      !!session.desiredState ||
-      !!(
-        this.ownership &&
-        (session.nodeId !== this.ownership.nodeId ||
-          session.leaseExpiresAt == null ||
-          session.leaseExpiresAt <= new Date())
-      )
-    );
+    return session == null || !!session.desiredState;
   }
 
   /**
@@ -2025,7 +2136,7 @@ export class SessionEngineLifecycle {
         // On a transient DB error, keep the existing retry path rather than aborting a healthy reconnect.
         let preInitRetired: boolean;
         try {
-          preInitRetired = await this.isSessionRetired(id);
+          preInitRetired = await this.isSessionRetired(id, { renewLapsed: true });
         } catch {
           preInitRetired = false;
         }
@@ -2074,11 +2185,11 @@ export class SessionEngineLifecycle {
       // force-kill the session we just recovered. On a read error, assume not-retired and keep it.
       let retired: boolean;
       try {
-        retired = await this.isSessionRetired(id);
+        retired = await this.isSessionRetired(id, { renewLapsed: true });
       } catch {
         retired = false;
       }
-      if (retired) {
+      if (retired || !this.ownsSession(id)) {
         // The read can outlive this attempt. Only its captured engine is ours to retire, and only while it
         // is still the live one (retireLaunchedEngine checks), so a peer's row is not written over.
         if (mine) await this.controls.retireLaunchedEngine(id, mine);

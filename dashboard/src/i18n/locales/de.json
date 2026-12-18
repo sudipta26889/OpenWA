@@ -3,7 +3,8 @@
     "connectionLost": {
       "title": "Serververbindung unterbrochen",
       "message": "Der Backend-Server ist nicht erreichbar. Bitte prüfe, ob der Server läuft."
-    }
+    },
+    "requestTimeout": "Das Gateway hat nicht rechtzeitig geantwortet. Eine Änderung wurde möglicherweise trotzdem angewendet: prüfe dies, bevor du es erneut versuchst."
   },
   "common": {
     "appName": "OpenWA",
@@ -164,6 +165,7 @@
       "itemCount_other": "{{count}} Updates",
       "empty": "Kein Kontakt hat einen aktiven Status.",
       "loadError": "Statusmeldungen konnten nicht geladen werden.",
+      "readBlocked": "Dieser Schlüssel kann keine Statusmeldungen lesen. Er kann dennoch einen Status posten.",
       "mediaUnavailable": "Medien nicht verfügbar",
       "compose": "Status posten",
       "composeText": "Text",
@@ -189,7 +191,13 @@
       "post": "Posten",
       "posted": "Status gepostet",
       "postFailed": "Status konnte nicht gepostet werden",
-      "imageFile": "Statusbild"
+      "postUncertain": "Der Status wurde möglicherweise gepostet. Prüfe deinen Status, bevor du erneut postest.",
+      "imageFile": "Statusbild",
+      "manualRecipientPlaceholder": "Telefonnummer oder JID (z. B. +628123456789)",
+      "manualRecipientsEmpty": "Füge mindestens eine Telefonnummer oder JID hinzu.",
+      "invalidRecipient": "Gib eine gültige Telefonnummer mit Landesvorwahl oder eine WhatsApp-ID (@c.us, @s.whatsapp.net oder @lid) ein.",
+      "addRecipient": "Hinzufügen",
+      "removeRecipient": "{{recipient}} entfernen"
     },
     "channels": {
       "notSupported": "Kanäle werden von der Baileys-Engine nicht unterstützt.",
@@ -208,7 +216,9 @@
       "clickButton": "Schaltfläche konnte nicht angeklickt werden",
       "fileTooLarge": "Die Datei ist zu groß (max. 18 MB)",
       "searchHitSessionNotReady": "Die Sitzung dieser Nachricht ist nicht verbunden",
-      "searchHitChatNotListed": "Der Chat dieser Nachricht wurde in der Liste nicht gefunden"
+      "searchHitChatNotListed": "Der Chat dieser Nachricht wurde in der Liste nicht gefunden",
+      "sendUncertainTitle": "Zustellstatus unklar",
+      "sendUncertain": "Ergebnis unklar. Prüfe den Chat, bevor du erneut sendest."
     },
     "loadMessagesError": "Nachrichten konnten nicht geladen werden. Prüfe die Serverprotokolle.",
     "messageStatus": {
@@ -221,6 +231,13 @@
     "today": "Heute",
     "switchSession": "Sitzung wechseln",
     "searchMessages": "Nachrichten durchsuchen",
+    "alerts": {
+      "toggle": "Hinweise bei neuen Nachrichten für diese Sitzung",
+      "blocked": "Benachrichtigungen sind für diese Website blockiert, daher ertönt nur der Ton. Erlaube sie in den Website-Einstellungen des Browsers, um zu sehen, wer geschrieben hat.",
+      "unsupported": "Dieser Browser kann keine Benachrichtigungen anzeigen, daher ertönt nur der Ton.",
+      "insecure": "Browser-Benachrichtigungen brauchen das Dashboard über HTTPS oder auf localhost, daher ertönt nur der Ton."
+    },
+    "tooManySubscriptions": "Einige Live-Updates und Hinweise fehlen: Diese Verbindung folgt zu vielen Sitzungen. Schalte die Hinweise für andere Sitzungen aus oder verringere die Zahl der Sitzungen.",
     "clearSearch": "Suche leeren",
     "filters": {
       "label": "Chats filtern",
@@ -260,6 +277,7 @@
       "create": "Gruppe erstellen",
       "created": "Gruppe „{{name}}“ erstellt",
       "createFailed": "Gruppe konnte nicht erstellt werden",
+      "createUncertain": "Die Gruppe wurde möglicherweise erstellt. Prüfe deine Chats, bevor du es erneut versuchst.",
       "removeParticipant": "{{name}} entfernen"
     },
     "sessionPicker": {
@@ -282,6 +300,7 @@
       "name": "Gruppenname",
       "picture": "Gruppenbild",
       "pictureHint": "Klicke auf dieses Feld, um ein neues Gruppenbild auszuwählen.",
+      "pictureUnsupported": "Es werden nur JPEG-, PNG- und WebP-Bilder unterstützt.",
       "readOnlyHint": "Nur Gruppen-Admins können diese Gruppe ändern.",
       "description": "Beschreibung",
       "descriptionPlaceholder": "Gruppenbeschreibung (optional)",
@@ -393,7 +412,8 @@
     "help": "Brauchst du Hilfe?",
     "viewDocs": "Dokumentation ansehen",
     "footer": "Mit ❤️ erstellt von Yudhi Armyndharis und der OpenWA-Community",
-    "version": "v{{version}} · {{date}}"
+    "version": "v{{version}} · {{date}}",
+    "logoutIncomplete": "Die Abmeldung hat das Gateway nicht erreicht. Dein Browser-Sitzungscookie ist möglicherweise noch aktiv, bis du dich erneut anmeldest oder die Website-Cookies löschst."
   },
   "dashboard": {
     "title": "Dashboard",
@@ -605,6 +625,12 @@
       "teardownPending": "Ein Anmeldedatenabbau für diese Sitzung läuft noch. Warte einen Moment und versuche es erneut.",
       "errorTitle": "Start fehlgeschlagen"
     },
+    "relink": {
+      "title": "Sitzung auf diesem Knoten neu verknüpfen",
+      "message": "Dieser Knoten hat keine verwendbaren gespeicherten Anmeldedaten für die Sitzung <strong>\"{{name}}\"</strong>. Möglicherweise befinden sie sich auf einem anderen Knoten.",
+      "warning": "Beim erneuten Verknüpfen wird auf diesem Knoten eine neue Kopplung mit einem neuen QR-Code oder Kopplungscode gestartet. Auf einem anderen Knoten gespeicherte Anmeldedaten werden dort nicht entfernt, und das von dort verknüpfte Gerät bleibt auf dem Telefon, bis du es unter Verknüpfte Geräte entfernst.",
+      "confirm": "Sitzung neu verknüpfen"
+    },
     "restriction": {
       "reachout_timelock": "Neue Chats blockiert",
       "tos_block": "Von WhatsApp gesperrt",
@@ -713,6 +739,7 @@
       "presence.update": "Wenn ein abonnierter Chat online geht, tippt oder offline geht",
       "event.response": "Wenn ein Gast auf eine WhatsApp-Veranstaltung antwortet (Zusage, Absage, Vielleicht) (nur Baileys)",
       "poll.vote": "Wenn jemand bei einer Umfrage Optionen auswählt oder abwählt",
+      "chat.update": "Wenn ein Chat stummgeschaltet oder archiviert wird oder dies aufgehoben wird",
       "group.join": "Wenn Teilnehmer einer Gruppe beitreten oder hinzugefügt werden",
       "group.leave": "Wenn Teilnehmer eine Gruppe verlassen oder entfernt werden",
       "group.update": "Wenn sich Name, Beschreibung oder Einstellungen einer Gruppe ändern",
@@ -877,7 +904,9 @@
       "restricted": "{{count}} ausgewählt",
       "save": "Speichern",
       "choose": "Sitzungen wählen",
-      "leaveAll": "Für alle Sitzungen belassen"
+      "leaveAll": "Für alle Sitzungen belassen",
+      "tooMany": "Zu viele Sitzungen ({{count}}): Ein Schlüssel darf höchstens {{max}} auflisten.",
+      "invalid": "Keine Sitzungs-ID, die ein Schlüssel aufnehmen kann: {{value}}. Wähle sie ab."
     },
     "edit": {
       "title": "Schlüsselzugriff bearbeiten",
@@ -894,7 +923,12 @@
     "ips": {
       "label": "Erlaubte IP-Adressen (optional)",
       "hint": "Eine IP-Adresse oder ein CIDR-Bereich pro Zeile. Leer lassen, um jede Adresse zuzulassen.",
-      "invalid": "Keine IPv4-Adresse und kein CIDR-Bereich: {{value}}"
+      "invalid": "Keine IPv4-Adresse und kein CIDR-Bereich: {{value}}",
+      "ownCreateHint": "Eine IP-Adresse oder ein CIDR-Bereich pro Zeile, innerhalb der Liste deines aktuellen API-Schlüssels. Leer lassen, um diese Liste zu übernehmen.",
+      "ownCreateNamedHint": "Eine IP-Adresse oder ein CIDR-Bereich pro Zeile, innerhalb der Liste deines aktuellen API-Schlüssels. Diese Liste ist länger, als ein neuer Schlüssel übernehmen kann, daher darf dieses Feld nicht leer bleiben.",
+      "ownEditHint": "Eine IP-Adresse oder ein CIDR-Bereich pro Zeile, innerhalb der Liste deines aktuellen API-Schlüssels. Die Liste dieses Schlüssels darf nicht leer bleiben.",
+      "outsideOwn": "Nicht innerhalb der Liste deines aktuellen API-Schlüssels: {{value}}",
+      "tooMany": "Zu viele IP-Adressen und -Bereiche ({{count}}): Ein Schlüssel darf höchstens {{max}} auflisten."
     },
     "chats": {
       "label": "Chat-Zugriff (optional)",
@@ -907,7 +941,10 @@
       "label": "Läuft ab am (optional)",
       "hint": "In der Zeitzone dieses Browsers. Leer lassen für einen Schlüssel, der nie abläuft.",
       "clear": "Ablauf entfernen",
-      "invalid": "Datum und Uhrzeit vollständig eingeben, höchstens bis zum Jahr 9999, oder das Feld leeren, damit der Schlüssel nie abläuft."
+      "invalid": "Datum und Uhrzeit vollständig eingeben, höchstens bis zum Jahr 9999, oder das Feld leeren, damit der Schlüssel nie abläuft.",
+      "ownCreateHint": "In der Zeitzone dieses Browsers, höchstens bis zum Ablauf deines aktuellen API-Schlüssels. Leer lassen, um diesen Ablauf zu übernehmen.",
+      "ownEditHint": "In der Zeitzone dieses Browsers, höchstens bis zum Ablauf deines aktuellen API-Schlüssels. Der Ablauf dieses Schlüssels kann nicht entfernt werden.",
+      "ownInvalid": "Datum und Uhrzeit vollständig eingeben, höchstens bis zum Ablauf deines aktuellen API-Schlüssels."
     }
   },
   "logs": {
@@ -1059,8 +1096,11 @@
       },
       "progress": "{{sent}} von {{total}} gesendet · {{failed}} fehlgeschlagen · {{pending}} ausstehend",
       "cancel": "Batch abbrechen",
-      "cancelling": "Wird abgebrochen..."
-    }
+      "cancelling": "Wird abgebrochen...",
+      "progressUnavailable": "Für die laufende Fortschrittsabfrage ist die Berechtigung messages:read erforderlich."
+    },
+    "uncertainLabel": "Ergebnis unklar",
+    "sendUncertain": "Ergebnis unklar. Prüfe den Chat, bevor du erneut sendest."
   },
   "numberChecker": {
     "subtitle": "Unbemerkt prüfen, ob Telefonnummern ein aktives WhatsApp-Konto haben, ohne Nachrichten zu senden",
@@ -1289,7 +1329,8 @@
       "importConfirm": "Beim Import werden alle aktuellen Daten durch die Sicherung ERSETZT ({{rows}} Zeilen). Dies kann nicht rückgängig gemacht werden. Fortfahren?",
       "invalidFile": "Diese Datei ist keine gültige OpenWA-Datensicherung.",
       "importTooLarge": "Die Sicherung ist für das Anfragelimit zu groß. Erhöhe BODY_SIZE_LIMIT auf dem Server und versuche es erneut.",
-      "importStopped": "Der Server wurde während des Imports beendet und hat ihn zurückgesetzt, deine Daten sind unverändert. Importiere dieselbe Datei erneut, sobald der Server wieder läuft."
+      "importStopped": "Der Server wurde während des Imports beendet und hat ihn zurückgesetzt, deine Daten sind unverändert. Importiere dieselbe Datei erneut, sobald der Server wieder läuft.",
+      "importUnknown": "Ergebnis des Imports unbekannt"
     },
     "restart": {
       "idleTitle": "Konfiguration gespeichert",

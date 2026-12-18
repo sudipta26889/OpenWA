@@ -183,6 +183,82 @@ describe('StorageService (s3) client init', () => {
     expect(lastConfig().credentials).toEqual({ accessKeyId: 'ENVKEY', secretAccessKey: 'ENVSECRET' });
     expect(s3AvailableOf(svc)).toBe(true);
   });
+
+  it('treats whitespace-only S3 endpoint, region, and bucket as unset and trims padded values', async () => {
+    const headBucketMock = HeadBucketCommand as unknown as jest.Mock;
+    headBucketMock.mockClear();
+
+    process.env.S3_ENDPOINT = '   ';
+    process.env.S3_REGION = '   ';
+    process.env.S3_BUCKET = '   ';
+    const blankSvc = new StorageService(
+      makeConfig({
+        accessKeyId: 'AKIAEXAMPLE',
+        secretAccessKey: 'shhh-secret',
+        endpoint: '   ',
+        region: '   ',
+        bucket: '   ',
+      }),
+    );
+    await flush();
+
+    const blankCfg = lastConfig();
+    expect(blankCfg.endpoint).toBeUndefined();
+    expect(blankCfg.forcePathStyle).toBeFalsy();
+    expect(blankCfg.region).toBe('us-east-1');
+    expect(headBucketMock).toHaveBeenCalledWith({ Bucket: 'openwa' });
+    expect(s3AvailableOf(blankSvc)).toBe(true);
+
+    headBucketMock.mockClear();
+    process.env.S3_ENDPOINT = '  https://s3.custom.example  ';
+    process.env.S3_REGION = '  eu-central-1  ';
+    process.env.S3_BUCKET = '  media-archive  ';
+    const paddedSvc = new StorageService(makeConfig({ accessKeyId: 'AKIAEXAMPLE', secretAccessKey: 'shhh-secret' }));
+    await flush();
+
+    const paddedCfg = lastConfig();
+    expect(paddedCfg.endpoint).toBe('https://s3.custom.example');
+    expect(paddedCfg.forcePathStyle).toBe(true);
+    expect(paddedCfg.region).toBe('eu-central-1');
+    expect(headBucketMock).toHaveBeenCalledWith({ Bucket: 'media-archive' });
+    expect(s3AvailableOf(paddedSvc)).toBe(true);
+  });
+
+  it('ignores whitespace-only canonical S3 credentials so legacy env and config fallbacks still work', async () => {
+    process.env.S3_ACCESS_KEY_ID = '   ';
+    process.env.S3_SECRET_ACCESS_KEY = '\t  ';
+    process.env.S3_ACCESS_KEY = 'LEGACYKEY';
+    process.env.S3_SECRET_KEY = 'LEGACYSECRET';
+    const legacySvc = new StorageService(makeConfig({ region: 'us-east-1' }));
+    await flush();
+
+    expect(lastConfig().credentials).toEqual({ accessKeyId: 'LEGACYKEY', secretAccessKey: 'LEGACYSECRET' });
+    expect(s3AvailableOf(legacySvc)).toBe(true);
+
+    // When both canonical and legacy env vars are whitespace-only, fall through to config values.
+    process.env.S3_ACCESS_KEY = '  ';
+    process.env.S3_SECRET_KEY = '  ';
+    const cfgSvc = new StorageService(
+      makeConfig({ accessKeyId: '  CFGKEY  ', secretAccessKey: '  CFGSECRET  ', region: 'us-east-1' }),
+    );
+    await flush();
+
+    // Non-blank secrets keep their exact bytes verbatim without stripping intentional whitespace.
+    expect(lastConfig().credentials).toEqual({ accessKeyId: '  CFGKEY  ', secretAccessKey: '  CFGSECRET  ' });
+    expect(s3AvailableOf(cfgSvc)).toBe(true);
+
+    // When every source is whitespace-only, fall back to local with the missing-credentials warning.
+    mockedS3Client.mockClear();
+    const warn = jest.spyOn(LoggerService.prototype, 'warn').mockImplementation(() => undefined);
+    const missingSvc = new StorageService(
+      makeConfig({ accessKeyId: '   ', secretAccessKey: '   ', region: 'us-east-1' }),
+    );
+    await flush();
+
+    expect(mockedS3Client).not.toHaveBeenCalled();
+    expect(s3AvailableOf(missingSvc)).toBe(false);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('S3_ACCESS_KEY_ID and S3_SECRET_ACCESS_KEY'));
+  });
 });
 
 // The local directory is not an s3-only leftover: it is the fallback while the bucket is unreachable, and it still holds
@@ -200,8 +276,8 @@ describe('StorageService (s3) local directory modes', () => {
     jest.spyOn(LoggerService.prototype, 'error').mockImplementation(() => undefined);
   });
 
-  afterEach(() => {
-    for (const store of stores.splice(0)) store.onModuleDestroy();
+  afterEach(async () => {
+    for (const store of stores.splice(0)) await store.onModuleDestroy();
     jest.restoreAllMocks();
     for (const dir of dirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
   });

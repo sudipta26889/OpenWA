@@ -2,7 +2,7 @@ import { Optional } from '@nestjs/common';
 import { InjectQueue, OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { DelayedError, Job, Queue, RATE_LIMIT_ERROR } from 'bullmq';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { In, Raw, Repository } from 'typeorm';
 import { QUEUE_NAMES } from '../queue-names';
 import { workerConnectionOptions, ingressWorkerConcurrency, producerReady } from '../redis-connection';
 import { closeWorkerIfStarted, MAX_WORKER_CLOSE_WAIT_MS, startedWorker } from './close-worker';
@@ -14,6 +14,8 @@ import { createLogger } from '../../../common/services/logger.service';
 import { ShutdownService } from '../../../common/services/shutdown.service';
 import { KeyedAsyncLock, orderingKeyFor } from '../../integration/ordering-lock';
 import { requeuedJobIds, resolveIngressJobOptions } from '../../integration/ingress-enqueue.service';
+import { REDRIVE_CLAIM_EXPIRY_MS } from '../../integration/integration.constants';
+import { DateTransformer } from '../../../common/transformers/date.transformer';
 
 // BullMQ's failedReason for a job that stalled more than maxStalledCount (see WebhookProcessor).
 const STALL_EXHAUSTION_MESSAGE = 'job stalled more than allowable limit';
@@ -178,16 +180,22 @@ export class IngressProcessor extends WorkerHost {
   }
 
   /**
-   * The delivery reached the plugin, or its dead letter is written: the event row, which kept its payload so a job
-   * that Redis loses could be replayed from it, no longer needs it. Only while the row is 'pending', so one that a
-   * recovery pass already failed or settled is not touched. Never rejects: the dispatch succeeded and a retry would
-   * deliver it again, and a row left 'pending' is settled by the reconciler once it finds the job completed.
+   * The delivery reached the plugin: the event row, which kept its payload so a job that Redis loses
+   * could be replayed from it, no longer needs it. Matches 'pending', 'dispatched' (held by RedriveService),
+   * and 'failed' (redrive jobs replaying a previously dead-lettered event), while leaving legacy NULL rows
+   * untouched. Never rejects: the dispatch succeeded and a retry would deliver it again, and a row left
+   * 'pending' is settled by the reconciler once it finds the job completed.
    */
   private async retireSettled(d: IngressJobData): Promise<void> {
     try {
       await this.events.update(
-        { pluginId: d.pluginId, instanceId: d.instanceId, providerDeliveryId: d.deliveryId, dispatchState: 'pending' },
-        { dispatchState: 'dispatched', payload: null },
+        {
+          pluginId: d.pluginId,
+          instanceId: d.instanceId,
+          providerDeliveryId: d.deliveryId,
+          dispatchState: In(['pending', 'dispatched', 'failed']),
+        },
+        { dispatchState: 'dispatched', lastDispatchAt: new Date(), payload: null },
       );
     } catch (err) {
       this.logger.error(
@@ -204,6 +212,35 @@ export class IngressProcessor extends WorkerHost {
   }
 
   /**
+   * The dead letter is the payload's home now: mark the event row 'failed' and release its payload so
+   * RedriveService never mistakes a dead-lettered job (or a re-failed redrive) for a dispatched delivery.
+   */
+  private async retireDeadLettered(d: IngressJobData): Promise<void> {
+    try {
+      await this.events.update(
+        {
+          pluginId: d.pluginId,
+          instanceId: d.instanceId,
+          providerDeliveryId: d.deliveryId,
+          dispatchState: In(['pending', 'dispatched']),
+        },
+        { dispatchState: 'failed', payload: null },
+      );
+    } catch (err) {
+      this.logger.error(
+        'Could not record a dead-lettered ingress delivery',
+        err instanceof Error ? err.message : String(err),
+        {
+          pluginId: d.pluginId,
+          instanceId: d.instanceId,
+          deliveryId: d.deliveryId,
+          action: 'ingress_dead_letter_retire_failed',
+        },
+      );
+    }
+  }
+
+  /**
    * A re-queued copy runs while the original job stays 'failed' under the original id. The reconciler
    * takes a live or completed copy for the job, but one it misses (pruned once completed) reads as
    * dead-lettered: for an event still 'pending' it writes a DLQ row and marks the event 'failed'.
@@ -214,7 +251,7 @@ export class IngressProcessor extends WorkerHost {
     try {
       await this.events.update(
         { pluginId: d.pluginId, instanceId: d.instanceId, providerDeliveryId: d.deliveryId },
-        { dispatchState: 'dispatched', payload: null },
+        { dispatchState: 'dispatched', lastDispatchAt: new Date(), payload: null },
       );
       await this.failures.update(
         {
@@ -277,9 +314,9 @@ export class IngressProcessor extends WorkerHost {
     const d = job.data;
     try {
       await this.deadLetter(d, attempts, errorMessage, REQUEUED_JOB_ID.test(String(job.id)));
-      // The dead letter is the payload's home now, so the event row lets go of it. Not when the write failed: the
-      // delivery then goes back on the queue and the row keeps its payload.
-      await this.retireSettled(d);
+      // The dead letter is the payload's home now, so the event row lets go of it as 'failed'. Not when the
+      // write failed: the delivery then goes back on the queue and the row keeps its payload.
+      await this.retireDeadLettered(d);
     } catch (err) {
       const meta = { jobId: job.id, pluginId: d.pluginId, instanceId: d.instanceId, deliveryId: d.deliveryId };
       const reason = err instanceof Error ? err.message : String(err);
@@ -311,6 +348,11 @@ export class IngressProcessor extends WorkerHost {
     }
   }
 
+  private unclaimedDeadLetter() {
+    const expired = DateTransformer.to(new Date(Date.now() - REDRIVE_CLAIM_EXPIRY_MS)) as Date | string;
+    return Raw(column => `(${column} IS NULL OR ${column} <= :claimExpired)`, { claimExpired: expired });
+  }
+
   private async deadLetter(
     d: IngressJobData,
     attempts: number,
@@ -323,8 +365,10 @@ export class IngressProcessor extends WorkerHost {
       { sessionId: d.sessionId, source: 'IngressProcessor' },
     );
     // The reconciler writes this row itself when it finds the original job failed with none, so a
-    // re-queued copy that fails again must not add a second redrivable one. Only a re-queued copy: a
-    // redrive job can fail while the row it replays is still open, and that row is retired regardless.
+    // re-queued copy that fails again must not add a second redrivable one. Only an unclaimed open
+    // row suppresses the write: a row actively claimed by RedriveService is about to be retired,
+    // and only a re-queued copy checks at all (a redrive job can fail while the row it replays is
+    // still open, and that row is retired regardless).
     if (
       requeued &&
       (await this.failures.count({
@@ -334,6 +378,7 @@ export class IngressProcessor extends WorkerHost {
           instanceId: d.instanceId,
           deliveryId: d.deliveryId,
           redriven: false,
+          claimedAt: this.unclaimedDeadLetter(),
         },
       })) > 0
     ) {

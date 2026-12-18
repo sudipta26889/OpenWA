@@ -1,5 +1,6 @@
 import { Injectable, OnApplicationBootstrap, OnModuleDestroy, Optional } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
+import { randomUUID } from 'crypto';
 import { IsNull, MoreThan, Repository } from 'typeorm';
 import type { IncomingHttpHeaders } from 'http';
 import { ApiKey, ApiKeyRole } from './entities/api-key.entity';
@@ -12,16 +13,31 @@ import {
   isCookieAuthDisallowedPath,
 } from './browser-session.util';
 import { presentedApiKey } from '../../common/security/bearer-token';
-import { ipMatches } from '../../common/utils/ip';
+import { compileIpMatcher } from '../../common/utils/ip';
 import { createLogger } from '../../common/services/logger.service';
+import { CacheService } from '../../common/cache/cache.service';
+import { isSharedMainDatabase } from '../../database/main-connection';
 
 const REFRESH_INTERVAL_MS = 30_000;
+/** Shorter fallback refresh cadence when multiple replicas share a PostgreSQL main DB. */
+const SHARED_MAIN_REFRESH_INTERVAL_MS = 10_000;
 /** The least time between two reloads a caller forces. */
 const FORCED_REFRESH_INTERVAL_MS = 1_000;
 
+/** Redis pub/sub channel used to broadcast auth-index invalidations across replicas. */
+export const AUTH_INDEX_INVALIDATION_CHANNEL = 'openwa:auth-index:changed';
+
+export interface AuthIndexInvalidationPayload {
+  origin?: string;
+  reason: 'api_key' | 'browser_session';
+  evictApiKeyId?: string;
+  evictTokenHash?: string;
+  evictTokenHashes?: string[];
+}
+
 interface IndexedKey {
   keyHash: string;
-  allowedIps: string[] | null;
+  allowedIpsMatcher: ((ip: string) => boolean) | null;
   expiresAt: Date | null;
   /** Admin with no session or chat restriction and no blocked capability: the only key the restore route accepts. */
   unrestrictedAdmin: boolean;
@@ -40,14 +56,17 @@ interface IndexedSession {
 @Injectable()
 export class ActiveKeyIndex implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = createLogger('ActiveKeyIndex');
+  private readonly instanceId = randomUUID();
   private keys = new Map<string, IndexedKey>();
   private keysById = new Map<string, IndexedKey>();
   private sessions = new Map<string, IndexedSession>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private loading: Promise<void> | undefined;
   private reloadAgain = false;
+  private invalidationEpoch = 0;
   private forcedAt = 0;
   private destroyed = false;
+  private unsubscribeRedis: (() => void) | undefined;
 
   constructor(
     @InjectRepository(ApiKey, 'main')
@@ -55,19 +74,96 @@ export class ActiveKeyIndex implements OnApplicationBootstrap, OnModuleDestroy {
     @Optional()
     @InjectRepository(BrowserSession, 'main')
     private readonly browserSessionRepository?: Repository<BrowserSession>,
+    @Optional()
+    private readonly cacheService?: CacheService,
   ) {}
 
+  private isSharedMainDb(): boolean {
+    return isSharedMainDatabase(this.apiKeyRepository);
+  }
+
   async onApplicationBootstrap(): Promise<void> {
+    const sharedMain = this.isSharedMainDb();
+    if (sharedMain && this.cacheService?.isEnabled()) {
+      this.unsubscribeRedis = this.cacheService.subscribe(
+        AUTH_INDEX_INVALIDATION_CHANNEL,
+        message => this.handleInvalidationMessage(message),
+        () => this.refreshSoon(),
+      );
+      await this.cacheService.awaitSubscribed?.(AUTH_INDEX_INVALIDATION_CHANNEL);
+    }
+    if (this.destroyed) return;
     this.refreshSoon();
     await this.loading;
-    this.timer = setInterval(() => this.refreshSoon(), REFRESH_INTERVAL_MS);
+    if (this.destroyed) return;
+    const intervalMs = sharedMain ? SHARED_MAIN_REFRESH_INTERVAL_MS : REFRESH_INTERVAL_MS;
+    this.timer = setInterval(() => this.refreshSoon(), intervalMs);
     this.timer.unref();
   }
 
   onModuleDestroy(): void {
     this.destroyed = true;
+    this.unsubscribeRedis?.();
+    this.unsubscribeRedis = undefined;
     clearInterval(this.timer);
     this.timer = undefined;
+  }
+
+  /**
+   * Reload locally and, on a shared PostgreSQL main DB with Redis enabled, broadcast the
+   * invalidation so peer replicas evict stale entries and reload immediately.
+   */
+  invalidate(options: Omit<AuthIndexInvalidationPayload, 'origin'> = { reason: 'api_key' }): void {
+    this.invalidationEpoch++;
+    this.evictImmediate(options);
+    this.refreshSoon();
+    if (this.isSharedMainDb() && this.cacheService?.isEnabled()) {
+      const payload: AuthIndexInvalidationPayload = { ...options, origin: this.instanceId };
+      void this.cacheService.publish(AUTH_INDEX_INVALIDATION_CHANNEL, JSON.stringify(payload));
+    }
+  }
+
+  private handleInvalidationMessage(raw: string): void {
+    if (this.destroyed) return;
+    let payload: AuthIndexInvalidationPayload | undefined;
+    try {
+      payload = JSON.parse(raw) as AuthIndexInvalidationPayload;
+    } catch {
+      this.invalidationEpoch++;
+      this.refreshSoon();
+      return;
+    }
+    if (payload?.origin === this.instanceId) return;
+    this.invalidationEpoch++;
+    if (payload) this.evictImmediate(payload);
+    this.refreshSoon();
+  }
+
+  private evictImmediate(
+    payload: Pick<AuthIndexInvalidationPayload, 'evictApiKeyId' | 'evictTokenHash' | 'evictTokenHashes'>,
+  ): void {
+    if (payload.evictApiKeyId) {
+      const existing = this.keysById.get(payload.evictApiKeyId);
+      if (existing) {
+        this.keys.delete(existing.keyHash);
+        this.keysById.delete(payload.evictApiKeyId);
+      }
+      for (const [tokenHash, session] of this.sessions.entries()) {
+        if (session.apiKeyId === payload.evictApiKeyId) {
+          this.sessions.delete(tokenHash);
+        }
+      }
+    }
+    if (payload.evictTokenHash) {
+      this.sessions.delete(payload.evictTokenHash);
+    }
+    if (Array.isArray(payload.evictTokenHashes)) {
+      for (const tokenHash of payload.evictTokenHashes) {
+        if (typeof tokenHash === 'string' && tokenHash) {
+          this.sessions.delete(tokenHash);
+        }
+      }
+    }
   }
 
   /**
@@ -146,11 +242,12 @@ export class ActiveKeyIndex implements OnApplicationBootstrap, OnModuleDestroy {
     // that expires between two refreshes must stop counting at once. An expiry that reads back as an
     // invalid date counts as expired, as it does in validateApiKey.
     if (key.expiresAt && !(key.expiresAt >= new Date())) return false;
-    if (key.allowedIps?.length && !key.allowedIps.some(entry => ipMatches(clientIp, entry))) return false;
+    if (key.allowedIpsMatcher && !key.allowedIpsMatcher(clientIp)) return false;
     return true;
   }
 
   private async load(): Promise<void> {
+    const startEpoch = this.invalidationEpoch;
     try {
       const rows = await this.apiKeyRepository.find({
         select: {
@@ -165,12 +262,17 @@ export class ActiveKeyIndex implements OnApplicationBootstrap, OnModuleDestroy {
         },
         where: { isActive: true },
       });
+      if (this.destroyed) return;
+      if (this.invalidationEpoch !== startEpoch) {
+        this.reloadAgain = true;
+        return;
+      }
       const nextKeys = new Map<string, IndexedKey>();
       const nextKeysById = new Map<string, IndexedKey>();
       for (const row of rows) {
         const entry: IndexedKey = {
           keyHash: row.keyHash,
-          allowedIps: row.allowedIps,
+          allowedIpsMatcher: row.allowedIps?.length ? compileIpMatcher(row.allowedIps) : null,
           expiresAt: row.expiresAt,
           // As @RequireUnrestrictedKey() judges it.
           unrestrictedAdmin:
@@ -182,18 +284,28 @@ export class ActiveKeyIndex implements OnApplicationBootstrap, OnModuleDestroy {
         nextKeys.set(row.keyHash, entry);
         if (row.id) nextKeysById.set(row.id, entry);
       }
-      this.keys = nextKeys;
-      this.keysById = nextKeysById;
 
+      let nextSessions: Map<string, IndexedSession> | undefined;
       if (this.browserSessionRepository) {
         const now = new Date();
         const sessionRows = await this.browserSessionRepository.find({
           select: { tokenHash: true, apiKeyId: true, expiresAt: true },
           where: { revokedAt: IsNull(), expiresAt: MoreThan(now) },
         });
-        this.sessions = new Map(
+        if (this.destroyed) return;
+        if (this.invalidationEpoch !== startEpoch) {
+          this.reloadAgain = true;
+          return;
+        }
+        nextSessions = new Map(
           sessionRows.map(row => [row.tokenHash, { apiKeyId: row.apiKeyId, expiresAt: row.expiresAt }]),
         );
+      }
+
+      this.keys = nextKeys;
+      this.keysById = nextKeysById;
+      if (nextSessions !== undefined) {
+        this.sessions = nextSessions;
       }
     } catch (error) {
       // Keep the last good view: a transient database error must not move every keyed request into

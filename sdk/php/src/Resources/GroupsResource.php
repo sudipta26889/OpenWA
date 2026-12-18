@@ -36,14 +36,14 @@ class GroupsResource
     }
 
     /**
-     * Create a group. Baileys only; whatsapp-web.js answers 501.
+     * Create a group.
      *
      * @param array<string,mixed> $body
      * @return array<string,mixed>
      */
-    public function create(string $sessionId, array $body): array
+    public function create(string $sessionId, array $body, ?string $idempotencyKey = null): array
     {
-        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($sessionId)}/groups", [], HttpExecutor::lists($body, 'participants'));
+        return $this->http->requestArray('POST', "/api/sessions/{$this->http->encodeSegment($sessionId)}/groups", [], HttpExecutor::lists($body, 'participants'), $idempotencyKey);
     }
 
     /**

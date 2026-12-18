@@ -83,3 +83,56 @@ export function buildOptimisticMetadata(
       : {}),
   };
 }
+
+/** Mint a unique Idempotency-Key UUID per composed outbound send. */
+export function mintIdempotencyKey(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
+/**
+ * True when a send error leaves delivery uncertain (503, 408, 504, a 502 with no gateway code,
+ * IDEMPOTENCY_OUTCOME_UNKNOWN, IDEMPOTENCY_KEY_IN_PROGRESS, a client timeout, or a fetch network
+ * error), so the user should check the chat before resending rather than assuming the message was
+ * never sent.
+ */
+export function isUncertainSendOutcome(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const { status, code } = err as Error & { status?: number; code?: string };
+  if (status === 503 || status === 408 || status === 504) return true;
+  // A proxy (or the HA session proxy) answering 502 for a request that may have reached the engine, as useRestartFlow reads it.
+  if (status === 502 && code === undefined) return true;
+  // The first request with this key is still running.
+  if (code === 'IDEMPOTENCY_OUTCOME_UNKNOWN' || code === 'IDEMPOTENCY_KEY_IN_PROGRESS') return true;
+  // fetch's own rejection: the connection failed, possibly after the request left.
+  return (
+    err.name === 'TimeoutError' ||
+    (err.name === 'TypeError' && /failed to fetch|networkerror|^load failed$/i.test(err.message.trim()))
+  );
+}
+
+const NON_RETRIABLE_IDEMPOTENCY_CODES = new Set([
+  'IDEMPOTENCY_OUTCOME_UNKNOWN',
+  'IDEMPOTENCY_KEY_REUSED',
+  'IDEMPOTENCY_KEY_INVALID',
+]);
+
+/**
+ * False when the gateway rejected the Idempotency-Key itself as non-reusable, so subsequent
+ * retries must mint a fresh key rather than resending the rejected one in a loop.
+ */
+export function shouldRetainRetryKey(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code !== 'string' || !NON_RETRIABLE_IDEMPOTENCY_CODES.has(code);
+}

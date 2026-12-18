@@ -7,6 +7,7 @@ import { MessageProjector } from './message-projector.service';
 import { EngineRegistry } from '../../engine/engine-registry.service';
 import { Session, SessionStatus } from './entities/session.entity';
 import { AutomationRule } from '../automation/entities/automation-rule.entity';
+import { PacingChatSpelling } from '../message/entities/pacing-chat-spelling.entity';
 import { Message } from '../message/entities/message.entity';
 import { MessageBatch } from '../message/entities/message-batch.entity';
 import { SendIdempotencyKey } from '../message/entities/send-idempotency-key.entity';
@@ -61,6 +62,7 @@ describe('a store write a Baileys engine hands on once the session retired it', 
       entities: [
         Session,
         AutomationRule,
+        PacingChatSpelling,
         Message,
         MessageBatch,
         SendIdempotencyKey,
@@ -122,6 +124,7 @@ describe('a store write a Baileys engine hands on once the session retired it', 
         return engine;
       }),
       purgeSessionData: jest.fn().mockResolvedValue(undefined),
+      hasAuthCredentials: jest.fn().mockReturnValue(true),
     };
     const lifecycle = new SessionEngineLifecycle(
       sessions,
@@ -426,6 +429,32 @@ describe('a store write a Baileys engine hands on once the session retired it', 
 
     f.handOn(first);
 
+    expect(f.kept()).toEqual([]);
+  });
+
+  it('ignores onInboundUnreadable once this node has lost its lease', async () => {
+    const f = await fixture();
+    const first = await f.start();
+    await f.loseClaim();
+
+    f.callbacksOf(first).onInboundUnreadable?.({ messageId: 'MSG-LEASE', raw: 'raw', targetId: 'MSG-LEASE' });
+
+    expect(f.kept()).toEqual([]);
+  });
+
+  it('keeps a late cut after a failed API logout through retireKeeping, for the next engine', async () => {
+    const f = await fixture();
+    const first = await f.start();
+    first.logout.mockRejectedValueOnce(new Error('unlink timed out'));
+
+    await expect(f.lifecycle.logout(ID)).rejects.toThrow(/logout operation is incomplete/);
+    expect(f.registry.isLive(ID, first as never)).toBe(false);
+
+    f.handOn(first);
+    expect(f.kept()).toEqual(['copy M1', 'blank REV-1', 'message VOTE-1']);
+
+    await f.start();
+    expect(await f.landed()).toEqual([[], ['copy of M1', 'delete of M1', 'vote on POLL1']]);
     expect(f.kept()).toEqual([]);
   });
 });
