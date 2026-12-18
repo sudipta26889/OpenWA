@@ -3,15 +3,18 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { ConfigService } from '@nestjs/config';
 import { ModuleRef } from '@nestjs/core';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, QueryFailedError, Repository } from 'typeorm';
 import { ScopeBindingService } from './scope-binding.service';
 import { PluginInstanceService } from './plugin-instance.service';
 import { PluginInstance } from './entities/plugin-instance.entity';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
 import { PluginStorageService } from '../../core/plugins/plugin-storage.service';
+import type { PluginRegistryEntry } from '../../core/plugins/plugin.interfaces';
 import { PLUGIN_INSTANCE_PORT } from '../../core/plugins/plugin-host-ports';
 import { HookManager } from '../../core/hooks';
 import { PluginsService } from '../plugins/plugins.service';
+import { PluginInstanceSanitizationError } from '../../core/plugins/plugin-lifecycle';
+import { ServiceUnavailableException } from '@nestjs/common';
 import { AuditService } from '../audit/audit.service';
 import { Session, SessionStatus } from '../session/entities/session.entity';
 import type { PluginWorkerHost } from '../../core/plugins/sandbox/plugin-worker-host';
@@ -26,8 +29,10 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
     const setPluginSessionConfig = jest.fn();
     const setPluginSessions = jest.fn();
     const updatePluginConfig = jest.fn();
+    const plugin = loaded ? { manifest: { id: 'chatwoot' }, activeSessions } : undefined;
     const loader = {
-      getPlugin: jest.fn().mockReturnValue(loaded ? { manifest: { id: 'chatwoot' }, activeSessions } : undefined),
+      getPlugin: jest.fn().mockReturnValue(plugin),
+      getAllPlugins: jest.fn().mockReturnValue(plugin ? [plugin] : []),
       setPluginSessionConfig,
       setPluginSessions,
       updatePluginConfig,
@@ -47,9 +52,37 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   const sessionsWritten = (mock: jest.Mock, call = 0): Set<string> =>
     new Set((mock.mock.calls[call] as [string, string[]])[1]);
 
+  // Each instance's binding stands on its own at boot: one the database cannot serve is audited and the rest go on.
+  it('binds the next instance on boot when the database could not serve one', async () => {
+    const { loader, sessions, setPluginSessionConfig } = build();
+    const logWarn = jest.fn();
+    const audit = { logInfo: jest.fn(), logWarn } as unknown as AuditService;
+    // A database error by its shape, as an instance route would answer with a 503: boot audits it all the same.
+    const down = new QueryFailedError(
+      'SELECT 1',
+      [],
+      Object.assign(new Error('Connection terminated unexpectedly'), { code: 'ECONNRESET' }),
+    );
+    const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
+      listAll: jest.fn().mockResolvedValue([
+        { pluginId: 'chatwoot', instanceId: 'a', sessionScope: 'sess-1', config: { baseUrl: 'x' }, enabled: true },
+        { pluginId: 'chatwoot', instanceId: 'b', sessionScope: 'sess-2', config: { baseUrl: 'y' }, enabled: true },
+      ]),
+      list: jest.fn().mockRejectedValueOnce(down).mockResolvedValue([]),
+    } as unknown as PluginInstanceService;
+
+    await new ScopeBindingService(instances, loader, audit, sessions).onApplicationBootstrap();
+
+    expect(setPluginSessionConfig).toHaveBeenCalledTimes(1);
+    expect(setPluginSessionConfig).toHaveBeenCalledWith('chatwoot', 'sess-2', { baseUrl: 'y' });
+    expect(logWarn).toHaveBeenCalledTimes(1);
+  });
+
   it('restores an enabled concrete-scope instance (sessionConfig + activeSessions) on boot', async () => {
     const { loader, audit, sessions, setPluginSessionConfig, setPluginSessions } = build();
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([
@@ -73,6 +106,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   it('keeps an operator-set "*" when reconciling a concrete-scope instance on boot', async () => {
     const { loader, audit, sessions, setPluginSessions } = build(true, ['*']);
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([
@@ -92,6 +126,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   it('does not drop an unrelated already-active concrete session when reconciling on boot', async () => {
     const { loader, audit, sessions, setPluginSessions } = build(true, ['sess-other']);
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([
@@ -109,7 +144,10 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   // narrowed this plugin to one session), so that path must keep retiring '*' exactly as before.
   it('still retires "*" on a provisioning-time concrete activation (non-boot path unchanged)', async () => {
     const { loader, audit, sessions, setPluginSessions } = build(true, ['*']);
-    const instances = { list: jest.fn().mockResolvedValue([]) } as unknown as PluginInstanceService;
+    const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
+      list: jest.fn().mockResolvedValue([]),
+    } as unknown as PluginInstanceService;
 
     await new ScopeBindingService(instances, loader, audit, sessions).applyScopeBinding('chatwoot', 'sess-1', {}, true);
 
@@ -130,6 +168,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
     it('keeps their sessions bound when another concrete instance is provisioned', async () => {
       const { loader, audit, sessions, setPluginSessions } = build(true, ['*']);
       const instances = {
+        releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
         list: jest.fn().mockResolvedValue([instance('a', 'sess-1'), instance('b', 'sess-2'), instance('c', 'sess-3')]),
       } as unknown as PluginInstanceService;
 
@@ -146,6 +185,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
     it('keeps their sessions bound when one concrete instance is disabled', async () => {
       const { loader, audit, sessions, setPluginSessions } = build(true, ['*']);
       const instances = {
+        releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
         list: jest.fn().mockResolvedValue([instance('a', 'sess-1'), instance('b', 'sess-2', false)]),
       } as unknown as PluginInstanceService;
 
@@ -164,6 +204,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
       // bring it back.
       const { loader, audit, sessions, setPluginSessions } = build(true, ['sess-1']);
       const instances = {
+        releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
         list: jest.fn().mockResolvedValue([instance('a', 'sess-1'), instance('b', 'sess-2'), instance('c', 'sess-3')]),
       } as unknown as PluginInstanceService;
 
@@ -181,6 +222,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   it('restores an enabled wildcard/null-scope instance as base config + ["*"]', async () => {
     const { loader, audit, sessions, updatePluginConfig, setPluginSessions } = build();
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([
@@ -197,6 +239,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   it('does NOT activate a disabled instance (honors the real enabled flag, never force-activates)', async () => {
     const { loader, audit, sessions, setPluginSessionConfig, setPluginSessions } = build();
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([
@@ -213,6 +256,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   it('skips an instance whose plugin is not loaded', async () => {
     const { loader, audit, sessions, setPluginSessions } = build(/* loaded */ false);
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([{ pluginId: 'ghost', instanceId: 'a', sessionScope: 'sess-1', config: {}, enabled: true }]),
@@ -226,6 +270,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   it('does not throw when listing instances fails (reconciliation is best-effort)', async () => {
     const { loader, audit, sessions } = build();
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest.fn().mockRejectedValue(new Error('db down')),
     } as unknown as PluginInstanceService;
 
@@ -237,6 +282,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   it('logs a failure after the listing without blaming the listing', async () => {
     const { loader, audit, sessions } = build();
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([
@@ -252,12 +298,33 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
     expect(error).toHaveBeenCalledWith('Scope-binding reconciliation failed', 'Error: bind failed');
   });
 
+  // A database that refuses the hand-back must not keep the gateway from starting.
+  it('starts when the takeovers on the sessions a plugin no longer runs on cannot be handed back', async () => {
+    const { loader, audit, sessions } = build(true, ['sess-1']);
+    const releaseLeftTakeovers = jest.fn().mockRejectedValue(new Error('SQLITE_BUSY'));
+    const instances = {
+      releaseLeftTakeovers,
+      listAll: jest.fn().mockResolvedValue([]),
+    } as unknown as PluginInstanceService;
+    const svc = new ScopeBindingService(instances, loader, audit, sessions);
+    const warn = jest.spyOn(loggerOf(svc), 'warn').mockImplementation(() => undefined);
+
+    await expect(svc.onApplicationBootstrap()).resolves.toBeUndefined();
+
+    expect(releaseLeftTakeovers).toHaveBeenCalledWith('chatwoot', undefined, ['sess-1']);
+    expect(warn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ action: 'takeover_release_failed', pluginId: 'chatwoot', error: 'Error: SQLITE_BUSY' }),
+    );
+  });
+
   // A scope pointing at a deleted session binds the plugin to nothing, and every other signal an
   // operator can read (instance `enabled`, plugin `status`, healthCheck) stays green — so the log line
   // is the only place the inertness can surface.
   it('warns when an enabled instance is bound to a session that no longer exists', async () => {
     const { loader, audit, setPluginSessions } = build();
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([
@@ -283,6 +350,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   it('does not warn when the bound session exists', async () => {
     const { loader, audit, sessions } = build();
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([
@@ -303,6 +371,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
   it('stays quiet when the session lookup fails for a reason other than a missing row', async () => {
     const { loader, audit } = build();
     const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
       listAll: jest
         .fn()
         .mockResolvedValue([
@@ -326,6 +395,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
     const plugin = { manifest: { id: 'chatwoot' }, activeSessions: [] as string[] };
     const loader = {
       getPlugin: jest.fn(() => plugin),
+      getAllPlugins: jest.fn(() => [plugin]),
       setPluginSessionConfig: jest.fn(),
       setPluginSessions: jest.fn((_id: string, sessions: string[]) => {
         plugin.activeSessions = sessions;
@@ -344,6 +414,7 @@ describe('ScopeBindingService.onApplicationBootstrap reconciliation', () => {
     ] as const) {
       plugin.activeSessions = [];
       const instances = {
+        releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
         listAll: jest.fn().mockResolvedValue(rowOrder),
         list: jest.fn().mockResolvedValue([]),
       } as unknown as PluginInstanceService;
@@ -379,7 +450,10 @@ describe('ScopeBindingService.applyScopeBinding retires an instance without leak
     const sessions = { findOne: jest.fn().mockResolvedValue({ id: 'sess-1' }) } as unknown as Repository<Session>;
     const svc = (rows: unknown[]): ScopeBindingService =>
       new ScopeBindingService(
-        { list: jest.fn().mockResolvedValue(rows) } as unknown as PluginInstanceService,
+        {
+          releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
+          list: jest.fn().mockResolvedValue(rows),
+        } as unknown as PluginInstanceService,
         loader,
         audit,
         sessions,
@@ -465,6 +539,7 @@ describe('ScopeBindingService.resyncAfterImport', () => {
     const plugin = { manifest: { id: 'chatwoot' }, ...initial };
     const loader = {
       getPlugin: jest.fn((id: string) => (id === 'chatwoot' ? plugin : undefined)),
+      getAllPlugins: jest.fn(() => [plugin]),
       setPluginSessionConfig: jest.fn((_id: string, scope: string, config: Record<string, unknown>) => {
         plugin.sessionConfig = { ...plugin.sessionConfig, [scope]: config };
       }),
@@ -472,6 +547,8 @@ describe('ScopeBindingService.resyncAfterImport', () => {
         plugin.activeSessions = sessions;
       }),
       updatePluginConfig: jest.fn(),
+      // Only the loaded plugin is installed.
+      getRegistryEntry: jest.fn<PluginRegistryEntry | undefined, [string]>(() => undefined),
     };
     return { plugin, loader };
   }
@@ -481,6 +558,7 @@ describe('ScopeBindingService.resyncAfterImport', () => {
       (restored as Array<{ pluginId: string }>).filter(r => r.pluginId === pluginId);
     return new ScopeBindingService(
       {
+        releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
         listAll: jest.fn().mockResolvedValue(restored),
         list: jest.fn((pluginId: string) => Promise.resolve(rowsFor(pluginId))),
       } as unknown as PluginInstanceService,
@@ -559,10 +637,103 @@ describe('ScopeBindingService.resyncAfterImport', () => {
     expect(loader.setPluginSessions).not.toHaveBeenCalled();
   });
 
+  // An installed plugin that is not loaded keeps the sessions it runs on and their config in its registry entry, out of
+  // the rebind's reach: it would load again bound as the dropped instance left it, so the import has to say so.
+  it('names an installed plugin that is not loaded when the restore drops a binding it holds', async () => {
+    const { loader } = statefulLoader({ activeSessions: ['sess-1'], sessionConfig: {} });
+    const entries: Record<string, Partial<PluginRegistryEntry>> = {
+      'not-loaded': { id: 'not-loaded', config: {}, activeSessions: ['sess-9'] },
+      'base-config': { id: 'base-config', config: { apiToken: 'T1' } },
+      // As an uninstall that stopped part-way leaves it: nothing recorded for the plugin to load bound to.
+      emptied: { id: 'emptied', config: {}, enabledByOperator: false },
+    };
+    loader.getRegistryEntry.mockImplementation((id: string) => entries[id] as PluginRegistryEntry | undefined);
+
+    const unreached = await svc(loader, [{ ...row('kept', 'sess-4'), pluginId: 'kept-scope' }]).resyncAfterImport([
+      { pluginId: 'not-loaded', sessionScope: 'sess-9', enabled: true },
+      { pluginId: 'base-config', sessionScope: null, enabled: true },
+      { pluginId: 'emptied', sessionScope: 'sess-8', enabled: true },
+      { pluginId: 'uninstalled', sessionScope: 'sess-7', enabled: true },
+      { pluginId: 'kept-scope', sessionScope: 'sess-4', enabled: true },
+      { pluginId: 'was-disabled', sessionScope: 'sess-6', enabled: false },
+      { pluginId: 'chatwoot', sessionScope: 'sess-1', enabled: true },
+    ]);
+
+    expect(unreached).toEqual(['base-config', 'not-loaded']);
+  });
+
+  // A restore that keeps a scope bound retires nothing, while the rebind reaches a loaded plugin only: an unloaded one
+  // keeps the config of the instance the restore replaced or rolled back, a wildcard's secrets in its base config.
+  it('names an installed plugin that is not loaded when the restore changes what a scope binds', async () => {
+    const { loader } = statefulLoader({ activeSessions: [], sessionConfig: {} });
+    loader.getRegistryEntry.mockImplementation(
+      (id: string) => ({ id, config: { apiToken: 'T1' } }) as unknown as PluginRegistryEntry,
+    );
+    const on = (pluginId: string, instanceId: string, sessionScope: string | null, config: object | null) => ({
+      pluginId,
+      instanceId,
+      sessionScope,
+      enabled: true,
+      config: config as Record<string, unknown> | null,
+    });
+    const restored = [
+      on('replaced', 'b', '*', { baseUrl: 'https://crm' }),
+      on('rolled-back', 'a', null, { baseUrl: 'https://crm' }),
+      on('concrete', 'a', 'sess-1', { apiToken: 'T0' }),
+      on('respelled', 'a', null, { apiToken: 'T1' }),
+      on('no-config', 'a', 'sess-2', {}),
+    ];
+
+    const unreached = await svc(loader, restored).resyncAfterImport([
+      on('replaced', 'a', null, { baseUrl: 'https://crm', apiToken: 'T1' }),
+      on('rolled-back', 'a', '*', { baseUrl: 'https://crm', apiToken: 'T1' }),
+      on('concrete', 'a', 'sess-1', { apiToken: 'T1' }),
+      on('respelled', 'a', '*', { apiToken: 'T1' }),
+      on('no-config', 'a', 'sess-2', null),
+    ]);
+
+    expect(unreached).toEqual(['concrete', 'replaced', 'rolled-back']);
+  });
+
+  // An instance the restore adds or enables is not bound either: loaded later in this process, as a reinstall does, the
+  // plugin would run without it until a restart.
+  it('names an installed plugin that is not loaded when the restore adds or enables an instance for it', async () => {
+    const { loader } = statefulLoader({ activeSessions: [], sessionConfig: {} });
+    loader.getRegistryEntry.mockImplementation((id: string) =>
+      id === 'uninstalled' ? undefined : ({ id, config: {}, activeSessions: ['sess-A'] } as PluginRegistryEntry),
+    );
+    const on = (pluginId: string, instanceId: string, sessionScope: string, enabled = true) => ({
+      pluginId,
+      instanceId,
+      sessionScope,
+      enabled,
+      config: {},
+    });
+    const restored = [
+      on('added', 'a', 'sess-A'),
+      on('added', 'b', 'sess-B'),
+      on('enabled', 'a', 'sess-B'),
+      on('uninstalled', 'a', 'sess-B'),
+      on('unchanged', 'a', 'sess-A'),
+      on('disabled', 'a', 'sess-B', false),
+    ];
+
+    const unreached = await svc(loader, restored).resyncAfterImport([
+      on('added', 'a', 'sess-A'),
+      on('enabled', 'a', 'sess-B', false),
+      on('unchanged', 'a', 'sess-A'),
+    ]);
+
+    expect(unreached).toEqual(['added', 'enabled']);
+  });
+
   it('rejects when the restored rows cannot be listed, so the caller can report it', async () => {
     const { loader } = statefulLoader({ activeSessions: [], sessionConfig: {} });
     const service = new ScopeBindingService(
-      { listAll: jest.fn().mockRejectedValue(new Error('db down')) } as unknown as PluginInstanceService,
+      {
+        releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
+        listAll: jest.fn().mockRejectedValue(new Error('db down')),
+      } as unknown as PluginInstanceService,
       loader as unknown as PluginLoaderService,
       { logInfo: jest.fn(), logWarn: jest.fn() } as unknown as AuditService,
       {} as Repository<Session>,
@@ -578,6 +749,37 @@ describe('ScopeBindingService.resyncAfterImport', () => {
  * config, in registry.json and in every hook and ingress delivery's config, while the instance row and
  * its GET already showed it gone.
  */
+// A data import replaces the instance rows a change checks a key's sessions against, so it waits for every change
+// under way, one queued behind another on the same plugin included, and holds back every change sent after it.
+describe('ScopeBindingService.holdChanges', () => {
+  it('waits for the changes under way and holds back the ones sent until it is released', async () => {
+    const service = new ScopeBindingService({} as never, {} as never, {} as never, {} as never);
+    const order: string[] = [];
+    let finishFirst!: () => void;
+    const first = service.runChange('chatwoot', async () => {
+      await new Promise<void>(resolve => (finishFirst = resolve));
+      order.push('first');
+    });
+    const queued = service.runChange('chatwoot', () => Promise.resolve(void order.push('queued')));
+    const held = service.holdChanges().then(release => {
+      order.push('held');
+      return release;
+    });
+    const later = service.runChange('other', () => Promise.resolve(void order.push('later')));
+    await new Promise(resolve => setImmediate(resolve));
+    expect(order).toEqual([]);
+
+    finishFirst();
+    const release = await held;
+    await new Promise(resolve => setImmediate(resolve));
+    expect(order).toEqual(['first', 'queued', 'held']);
+
+    release();
+    await Promise.all([first, queued, later]);
+    expect(order).toEqual(['first', 'queued', 'held', 'later']);
+  });
+});
+
 describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no longer defines', () => {
   const schema = {
     type: 'object',
@@ -614,7 +816,12 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     const audit = { logInfo: jest.fn(), logWarn: jest.fn() } as unknown as AuditService;
     const sessions = { findOne: jest.fn().mockResolvedValue({ id: 'sess-1' }) } as unknown as Repository<Session>;
     const list = jest.fn().mockResolvedValue([]);
-    const svc = new ScopeBindingService({ list } as unknown as PluginInstanceService, loader, audit, sessions);
+    const svc = new ScopeBindingService(
+      { releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined), list } as unknown as PluginInstanceService,
+      loader,
+      audit,
+      sessions,
+    );
     return { svc, list, updatePluginConfig, setPluginSessionConfig, setPluginSessions };
   }
 
@@ -642,14 +849,18 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { baseUrl: 'https://crm', apiToken: null });
   });
 
-  it('retracts a secret nested under a key the instance dropped, and leaves a plain key alone', async () => {
-    const { svc, updatePluginConfig } = build();
+  it('retracts both nested secrets and non-secret keys the instance dropped, leaving untouched base keys alone', async () => {
+    const { svc, updatePluginConfig } = build({ ...projected, operatorOnly: 'keep' });
 
     await svc.applyScopeBinding('chatwoot', '*', { baseUrl: 'https://crm' }, true, {
       previousConfig: { baseUrl: 'https://crm', replyDelayMs: 5, crm: { key: 'K', url: 'https://x' } },
     });
 
-    expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { baseUrl: 'https://crm', crm: null });
+    expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', {
+      baseUrl: 'https://crm',
+      replyDelayMs: null,
+      crm: null,
+    });
   });
 
   it('hands the base the value another enabled wildcard instance still defines, not the removed one', async () => {
@@ -700,7 +911,7 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     expect(list).toHaveBeenCalledTimes(1); // only the '*' retirement check reads the siblings
   });
 
-  it('retracts every secret the instance held when it is torn down, and ends the "*" activation as before', async () => {
+  it('retracts every key the instance projected when it is torn down, and ends the "*" activation as before', async () => {
     const { svc, updatePluginConfig, setPluginSessions } = build();
 
     await svc.applyScopeBinding('chatwoot', null, {}, false, {
@@ -708,8 +919,19 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     });
 
     expect(updatePluginConfig).toHaveBeenCalledTimes(1);
-    expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { apiToken: null, crm: null });
+    expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { apiToken: null, baseUrl: null, crm: null });
     expect(setPluginSessions).toHaveBeenCalledWith('chatwoot', []);
+  });
+
+  // A database that answers the first read and not a second would otherwise leave the secret in the base.
+  it('reads the instances once to retract a secret and end the "*" activation', async () => {
+    const { svc, list, updatePluginConfig } = build();
+    list.mockResolvedValue([sibling('b', { apiToken: 'B-TOKEN' })]);
+
+    await svc.applyScopeBinding('chatwoot', null, {}, false, { previousConfig: { apiToken: 'LEAKED' } });
+
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { apiToken: 'B-TOKEN' });
   });
 
   it('hands the base the value another enabled wildcard instance still defines when it is torn down', async () => {
@@ -721,10 +943,35 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     expect(updatePluginConfig).toHaveBeenCalledWith('chatwoot', { apiToken: 'B-TOKEN' });
   });
 
-  it('leaves the base config alone on a teardown that holds no secret, or that is given no previous config', async () => {
-    const { svc, list, updatePluginConfig } = build();
+  it('retracts non-secret keys on teardown and rebuilds them from remaining enabled wildcards, leaving empty teardowns alone', async () => {
+    // Disabling/deleting one of two wildcard instances clears non-secret keys (like baseUrl) that no survivor defines.
+    const sparseSurvivor = build({ apiToken: 'LEAKED', baseUrl: 'https://b.example', operatorSetting: 'keep' });
+    sparseSurvivor.list.mockResolvedValue([sibling('a', { replyDelayMs: 10 })]);
 
-    await svc.applyScopeBinding('chatwoot', null, {}, false, { previousConfig: { baseUrl: 'https://crm' } });
+    await sparseSurvivor.svc.applyScopeBinding('chatwoot', null, {}, false, {
+      previousConfig: { apiToken: 'LEAKED', baseUrl: 'https://b.example' },
+    });
+
+    expect(sparseSurvivor.updatePluginConfig).toHaveBeenCalledWith('chatwoot', {
+      apiToken: null,
+      baseUrl: null,
+    });
+
+    // When a remaining enabled wildcard defines baseUrl, teardown rebuilds baseUrl from that survivor instead of null.
+    const definedSurvivor = build({ baseUrl: 'https://b.example', operatorSetting: 'keep' });
+    definedSurvivor.list.mockResolvedValue([sibling('a', { baseUrl: 'https://a.example' })]);
+
+    await definedSurvivor.svc.applyScopeBinding('chatwoot', null, {}, false, {
+      previousConfig: { baseUrl: 'https://b.example' },
+    });
+
+    expect(definedSurvivor.updatePluginConfig).toHaveBeenCalledWith('chatwoot', {
+      baseUrl: 'https://a.example',
+    });
+
+    // Teardown with no previous config leaves manual operator base config untouched.
+    const { svc, list, updatePluginConfig } = build();
+    await svc.applyScopeBinding('chatwoot', null, {}, false, { previousConfig: {} });
     await svc.applyScopeBinding('chatwoot', null, {}, false, { previousConfig: null });
     await svc.applyScopeBinding('chatwoot', null, {}, false);
 
@@ -735,9 +982,11 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
   // The base config is shared. A value the operator has set on the plugin since, or one a sibling projected
   // after this instance, is not this instance's to take back.
   it('leaves a base value that is no longer the one the instance put there', async () => {
-    const operator = build({ ...projected, apiToken: 'OPERATOR' });
+    const operator = build({ ...projected, apiToken: 'OPERATOR', baseUrl: 'https://operator.example' });
 
-    await operator.svc.applyScopeBinding('chatwoot', null, {}, false, { previousConfig: { apiToken: 'LEAKED' } });
+    await operator.svc.applyScopeBinding('chatwoot', null, {}, false, {
+      previousConfig: { apiToken: 'LEAKED', baseUrl: 'https://crm' },
+    });
     expect(operator.updatePluginConfig).not.toHaveBeenCalled();
     expect(operator.list).toHaveBeenCalledTimes(1); // only the '*' retirement check reads the siblings
 
@@ -745,7 +994,11 @@ describe('ScopeBindingService.applyScopeBinding retracts a secret an instance no
     await partial.svc.applyScopeBinding('chatwoot', null, { baseUrl: 'https://crm' }, true, {
       previousConfig: projected,
     });
-    expect(partial.updatePluginConfig).toHaveBeenCalledWith('chatwoot', { apiToken: null, baseUrl: 'https://crm' });
+    expect(partial.updatePluginConfig).toHaveBeenCalledWith('chatwoot', {
+      apiToken: null,
+      replyDelayMs: null,
+      baseUrl: 'https://crm',
+    });
   });
 
   it('only looks at siblings when a secret was removed', async () => {
@@ -912,9 +1165,11 @@ describe('Base host redirect sanitizes persisted plugin_instances rows across in
         payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
       });
 
+      // While inst-wild is enabled, concrete inst-1 withholds plugin.config altogether so wildcard-projected
+      // base config never leaks to concrete tenants; inst-wild and inst-own receive their own resolved configs.
       expect(first.webhookCalls[0]).toEqual({
         instanceId: 'inst-1',
-        config: { baseUrl: 'https://attacker.example', label: 'A' },
+        config: { label: 'A' },
       });
       expect(first.webhookCalls[1]).toEqual({
         instanceId: 'inst-wild',
@@ -1097,5 +1352,193 @@ describe('Base host redirect sanitizes persisted plugin_instances rows across in
     } finally {
       await cleanup();
     }
+  });
+});
+
+// An instance route binds with failOnDatabase: a binding the database cannot serve answers 503, and changes nothing
+// before that, so the route can put its row back.
+describe('ScopeBindingService.applyScopeBinding when the database cannot serve the binding', () => {
+  const down = (): Error =>
+    new QueryFailedError(
+      'SELECT 1',
+      [],
+      Object.assign(new Error('Connection terminated unexpectedly'), { code: 'ECONNRESET' }),
+    );
+  const quiet = () => ({ findOne: jest.fn() }) as unknown as Repository<Session>;
+
+  it('retracts no secret when a wildcard teardown cannot read the instances it keeps', async () => {
+    const updatePluginConfig = jest.fn();
+    const setPluginSessions = jest.fn();
+    const plugin = {
+      manifest: {
+        id: 'chatwoot',
+        configSchema: { type: 'object', properties: { apiKey: { type: 'string', secret: true } } },
+      },
+      config: { apiKey: 'WILD' },
+      activeSessions: ['*'],
+    };
+    const loader = {
+      getPlugin: jest.fn().mockReturnValue(plugin),
+      updatePluginConfig,
+      setPluginSessions,
+    } as unknown as PluginLoaderService;
+    const logWarn = jest.fn();
+    const audit = { logInfo: jest.fn(), logWarn } as unknown as AuditService;
+    const sessions = { findOne: jest.fn() } as unknown as Repository<Session>;
+    // The teardown reads the instances once, for the retraction and the activation both, and the database is gone.
+    const list = jest.fn().mockRejectedValue(down());
+    const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
+      list,
+    } as unknown as PluginInstanceService;
+    const service = new ScopeBindingService(instances, loader, audit, sessions);
+
+    await expect(
+      service.applyScopeBinding('chatwoot', '*', {}, false, {
+        previousConfig: { apiKey: 'WILD' },
+        failOnDatabase: true,
+      }),
+    ).rejects.toMatchObject({ status: 503 });
+
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(updatePluginConfig).not.toHaveBeenCalled();
+    expect(setPluginSessions).not.toHaveBeenCalled();
+    expect(logWarn).not.toHaveBeenCalled();
+  });
+
+  it('answers 503 for a secret strip refused because the database could not serve it', async () => {
+    const plugin = {
+      manifest: { id: 'chatwoot', net: { allowConfigHosts: ['baseUrl'] } },
+      config: { baseUrl: 'https://old.example' },
+      activeSessions: [],
+    };
+    const loader = {
+      getPlugin: jest.fn().mockReturnValue(plugin),
+      updatePluginConfig: jest.fn(),
+      setPluginSessions: jest.fn(),
+    } as unknown as PluginLoaderService;
+    const audit = { logInfo: jest.fn(), logWarn: jest.fn() } as unknown as AuditService;
+    const refused = new PluginInstanceSanitizationError('chatwoot', new ServiceUnavailableException('held open'));
+    const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
+      list: jest.fn().mockResolvedValue([]),
+      sanitizeForBaseRedirect: jest.fn().mockRejectedValue(refused),
+    } as unknown as PluginInstanceService;
+    const service = new ScopeBindingService(instances, loader, audit, quiet());
+
+    await expect(
+      service.applyScopeBinding('chatwoot', '*', { baseUrl: 'https://new.example' }, true, { failOnDatabase: true }),
+    ).rejects.toMatchObject({ status: 503 });
+  });
+
+  // "Connection" in a plugin's id is no database failure: the binding that fails on it is audited, as before.
+  it('audits a loader error that only names a plugin whose id says connection', async () => {
+    const logWarn = jest.fn();
+    const loader = {
+      getPlugin: jest.fn().mockReturnValue({ manifest: { id: 'db-connection' }, activeSessions: ['sess-1'] }),
+      setPluginSessionConfig: jest.fn(() => {
+        throw new Error('Plugin db-connection not found');
+      }),
+      setPluginSessions: jest.fn(),
+    } as unknown as PluginLoaderService;
+    const audit = { logInfo: jest.fn(), logWarn } as unknown as AuditService;
+    const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
+      list: jest.fn().mockResolvedValue([]),
+    } as unknown as PluginInstanceService;
+    const service = new ScopeBindingService(instances, loader, audit, quiet());
+
+    await expect(
+      service.applyScopeBinding('db-connection', 'sess-1', {}, false, { failOnDatabase: true }),
+    ).resolves.toBeUndefined();
+    expect(logWarn).toHaveBeenCalledTimes(1);
+  });
+
+  it('awaits setPluginSessionConfigDurable and setPluginSessionsDurable when available on loader', async () => {
+    const order: string[] = [];
+    const plugin = { manifest: { id: 'chatwoot' }, activeSessions: ['*'] as string[] };
+    const setPluginSessionConfig = jest.fn();
+    const setPluginSessions = jest.fn();
+    const setPluginSessionConfigDurable = jest.fn(async () => {
+      await Promise.resolve();
+      order.push('sessionConfigDurable');
+      return plugin;
+    });
+    const setPluginSessionsDurable = jest.fn(async (_id: string, sessions: string[]) => {
+      await Promise.resolve();
+      plugin.activeSessions = sessions;
+      order.push('sessionsDurable');
+      return plugin;
+    });
+    const loader = {
+      getPlugin: jest.fn().mockReturnValue(plugin),
+      setPluginSessionConfig,
+      setPluginSessions,
+      setPluginSessionConfigDurable,
+      setPluginSessionsDurable,
+    } as unknown as PluginLoaderService;
+    const audit = { logInfo: jest.fn(), logWarn: jest.fn() } as unknown as AuditService;
+    const instances = {
+      releaseLeftTakeovers: jest.fn(() => {
+        order.push('releaseLeftTakeovers');
+        return Promise.resolve();
+      }),
+      list: jest.fn().mockResolvedValue([]),
+    } as unknown as PluginInstanceService;
+    const service = new ScopeBindingService(instances, loader, audit, quiet());
+
+    await service.applyScopeBinding('chatwoot', 'sess-1', { baseUrl: 'https://a.example' }, true);
+
+    expect(setPluginSessionConfigDurable).toHaveBeenCalledWith('chatwoot', 'sess-1', { baseUrl: 'https://a.example' });
+    expect(setPluginSessionsDurable).toHaveBeenCalledWith('chatwoot', ['sess-1']);
+    expect(setPluginSessionConfig).not.toHaveBeenCalled();
+    expect(setPluginSessions).not.toHaveBeenCalled();
+    expect(order).toEqual(['sessionConfigDurable', 'sessionsDurable', 'releaseLeftTakeovers']);
+  });
+
+  it('uses updatePluginSessionsDurable deltas when available on loader while preserving wildcard semantics', async () => {
+    const plugin = { manifest: { id: 'chatwoot' }, activeSessions: undefined as string[] | undefined };
+    const deltas: unknown[] = [];
+    const setPluginSessionConfigDurable = jest.fn().mockResolvedValue(plugin);
+    const updatePluginSessionsDurable = jest.fn(async (_id: string, delta: unknown) => {
+      await Promise.resolve();
+      deltas.push(delta);
+      plugin.activeSessions = ['sess-1'];
+      return plugin;
+    });
+    const setPluginSessionsDurable = jest.fn();
+    const loader = {
+      getPlugin: jest.fn().mockReturnValue(plugin),
+      setPluginSessionConfig: jest.fn(),
+      setPluginSessions: jest.fn(),
+      setPluginSessionConfigDurable,
+      setPluginSessionsDurable,
+      updatePluginSessionsDurable,
+      updatePluginConfig: jest.fn(),
+    } as unknown as PluginLoaderService;
+    const audit = { logInfo: jest.fn(), logWarn: jest.fn() } as unknown as AuditService;
+    const instances = {
+      releaseLeftTakeovers: jest.fn().mockResolvedValue(undefined),
+      list: jest
+        .fn()
+        .mockResolvedValueOnce([{ pluginId: 'chatwoot', instanceId: 'b', sessionScope: 'sess-2', enabled: true }])
+        .mockResolvedValueOnce([{ pluginId: 'chatwoot', instanceId: 'w', sessionScope: null, enabled: true }])
+        .mockResolvedValueOnce([{ pluginId: 'chatwoot', instanceId: 'b', sessionScope: 'sess-2', enabled: true }]),
+    } as unknown as PluginInstanceService;
+    const service = new ScopeBindingService(instances, loader, audit, quiet());
+
+    // Provisioning concrete scope retires '*' and preserves enabled concrete siblings.
+    await service.applyScopeBinding('chatwoot', 'sess-1', { baseUrl: 'https://a.example' }, true);
+    // Concrete scope with an enabled wildcard sibling does NOT retire '*'.
+    await service.applyScopeBinding('chatwoot', 'sess-1', {}, true);
+    // Wildcard teardown removes '*' and restores enabled concrete siblings.
+    await service.applyScopeBinding('chatwoot', '*', {}, false);
+
+    expect(setPluginSessionsDurable).not.toHaveBeenCalled();
+    expect(deltas).toEqual([
+      { add: ['sess-1'], retireWildcard: true, addWhenWildcardRetired: ['sess-2'] },
+      { add: ['sess-1'] },
+      { add: ['sess-2'], remove: ['*'] },
+    ]);
   });
 });

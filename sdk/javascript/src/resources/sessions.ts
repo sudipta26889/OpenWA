@@ -30,6 +30,15 @@ export interface ListSessionsQuery {
   name?: string;
 }
 
+/** Options for {@link SessionsResource.start}. */
+export interface StartSessionOptions {
+  /**
+   * Set true to start fresh QR pairing on this node when stored credentials belong to another
+   * node and are unavailable locally.
+   */
+  relink?: boolean;
+}
+
 export class SessionsResource {
   constructor(private readonly client: OpenWAClient) {}
 
@@ -89,14 +98,22 @@ export class SessionsResource {
     return this.client.request<SessionResponse>({ method: 'POST', path: '/api/sessions', body });
   }
 
-  /** Delete a session. Requires an OPERATOR-level key. */
+  /**
+   * Delete a session. Requires an OPERATOR-level key. Rejects with HTTP `503`, deleting nothing,
+   * while the node that holds the session's stored credentials cannot be reached; retry later, or
+   * start the session with `relink: true`, then delete it.
+   */
   delete(id: string): Promise<void> {
     return this.client.request<void>({ method: 'DELETE', path: `/api/sessions/${encodeSegment(id)}` });
   }
 
   /** Start a session and initialize the WhatsApp connection. */
-  start(id: string): Promise<SessionResponse> {
-    return this.client.request<SessionResponse>({ method: 'POST', path: `/api/sessions/${encodeSegment(id)}/start` });
+  start(id: string, options?: StartSessionOptions): Promise<SessionResponse> {
+    return this.client.request<SessionResponse>({
+      method: 'POST',
+      path: `/api/sessions/${encodeSegment(id)}/start`,
+      query: options,
+    });
   }
 
   /**

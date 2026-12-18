@@ -8,7 +8,8 @@ import { ChatScopeService } from '../auth/chat-scope.service';
 // ConfigService stub for the media-shed knob: no override means the default cap applies.
 const asConfig = (): { get: jest.Mock } => ({ get: jest.fn((_key: string, defaultValue?: unknown) => defaultValue) });
 import { Socket } from 'socket.io';
-import { EventsGateway, QR_DENIED_ROOM, isSessionSubscriptionAllowed } from './events.gateway';
+import { EventsGateway, QR_DENIED_ROOM, WS_EVICTION_CHANNEL, isSessionSubscriptionAllowed } from './events.gateway';
+import type { CacheService } from '../../common/cache/cache.service';
 import { AuthService } from '../auth/auth.service';
 import { AuditService } from '../audit/audit.service';
 import { AuditAction } from '../audit/entities/audit-log.entity';
@@ -154,6 +155,14 @@ describe('EventsGateway connection auth + subscribe re-validation', () => {
 
     expect(sock.disconnect).toHaveBeenCalled();
     expect(sessionRoomJoins(sock)).toEqual([]);
+    expect(auditService.logWarn).toHaveBeenCalledWith(
+      AuditAction.API_KEY_AUTH_FAILED,
+      expect.objectContaining({
+        apiKey: expect.objectContaining({ id: 'k1' }) as unknown,
+        metadata: { surface: 'websocket' },
+        errorMessage: 'API key is blocked from the event stream',
+      }),
+    );
   });
 
   it('accepts a chat-restricted key without granting global event rooms at the handshake', async () => {
@@ -245,6 +254,53 @@ describe('EventsGateway connection auth + subscribe re-validation', () => {
 
     expect(res.code).toBe('FORBIDDEN_EVENTS');
     expect(sessionRoomJoins(sock)).toEqual([]);
+    expect(sock.disconnect).toHaveBeenCalledWith(true);
+    expect(auditService.logWarn).toHaveBeenCalledWith(
+      AuditAction.API_KEY_AUTH_FAILED,
+      expect.objectContaining({
+        apiKey: expect.objectContaining({ id: 'k1' }) as unknown,
+        metadata: { surface: 'websocket' },
+        errorMessage: 'API key is blocked from the event stream',
+      }),
+    );
+  });
+
+  it('does not audit, emit FORBIDDEN_EVENTS, or disconnect again when the socket disconnects while subscribe re-validation is in flight', async () => {
+    authService.validateApiKey.mockResolvedValueOnce({ id: 'k1', name: 'k', allowedSessions: null });
+    const sock = makeSocket({ apiKey: 'good' });
+    await gateway.handleConnection(asSocket(sock));
+
+    let resolveValidation!: (key: unknown) => void;
+    let entered!: () => void;
+    const validationStarted = new Promise<void>(yes => (entered = yes));
+    authService.validateApiKey.mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => (resolveValidation = resolve));
+    });
+
+    const subscribing = gateway.handleMessage(asSocket(sock), subscribeMsg('sess-1', ['session.status']));
+    await validationStarted;
+
+    gateway.evictApiKey('k1', 'authorization_changed');
+    expect(sock.disconnected).toBe(true);
+    expect(sock.disconnect).toHaveBeenCalledTimes(1);
+    expect(sock.emit).toHaveBeenCalledTimes(1);
+
+    resolveValidation({
+      id: 'k1',
+      name: 'k',
+      allowedSessions: null,
+      deniedPermissions: [ApiKeyCapability.EVENTS_READ],
+    });
+
+    const res = (await subscribing) as WSErrorResponse;
+    expect(res.code).toBe('UNAUTHORIZED');
+    expect(res.message).toBe('Connection is closed');
+    expect(auditService.logWarn).not.toHaveBeenCalled();
+    expect(sock.disconnect).toHaveBeenCalledTimes(1);
+    expect(sock.emit).toHaveBeenCalledTimes(1);
+    expect(sock.emit).not.toHaveBeenCalledWith('message', expect.objectContaining({ code: 'FORBIDDEN_EVENTS' }));
+    expect(sessionRoomJoins(sock)).toEqual([]);
   });
 
   it('removes message events from a wildcard when messages:read is blocked', async () => {
@@ -265,6 +321,30 @@ describe('EventsGateway connection auth + subscribe re-validation', () => {
     expect(res.events).toContain('session.status');
     expect(res.events).not.toContain('message.received');
     expect(sessionRoomJoins(sock)).not.toContain(buildRoomName('sess-1', '*'));
+  });
+
+  it('keeps chat updates from a key blocked from chats:read, named or through the wildcard', async () => {
+    authService.validateApiKey.mockResolvedValue({
+      id: 'k1',
+      name: 'k',
+      role: 'operator',
+      allowedSessions: null,
+      deniedPermissions: [ApiKeyCapability.CHATS_READ],
+    });
+    const sock = makeSocket({ apiKey: 'good' });
+    await gateway.handleConnection(asSocket(sock));
+
+    const named = (await gateway.handleMessage(
+      asSocket(sock),
+      subscribeMsg('sess-1', ['chat.update']),
+    )) as WSErrorResponse;
+    expect(named.code).toBe('FORBIDDEN_EVENTS');
+
+    const all = (await gateway.handleMessage(asSocket(sock), subscribeMsg('sess-1', ['*']))) as WSSubscribedResponse;
+    expect(all.type).toBe('subscribed');
+    expect(all.events).toContain('message.received');
+    expect(all.events).not.toContain('chat.update');
+    expect(sessionRoomJoins(sock)).not.toContain(buildRoomName('sess-1', 'chat.update'));
   });
 
   it('allows subscribe when the key still re-validates', async () => {
@@ -608,7 +688,7 @@ describe('EventsGateway connection auth + subscribe re-validation', () => {
   });
 
   describe('pending subscription cancellation', () => {
-    const pendingSubscribe = async (sessionId = 'sess-1') => {
+    const pendingSubscribe = async (sessionId = 'sess-1', events = ['message.received']) => {
       const apiKey = { id: 'k1', name: 'k', role: 'viewer', allowedSessions: null };
       authService.validateApiKey.mockResolvedValue(apiKey);
       const sock = makeSocket({ apiKey: 'good' });
@@ -627,7 +707,7 @@ describe('EventsGateway connection auth + subscribe re-validation', () => {
         entered();
         return validation;
       });
-      const subscribing = gateway.handleMessage(asSocket(sock), subscribeMsg(sessionId, ['message.received']));
+      const subscribing = gateway.handleMessage(asSocket(sock), subscribeMsg(sessionId, events));
       await started;
       return { sock, apiKey, resolve, reject, subscribing };
     };
@@ -666,6 +746,53 @@ describe('EventsGateway connection auth + subscribe re-validation', () => {
       expect(pending.sock.rooms.has(buildRoomName('sess-1', 'message.received'))).toBe(true);
     });
 
+    it('joins a pending subscribe without the events a later unsubscribe named', async () => {
+      const pending = await pendingSubscribe('sess-1', ['message.received', 'message.ack']);
+      expect(
+        await gateway.handleMessage(asSocket(pending.sock), {
+          type: 'unsubscribe',
+          sessionId: 'sess-1',
+          events: ['message.ack'],
+        } as never),
+      ).toMatchObject({ type: 'unsubscribed', events: ['message.ack'] });
+      pending.resolve(pending.apiKey);
+      expect(await pending.subscribing).toMatchObject({ type: 'subscribed', events: ['message.received'] });
+      expect(sessionRoomJoins(pending.sock)).toEqual([buildRoomName('sess-1', 'message.received')]);
+      expect(pendingFor(pending.sock)).toBeUndefined();
+    });
+
+    it.each([
+      ['null', null],
+      ['an empty list', []],
+    ])(
+      'cancels a pending subscribe when a later unsubscribe names %s, as when it names none',
+      async (_label, events) => {
+        const pending = await pendingSubscribe('sess-1', ['message.received', 'message.ack']);
+        expect(
+          await gateway.handleMessage(asSocket(pending.sock), {
+            type: 'unsubscribe',
+            sessionId: 'sess-1',
+            events,
+          } as never),
+        ).toMatchObject({ type: 'unsubscribed' });
+        pending.resolve(pending.apiKey);
+        expect(await pending.subscribing).toMatchObject({ code: 'SUBSCRIPTION_CANCELLED', requestId: 'r1' });
+        expect(sessionRoomJoins(pending.sock)).toEqual([]);
+      },
+    );
+
+    it('cancels a pending subscribe whose every event a later unsubscribe named', async () => {
+      const pending = await pendingSubscribe('sess-1', ['message.ack']);
+      await gateway.handleMessage(asSocket(pending.sock), {
+        type: 'unsubscribe',
+        sessionId: '*',
+        events: ['message.ack'],
+      } as never);
+      pending.resolve(pending.apiKey);
+      expect(await pending.subscribing).toMatchObject({ code: 'SUBSCRIPTION_CANCELLED', requestId: 'r1' });
+      expect(sessionRoomJoins(pending.sock)).toEqual([]);
+    });
+
     it('still refuses failed authorization after a cancellation and clears the pending subscription', async () => {
       const pending = await pendingSubscribe();
       await gateway.handleMessage(asSocket(pending.sock), { type: 'unsubscribe', sessionId: '*' });
@@ -674,6 +801,83 @@ describe('EventsGateway connection auth + subscribe re-validation', () => {
       expect(pending.sock.disconnected).toBe(true);
       expect(sessionRoomJoins(pending.sock)).toEqual([]);
       expect(pendingFor(pending.sock)).toBeUndefined();
+    });
+  });
+
+  describe('unsubscribe from some events', () => {
+    const subscribed = async (events: string[]) => {
+      authService.validateApiKey.mockResolvedValue({ id: 'k1', name: 'k', role: 'viewer', allowedSessions: null });
+      const sock = makeSocket({ apiKey: 'good' });
+      sock.join.mockImplementation((room: string) => sock.rooms.add(room));
+      sock.leave.mockImplementation((room: string) => sock.rooms.delete(room));
+      await gateway.handleConnection(asSocket(sock));
+      expect(await gateway.handleMessage(asSocket(sock), subscribeMsg('sess-1', events))).toMatchObject({
+        type: 'subscribed',
+      });
+      return sock;
+    };
+    const unsubscribe = (sock: MockSocket, sessionId: string, events: unknown) =>
+      gateway.handleMessage(asSocket(sock), { type: 'unsubscribe', sessionId, events, requestId: 'u1' } as never);
+    const sessionRooms = (sock: MockSocket) => [...sock.rooms].filter(room => room.startsWith('session:')).sort();
+
+    it('leaves only the rooms of the events named, chat rooms included, and keeps every other room', async () => {
+      const sock = await subscribed(['message.received', 'message.ack', 'message.revoked']);
+      const chat = encodeURIComponent('15550001111@c.us');
+      sock.rooms.add(`${buildRoomName('sess-1', 'message.ack')}:chat:${chat}`);
+      sock.rooms.add(`${buildRoomName('sess-1', 'message.received')}:chat:${chat}`);
+      sock.rooms.add(buildRoomName('sess-2', 'message.ack'));
+      expect(await unsubscribe(sock, 'sess-1', ['message.ack'])).toMatchObject({
+        type: 'unsubscribed',
+        sessionId: 'sess-1',
+        events: ['message.ack'],
+        requestId: 'u1',
+      });
+      expect(sessionRooms(sock)).toEqual(
+        [
+          buildRoomName('sess-1', 'message.received'),
+          buildRoomName('sess-1', 'message.revoked'),
+          `${buildRoomName('sess-1', 'message.received')}:chat:${chat}`,
+          buildRoomName('sess-2', 'message.ack'),
+        ].sort(),
+      );
+      // From every session at once.
+      await unsubscribe(sock, '*', ['message.received']);
+      expect(sessionRooms(sock)).toEqual(
+        [buildRoomName('sess-1', 'message.revoked'), buildRoomName('sess-2', 'message.ack')].sort(),
+      );
+    });
+
+    it('leaves a "*" room only along with every room of the session', async () => {
+      const sock = await subscribed(['*']);
+      expect(await unsubscribe(sock, 'sess-1', ['message.ack'])).toMatchObject({ type: 'unsubscribed' });
+      expect(sock.rooms.has(buildRoomName('sess-1', '*'))).toBe(true);
+      const all = await unsubscribe(sock, 'sess-1', ['message.ack', '*']);
+      expect(all).toMatchObject({ type: 'unsubscribed', sessionId: 'sess-1' });
+      expect(all).not.toHaveProperty('events');
+      expect(sessionRooms(sock)).toEqual([]);
+    });
+
+    it.each([
+      ['no known event', ['bogus']],
+      ['a string', 'message.ack'],
+      ['an object', { 'message.ack': true }],
+    ])('refuses %s and leaves every room in place', async (_label, events) => {
+      const sock = await subscribed(['message.received']);
+      expect(await unsubscribe(sock, 'sess-1', events)).toMatchObject({ type: 'error', code: 'INVALID_EVENTS' });
+      expect(sessionRooms(sock)).toEqual([buildRoomName('sess-1', 'message.received')]);
+    });
+
+    // 0.36.0 ignored the field, so a client that always sends it, with nothing in it, left every room of the session.
+    it.each([
+      ['null', null],
+      ['an empty list', []],
+    ])('takes %s as no events named and leaves every room of the session', async (_label, events) => {
+      const sock = await subscribed(['message.received', 'message.ack']);
+      sock.rooms.add(buildRoomName('sess-2', 'message.ack'));
+      const answer = await unsubscribe(sock, 'sess-1', events);
+      expect(answer).toMatchObject({ type: 'unsubscribed', sessionId: 'sess-1', requestId: 'u1' });
+      expect(answer).not.toHaveProperty('events');
+      expect(sessionRooms(sock)).toEqual([buildRoomName('sess-2', 'message.ack')]);
     });
   });
 
@@ -2260,6 +2464,283 @@ describe('EventsGateway rate limiting', () => {
         expect(emit).not.toHaveBeenCalled();
         expect(deliveries.size).toBe(0);
         expect((gw as unknown as { chatDeliveryActive: Set<string> }).chatDeliveryActive.size).toBe(0);
+      } finally {
+        if (savedRedis === undefined) delete process.env.REDIS_ENABLED;
+        else process.env.REDIS_ENABLED = savedRedis;
+      }
+    });
+
+    it('skips duplicate audit, error emit, and disconnect when evicted during in-flight subscribe re-validation', async () => {
+      process.env.WS_RATE_LIMIT_FRAME_PER_SECOND = '1000';
+      process.env.WS_RATE_LIMIT_FRAME_BURST = '1000';
+      const initialKey = { id: 'k-evict', name: 'evict', allowedSessions: null };
+      let rejectRevalidate!: (err: Error) => void;
+      authService.validateApiKey.mockResolvedValueOnce(initialKey).mockImplementationOnce(
+        () =>
+          new Promise((_res, rej) => {
+            rejectRevalidate = rej;
+          }),
+      );
+      const gw = buildGateway();
+      const sock = makeSock('s-evict', { apiKey: 'good' });
+      await gw.handleConnection(asSocket(sock));
+      sock.emit.mockClear();
+      sock.disconnect.mockClear();
+      auditService.logWarn.mockClear();
+
+      const pendingSubscribe = gw.handleMessage(asSocket(sock), {
+        type: 'subscribe',
+        sessionId: 'sess-1',
+        events: ['*'],
+        requestId: 'req-evict',
+      } as unknown as WSClientMessage);
+      await new Promise(resolve => setImmediate(resolve));
+
+      // Eviction disconnects the socket while validateApiKey is still awaiting.
+      gw.evictApiKey('k-evict', 'revoked');
+      sock.disconnected = true;
+      expect(sock.emit).toHaveBeenCalledTimes(1);
+      expect(sock.disconnect).toHaveBeenCalledTimes(1);
+
+      rejectRevalidate(new UnauthorizedException('API key revoked'));
+      const reply = await pendingSubscribe;
+
+      expect(reply).toMatchObject({ type: 'error', code: 'UNAUTHORIZED', message: 'Connection is closed' });
+      expect(sock.emit).toHaveBeenCalledTimes(1);
+      expect(sock.disconnect).toHaveBeenCalledTimes(1);
+      expect(auditService.logWarn).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('cross-replica WebSocket eviction propagation (PostgreSQL main + Redis)', () => {
+    const makeSocket = (id: string, opts: { apiKey?: string; cookie?: string } = {}): MockSocket => {
+      const s: MockSocket = {
+        id,
+        handshake: {
+          headers: opts.cookie
+            ? { cookie: opts.cookie, host: 'wa.example.com:443', origin: 'https://wa.example.com' }
+            : {},
+          query: {},
+          auth: opts.apiKey ? { apiKey: opts.apiKey } : {},
+          address: '203.0.113.5',
+        },
+        data: {},
+        emit: jest.fn(),
+        disconnect: jest.fn(() => {
+          s.disconnected = true;
+        }),
+        join: jest.fn(),
+        leave: jest.fn(),
+        rooms: new Set<string>([id]),
+      };
+      if (opts.cookie) {
+        (s.handshake as unknown as { secure: boolean }).secure = true;
+      }
+      return s;
+    };
+
+    const asSocket = (s: MockSocket): Socket => s as unknown as Socket;
+
+    it('publishes evictApiKey and evictBrowserSession to WS_EVICTION_CHANNEL even with zero local sockets, and skips when not shared Postgres + Redis', async () => {
+      const pgDataSource = { options: { type: 'postgres' } } as unknown as DataSource;
+      const sqliteDataSource = { options: { type: 'better-sqlite3' } } as unknown as DataSource;
+      const cacheService = {
+        isEnabled: jest.fn().mockReturnValue(true),
+        subscribe: jest.fn().mockReturnValue(jest.fn()),
+        publish: jest.fn().mockResolvedValue(true),
+      };
+
+      const gw = new EventsGateway(
+        { validateApiKey: jest.fn() } as unknown as AuthService,
+        { logWarn: jest.fn().mockResolvedValue(null) } as unknown as AuditService,
+        asConfig() as unknown as ConfigService,
+        new ChatScopeService(),
+        undefined,
+        undefined,
+        undefined,
+        pgDataSource,
+        cacheService as unknown as CacheService,
+      );
+
+      // Zero local sockets tracked on this replica: must still publish so peer replicas evict theirs.
+      gw.evictApiKey('key-remote-1', 'deleted');
+      gw.evictBrowserSession('bs-remote-1', 'logged_out');
+
+      expect(cacheService.publish).toHaveBeenCalledTimes(2);
+      const [firstCall, secondCall] = cacheService.publish.mock.calls as Array<[string, string]>;
+      expect(firstCall[0]).toBe(WS_EVICTION_CHANNEL);
+      expect(JSON.parse(firstCall[1])).toEqual({
+        origin: expect.any(String) as string,
+        kind: 'api_key',
+        keyId: 'key-remote-1',
+        reason: 'deleted',
+      });
+      expect(secondCall[0]).toBe(WS_EVICTION_CHANNEL);
+      expect(JSON.parse(secondCall[1])).toEqual({
+        origin: expect.any(String) as string,
+        kind: 'browser_session',
+        browserSessionId: 'bs-remote-1',
+        reason: 'logged_out',
+      });
+
+      await gw.onModuleDestroy();
+
+      // SQLite main DB does not subscribe or publish
+      cacheService.publish.mockClear();
+      cacheService.subscribe.mockClear();
+      const sqliteGw = new EventsGateway(
+        { validateApiKey: jest.fn() } as unknown as AuthService,
+        { logWarn: jest.fn().mockResolvedValue(null) } as unknown as AuditService,
+        asConfig() as unknown as ConfigService,
+        new ChatScopeService(),
+        undefined,
+        undefined,
+        undefined,
+        sqliteDataSource,
+        cacheService as unknown as CacheService,
+      );
+      sqliteGw.afterInit();
+      sqliteGw.evictApiKey('key-sqlite', 'revoked');
+      sqliteGw.evictBrowserSession('bs-sqlite', 'revoked');
+      expect(cacheService.subscribe).not.toHaveBeenCalled();
+      expect(cacheService.publish).not.toHaveBeenCalled();
+      await sqliteGw.onModuleDestroy();
+    });
+
+    it('evicts local sockets with exact reason on remote WS_EVICTION_CHANNEL messages without re-publishing, ignores self/malformed, sweeps on reconnect, and unsubscribes on destroy', async () => {
+      const savedRedis = process.env.REDIS_ENABLED;
+      delete process.env.REDIS_ENABLED;
+      try {
+        const pgDataSource = {
+          options: { type: 'postgres' },
+          getRepository: jest.fn().mockReturnValue({ findBy: jest.fn().mockResolvedValue([]) }),
+        } as unknown as DataSource;
+
+        let onMessage: ((raw: string) => void) | undefined;
+        let onReconnect: (() => void) | undefined;
+        const unsubscribe = jest.fn();
+        const cacheService = {
+          isEnabled: jest.fn().mockReturnValue(true),
+          subscribe: jest.fn((_ch: string, cb: (raw: string) => void, reconnect?: () => void) => {
+            onMessage = cb;
+            onReconnect = reconnect;
+            return unsubscribe;
+          }),
+          publish: jest.fn().mockResolvedValue(true),
+        };
+
+        const authService = {
+          validateApiKey: jest.fn().mockResolvedValue({
+            id: 'k-peer',
+            name: 'Peer Key',
+            role: 'admin',
+            isActive: true,
+            allowedSessions: null,
+            allowedChats: null,
+            allowedIps: null,
+            expiresAt: null,
+          }),
+          findAuthorizationStates: jest.fn().mockResolvedValue([]),
+        };
+        const browserSessionService = {
+          validateSessionToken: jest
+            .fn()
+            .mockResolvedValueOnce({
+              session: { id: 'bs-logout', apiKeyId: 'k-cookie' },
+              apiKey: { id: 'k-cookie', name: 'Cookie', role: 'admin', isActive: true },
+            })
+            .mockResolvedValueOnce({
+              session: { id: 'bs-revoke', apiKeyId: 'k-cookie' },
+              apiKey: { id: 'k-cookie', name: 'Cookie', role: 'admin', isActive: true },
+            }),
+        };
+
+        const gw = new EventsGateway(
+          authService as unknown as AuthService,
+          { logWarn: jest.fn().mockResolvedValue(null) } as unknown as AuditService,
+          asConfig() as unknown as ConfigService,
+          new ChatScopeService(),
+          browserSessionService as unknown as never,
+          undefined,
+          undefined,
+          pgDataSource,
+          cacheService as unknown as CacheService,
+        );
+        gw.afterInit();
+
+        expect(cacheService.subscribe).toHaveBeenCalledWith(
+          WS_EVICTION_CHANNEL,
+          expect.any(Function),
+          expect.any(Function),
+        );
+
+        const apiSock = makeSocket('sock-api', { apiKey: 'raw-k-peer' });
+        const logoutSock = makeSocket('sock-bs-logout', { cookie: 'openwa_session=tok-logout' });
+        const revokeSock = makeSocket('sock-bs-revoke', { cookie: 'openwa_session=tok-revoke' });
+        await gw.handleConnection(asSocket(apiSock));
+        await gw.handleConnection(asSocket(logoutSock));
+        await gw.handleConnection(asSocket(revokeSock));
+
+        // Self-originated message and malformed JSON are ignored
+        const ownOrigin = (gw as unknown as { instanceId: string }).instanceId;
+        onMessage?.('not-valid-json{');
+        onMessage?.(JSON.stringify({ origin: ownOrigin, kind: 'api_key', keyId: 'k-peer', reason: 'revoked' }));
+        expect(apiSock.disconnect).not.toHaveBeenCalled();
+
+        // Remote API key eviction disconnects matching socket with exact reason and does NOT re-publish
+        onMessage?.(
+          JSON.stringify({ origin: 'replica-b', kind: 'api_key', keyId: 'k-peer', reason: 'authorization_changed' }),
+        );
+        expect(apiSock.emit).toHaveBeenCalledWith(
+          'message',
+          expect.objectContaining({
+            code: 'UNAUTHORIZED',
+            message: 'API key authorization changed; please reconnect',
+          }),
+        );
+        expect(apiSock.disconnect).toHaveBeenCalledWith(true);
+        expect(cacheService.publish).not.toHaveBeenCalled();
+
+        // Remote browser session evictions preserve exact reason ('logged_out' vs 'revoked') without re-publishing
+        onMessage?.(
+          JSON.stringify({
+            origin: 'replica-b',
+            kind: 'browser_session',
+            browserSessionId: 'bs-logout',
+            reason: 'logged_out',
+          }),
+        );
+        expect(logoutSock.emit).toHaveBeenCalledWith(
+          'message',
+          expect.objectContaining({ code: 'UNAUTHORIZED', message: 'Session has been logged out' }),
+        );
+        expect(logoutSock.disconnect).toHaveBeenCalledWith(true);
+
+        onMessage?.(
+          JSON.stringify({
+            origin: 'replica-b',
+            kind: 'browser_session',
+            browserSessionId: 'bs-revoke',
+            reason: 'revoked',
+          }),
+        );
+        expect(revokeSock.emit).toHaveBeenCalledWith(
+          'message',
+          expect.objectContaining({ code: 'UNAUTHORIZED', message: 'Session has been revoked' }),
+        );
+        expect(revokeSock.disconnect).toHaveBeenCalledWith(true);
+        expect(cacheService.publish).not.toHaveBeenCalled();
+
+        // onReconnect triggers sweepApiKeyAuthorization()
+        const sweepSpy = jest
+          .spyOn(gw as unknown as { sweepApiKeyAuthorization: () => Promise<void> }, 'sweepApiKeyAuthorization')
+          .mockResolvedValue(undefined);
+        onReconnect?.();
+        expect(sweepSpy).toHaveBeenCalledTimes(1);
+
+        // onModuleDestroy() unsubscribes cleanly
+        await gw.onModuleDestroy();
+        expect(unsubscribe).toHaveBeenCalledTimes(1);
       } finally {
         if (savedRedis === undefined) delete process.env.REDIS_ENABLED;
         else process.env.REDIS_ENABLED = savedRedis;

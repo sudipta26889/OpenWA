@@ -1,4 +1,16 @@
-import { Controller, Post, Get, Param, Body, Query, Res, HttpCode, HttpStatus, StreamableFile } from '@nestjs/common';
+import {
+  BadRequestException,
+  Controller,
+  Post,
+  Get,
+  Param,
+  Body,
+  Query,
+  Res,
+  HttpCode,
+  HttpStatus,
+  StreamableFile,
+} from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiParam, ApiQuery, ApiBody } from '@nestjs/swagger';
 import type { Response } from 'express';
 import { retryAfterWhenBusy, storedFileAttachment } from '../../common/storage/storage-transfer';
@@ -18,6 +30,9 @@ import {
   SEND_LOCATION_BODY_EXAMPLES,
   SEND_CONTACT_BODY_EXAMPLES,
   SEND_POLL_BODY_EXAMPLES,
+  SendAlbumMessageDto,
+  AlbumResponseDto,
+  SEND_ALBUM_BODY_EXAMPLES,
 } from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import {
@@ -65,6 +80,8 @@ import {
   ENGINE_NOT_READY_409,
   ENGINE_NOT_SUPPORTED_501,
   MEDIA_TOO_LARGE_413,
+  ALBUM_TOO_LARGE_413,
+  ALBUM_PARTIALLY_SENT_409,
   BULK_MEDIA_TOO_LARGE_413,
   MEDIA_URL_PROXY_503,
   MESSAGE_NOT_FOUND_404,
@@ -73,6 +90,8 @@ import {
   QUOTED_MESSAGE_NOT_FOUND_404,
   RECIPIENT_UNREACHABLE_400,
   SEND_503,
+  CHANNEL_CHANGE_503,
+  CHANNEL_DELETE_503,
 } from '../../common/openapi/engine-status-responses';
 import { IdempotentSend } from './idempotency/idempotent-send.decorator';
 
@@ -104,6 +123,7 @@ export class MessageController {
   @ApiQuery({
     name: 'messageId',
     required: false,
+    type: String,
     description: 'Exact WhatsApp message reference; remains scoped to the session and chat.',
   })
   @ChatScoped('fenced')
@@ -114,11 +134,13 @@ export class MessageController {
   @ApiQuery({
     name: 'chatId',
     required: false,
+    type: String,
     description: 'Filter by chat ID. Required for an API key restricted to selected chats.',
   })
   @ApiQuery({
     name: 'from',
     required: false,
+    type: String,
     description:
       'Filter by sender. A phone also matches group messages via the author field and any lid that resolves to it.',
   })
@@ -136,6 +158,7 @@ export class MessageController {
   @ApiQuery({
     name: 'after',
     required: false,
+    type: String,
     description:
       'Keyset cursor: the id of the last message of the previous page. Anchors the window to a row ' +
       'rather than a count, so a message arriving mid-walk cannot shift it. Takes precedence over offset.',
@@ -185,11 +208,11 @@ export class MessageController {
   })
   async getMessages(
     @Param('sessionId') sessionId: string,
-    @Query('chatId') chatId?: string,
-    @Query('from') from?: string,
+    @Query('chatId') chatId?: string | string[],
+    @Query('from') from?: string | string[],
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
-    @Query('after') after?: string,
+    @Query('after') after?: string | string[],
     @Query('inlineMedia') inlineMedia?: string,
     @CurrentApiKey() apiKey?: ApiKey,
     @Query('since') since?: string,
@@ -197,8 +220,17 @@ export class MessageController {
     @Query('direction') direction?: string,
     @Query('orderBy') orderBy?: string,
     @Query('type') type?: string,
-    @Query('messageId') messageId?: string,
+    @Query('messageId') messageId?: string | string[],
   ) {
+    if (chatId !== undefined && (typeof chatId !== 'string' || chatId.includes('\0'))) {
+      throw new BadRequestException('chatId must be a single string without NUL bytes');
+    }
+    if (from !== undefined && (typeof from !== 'string' || from.includes('\0'))) {
+      throw new BadRequestException('from must be a single string without NUL bytes');
+    }
+    if (after !== undefined && (typeof after !== 'string' || after.includes('\0'))) {
+      throw new BadRequestException('after must be a single string without NUL bytes');
+    }
     this.chatScope.requireChat(apiKey, chatId);
     return this.messageService.getMessages(sessionId, {
       ...parseMessageWindow({ since, until, direction, orderBy, type, messageId }),
@@ -300,6 +332,36 @@ export class MessageController {
     @Body() dto: SendMediaMessageDto,
   ): Promise<MessageResponseDto> {
     return this.messageService.sendImage(sessionId, dto);
+  }
+
+  @ChatScoped('fenced')
+  @Capability(ApiKeyCapability.MESSAGES_SEND)
+  @Post('send-album')
+  @IdempotentSend()
+  @RequireRole(ApiKeyRole.OPERATOR)
+  @ApiOperation({
+    summary: 'Send photos as one album',
+    description:
+      'Baileys only, to a contact or a group. Every photo is paced and passes the message:sending hook as a single image send would, and is ' +
+      'fetched and checked, before anything goes out. Each photo is its own message, with `album.id` and `album.index`.',
+  })
+  @ApiParam({ name: 'sessionId', description: 'Session ID' })
+  @ApiBody({ type: SendAlbumMessageDto, examples: SEND_ALBUM_BODY_EXAMPLES })
+  @ApiResponse({ status: 201, description: 'Album sent', type: AlbumResponseDto })
+  @ApiResponse({
+    status: 400,
+    description:
+      'Session not active or invalid request: fewer than 2 or more than 30 photos, a channel, status or broadcast list, ' +
+      'a photo that is not a readable ' +
+      'image, a plugin veto, or a url that answers non-2xx, times out or cannot be reached. Nothing was sent.',
+  })
+  @ApiResponse({ status: 409, description: `${ENGINE_NOT_READY_409} ${ALBUM_PARTIALLY_SENT_409}` })
+  @ApiResponse({ status: 413, description: ALBUM_TOO_LARGE_413 })
+  @ApiResponse({ status: 429, description: 'Send pacing refused one of the photos; nothing was sent.' })
+  @ApiResponse({ status: 501, description: 'The whatsapp-web.js engine cannot send an album.' })
+  @ApiResponse({ status: 503, description: `${MEDIA_URL_PROXY_503} ${SEND_503}` })
+  async sendAlbum(@Param('sessionId') sessionId: string, @Body() dto: SendAlbumMessageDto): Promise<AlbumResponseDto> {
+    return this.messageService.sendAlbum(sessionId, dto);
   }
 
   @ChatScoped('fenced')
@@ -881,12 +943,18 @@ export class MessageController {
     description: 'Session not active or invalid request',
   })
   @ApiResponse({
+    status: 403,
+    description:
+      "On Baileys, WhatsApp refused the deletion of a channel message, which waits for WhatsApp's acknowledgement.",
+  })
+  @ApiResponse({
     status: 503,
     description:
       SEND_503 +
       ' ' +
       'WhatsApp did not answer within the request budget. The change may or may not have been applied — ' +
-      'the gateway stopped waiting for a confirmation that never came.',
+      'the gateway stopped waiting for a confirmation that never came. ' +
+      CHANNEL_DELETE_503,
   })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
   @ApiResponse({ status: 404, description: MESSAGE_NOT_FOUND_404 })
@@ -1064,7 +1132,9 @@ export class MessageController {
     description:
       'The engine refused the edit. Both engines refuse a message the account did not send and one with no ' +
       'text or caption to edit (a location, sticker, poll, contact card or audio); whatsapp-web.js reads the ' +
-      'refusal from the page. Past its own guards the Baileys engine has no acceptance signal and answers 200.',
+      'refusal from the page. Past its own guards the Baileys engine has no acceptance signal for a chat ' +
+      "message and answers 200, while it waits for WhatsApp's acknowledgement of a channel message edit and " +
+      'answers 403 when WhatsApp refuses it.',
   })
   @ApiResponse({ status: 404, description: 'Message not found' })
   @ApiResponse({ status: 409, description: ENGINE_NOT_READY_409 })
@@ -1075,7 +1145,8 @@ export class MessageController {
       ' ' +
       'The whatsapp-web.js page connection died mid-request, or WhatsApp Web did not answer within the ' +
       'request budget. The change may or may not have been applied; ' +
-      'repeating the request is safe, since it converges on the same state.',
+      'repeating the request is safe, since it converges on the same state. ' +
+      CHANNEL_CHANGE_503,
   })
   async edit(@Param('sessionId') sessionId: string, @Body() dto: EditMessageDto): Promise<MessageResponseDto> {
     return this.messageService.editMessage(sessionId, dto);

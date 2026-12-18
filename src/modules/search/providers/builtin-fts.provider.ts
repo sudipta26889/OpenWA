@@ -13,7 +13,9 @@ import { setImmediate } from 'node:timers/promises';
 import { createLogger } from '../../../common/services/logger.service';
 import { SHUTDOWN_MAINTENANCE_WAIT_MS } from '../../../common/services/shutdown-budget';
 import { awaitNoOpenTransaction } from '../../../common/utils/shared-connection';
+import { isTransientDbError } from '../../../common/utils/db-errors';
 import { repairSqliteMessageFts } from '../../../database/sqlite-message-fts';
+import { queryOffThread } from '../../../database/off-thread-reads';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource, QueryRunner } from 'typeorm';
 import type { MessageType } from '../../../engine/interfaces/whatsapp-engine.interface';
@@ -70,6 +72,8 @@ export const TRIGRAM_BUILD_LOCK = `$1, to_regclass('messages')::oid::int`;
 
 /** How long a build kept from running (see retryContainsBuild) waits before trying again. */
 const TRIGRAM_BUILD_RETRY_MS = 30_000;
+/** Bounded retries for non-transient errors (such as disk I/O or out-of-memory) before failing. */
+const TRIGRAM_BUILD_ERROR_RETRIES = 3;
 /** Upper bound on waiting for an active trigram index build during shutdown. */
 const TRIGRAM_BUILD_SHUTDOWN_WAIT_MS = SHUTDOWN_MAINTENANCE_WAIT_MS;
 
@@ -238,6 +242,7 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
   /** The next attempt at a build another replica held the lock for (see retryContainsBuild). */
   private containsBuildRetry?: NodeJS.Timeout;
   private readonly containsBuildRetryMs = TRIGRAM_BUILD_RETRY_MS;
+  private containsBuildErrorRetries = 0;
   private destroyed = false;
   private readonly inFlightBuilds = new Set<Promise<unknown>>();
   private listenSubscription?: { unsubscribe?: () => void };
@@ -443,9 +448,12 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
          WHERE NOT EXISTS (SELECT 1 FROM "messages" m WHERE m."rowid" = d."rowid")) AS orphan`,
     );
     if (this.destroyed) return false;
+    let cleared = false;
+    let gapInserted = false;
     if (Number((orphanRow as Array<{ orphan: number }>)[0]?.orphan)) {
       this.logger.warn(`${table} holds rows the messages table no longer has; re-indexing every message`);
       await this.dataSource.query(`INSERT INTO "${table}"("${table}") VALUES ('delete-all')`);
+      cleared = true;
       if (this.destroyed) return false;
     }
     // A batched index is filled after its triggers exist instead (backfillSqliteIndexInBatches). It is built
@@ -463,6 +471,7 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
       if (this.destroyed) return false;
       if (Number(counts.messages) !== Number(counts.indexed) || Number(counts.triggers) !== 3) {
         await this.dataSource.query(`INSERT INTO "${table}"("${table}") VALUES ('delete-all')`);
+        cleared = true;
         if (this.destroyed) return false;
       }
     } else {
@@ -476,6 +485,7 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
       if (this.destroyed) return false;
       if (Number((gapRow as Array<{ missing: number }>)[0]?.missing)) {
         // Index every row (including NULL bodies) to match _ai triggers and satisfy FTS5 integrity-check.
+        gapInserted = true;
         await this.dataSource.query(
           `INSERT INTO "${table}"("rowid", "body")
            SELECT m."rowid", m."body" FROM "messages" m
@@ -511,17 +521,27 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
       normalizeTriggerSql(byName.get(`${table}_au`)) === normalizeTriggerSql(auSql);
 
     let indexHealthy = false;
-    if (triggersMatch) {
-      try {
-        await this.dataSource.query(`INSERT INTO "${table}"("${table}", "rank") VALUES ('integrity-check', 1)`);
+    if (triggersMatch && !(batched && cleared)) {
+      if (!batched && table === WORD_INDEX.table && !gapInserted) {
+        // repairSqliteMessageFts already passed rank=1 integrity-check and gap repair inserted 0 rows.
         indexHealthy = true;
-      } catch {
-        indexHealthy = false;
+      } else {
+        try {
+          await this.dataSource.query(`INSERT INTO "${table}"("${table}", "rank") VALUES ('integrity-check', 1)`);
+          indexHealthy = true;
+        } catch (error) {
+          const failure = error as { code?: string; driverError?: { code?: string } } | null;
+          // Only rebuild on confirmed FTS5 virtual-table corruption; rethrow transient disk, lock,
+          // or memory failures so a degraded host never triggers a full index rebuild.
+          if ((failure?.driverError?.code ?? failure?.code) !== 'SQLITE_CORRUPT_VTAB') throw error;
+          indexHealthy = false;
+        }
       }
     }
     if (this.destroyed) return false;
 
-    if (!triggersMatch || !indexHealthy) {
+    const needsTriggerRebuild = !triggersMatch || (!(batched && cleared) && !indexHealthy);
+    if (needsTriggerRebuild) {
       if (!(await awaitNoOpenTransaction(this.dataSource))) {
         if (this.destroyed) return false;
         throw new ConnectionBusyError('Another database transaction stayed open');
@@ -534,6 +554,11 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
         await exec(adSql);
         await exec(`DROP TRIGGER IF EXISTS ${table}_au`);
         await exec(auSql);
+        if (batched) {
+          await exec(`INSERT INTO "${table}"("${table}") VALUES ('delete-all')`);
+        } else if (!indexHealthy) {
+          await exec(`INSERT INTO "${table}"("${table}") VALUES ('rebuild')`);
+        }
       };
       if (typeof this.dataSource.createQueryRunner === 'function') {
         const runner = this.dataSource.createQueryRunner();
@@ -559,9 +584,13 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
       } else {
         await runTriggerDdl(sql => this.dataSource.query(sql));
       }
+      if (batched) cleared = true;
     }
     if (this.destroyed) return false;
-    if (batched) return this.backfillSqliteIndexInBatches(table);
+    if (batched) {
+      if (!cleared && triggersMatch && indexHealthy) return true;
+      return this.backfillSqliteIndexInBatches(table);
+    }
     return true;
   }
 
@@ -572,23 +601,41 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
    */
   private async backfillSqliteIndexInBatches(table: string): Promise<boolean> {
     if (this.destroyed) return false;
-    const [{ last }] = await this.dataSource.query<Array<{ last: number | null }>>(
-      `SELECT max("rowid") AS last FROM "messages"`,
+    const [bounds] = await this.dataSource.query<Array<{ first: number | null; last: number | null }>>(
+      `SELECT min("rowid") AS first, max("rowid") AS last FROM "messages"`,
     );
-    for (let from = 0; from < (last ?? 0); from += TRIGRAM_BACKFILL_BATCH) {
+    if (bounds?.first === null || bounds?.first === undefined || bounds?.last === null || bounds?.last === undefined) {
+      return !this.destroyed;
+    }
+    let cursor = Number(bounds.first) - 1;
+    const lastRowid = Number(bounds.last);
+    while (cursor < lastRowid) {
       if (this.destroyed) return false;
       if (!(await awaitNoOpenTransaction(this.dataSource))) {
         if (this.destroyed) return false;
         throw new ConnectionBusyError('Another database transaction stayed open');
       }
       if (this.destroyed) return false;
+      const [span] = await this.dataSource.query<Array<{ nextEnd: number | null }>>(
+        `SELECT max("rowid") AS nextEnd FROM (
+           SELECT "rowid" FROM "messages"
+           WHERE "rowid" > ? AND "rowid" <= ?
+           ORDER BY "rowid" ASC
+           LIMIT ?
+         )`,
+        [cursor, lastRowid, TRIGRAM_BACKFILL_BATCH],
+      );
+      if (this.destroyed) return false;
+      const nextEnd = span?.nextEnd === null || span?.nextEnd === undefined ? null : Number(span.nextEnd);
+      if (nextEnd === null) break;
       await this.dataSource.query(
         `INSERT INTO "${table}"("rowid", "body")
            SELECT m."rowid", m."body" FROM "messages" m
            WHERE m."rowid" > ? AND m."rowid" <= ?
            AND NOT EXISTS (SELECT 1 FROM "${table}_docsize" d WHERE d."rowid" = m."rowid")`,
-        [from, from + TRIGRAM_BACKFILL_BATCH],
+        [cursor, nextEnd],
       );
+      cursor = nextEnd;
       if (this.destroyed) return false;
       await setImmediate();
     }
@@ -621,15 +668,28 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
           : await this.buildSqliteTrigramIndex();
       if (this.destroyed) return;
       this.containsUnavailable = unavailable;
+      if (unavailable !== CONTAINS_UNAVAILABLE.building) {
+        this.containsBuildErrorRetries = 0;
+      }
     } catch (e) {
       if (this.destroyed) return;
-      if (!(e instanceof ConnectionBusyError)) {
+      const message = e instanceof Error ? e.message : String(e);
+      if (e instanceof ConnectionBusyError || isTransientDbError(e)) {
+        this.containsUnavailable = CONTAINS_UNAVAILABLE.building;
+        this.logger.warn(`Trigram index build postponed: ${message}`);
+      } else if (this.containsBuildErrorRetries < TRIGRAM_BUILD_ERROR_RETRIES) {
+        this.containsBuildErrorRetries++;
+        this.containsUnavailable = CONTAINS_UNAVAILABLE.building;
+        this.logger.warn(
+          `Trigram index build failed (attempt ${this.containsBuildErrorRetries} of ${TRIGRAM_BUILD_ERROR_RETRIES + 1}), retrying in 30 s: ${message}`,
+        );
+      } else {
         this.containsUnavailable = CONTAINS_UNAVAILABLE.failed;
-        this.logger.error(`Failed to build the trigram index: ${e instanceof Error ? e.message : String(e)}`);
+        this.logger.error(
+          `Failed to build the trigram index after ${this.containsBuildErrorRetries + 1} attempts: ${message}`,
+        );
         return;
       }
-      this.containsUnavailable = CONTAINS_UNAVAILABLE.building;
-      this.logger.warn(`Trigram index build postponed: ${e.message}`);
     }
     if (this.destroyed) return;
     if (this.containsUnavailable === CONTAINS_UNAVAILABLE.building) this.retryContainsBuild();
@@ -853,7 +913,8 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
     const fts5QueryError = /(fts5:\s*syntax\s*error|unterminated\s+string|unknown\s+special\s+query)/i;
     let rows: FtsResultRow[];
     try {
-      rows = await this.dataSource.query<FtsResultRow[]>(sql, params);
+      // On SQLite, read on a reader thread: what a hit reads past an inline media payload costs the whole payload.
+      rows = await queryOffThread<FtsResultRow>(this.dataSource, sql, params);
     } catch (e) {
       if (!isPostgres && fts5QueryError.test(String(e))) {
         throw new BadRequestException('Malformed search query for SQLite full-text search.');
@@ -900,7 +961,7 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
     const { sql, params } = isPostgres
       ? this.buildPostgresCandidates(query, terms)
       : this.buildSqliteCandidates(query, terms);
-    const rows = await this.dataSource.query<FtsResultRow[]>(sql, params);
+    const rows = await queryOffThread<FtsResultRow>(this.dataSource, sql, params);
 
     const ranked = rows
       .map(row => ({ row, score: containsScore(row.body ?? '', terms) }))
@@ -1179,7 +1240,7 @@ export class BuiltInFtsProvider implements SearchProvider, OnModuleInit, OnAppli
     params.push(BuiltInFtsProvider.toFts5Query(q.q));
     this.applyFilters(where, params, q, 'm.', ph);
     const sql = `SELECT count(*) AS n FROM messages_fts JOIN messages m ON m."rowid" = messages_fts."rowid" WHERE ${where.join(' AND ')}`;
-    const rows = await this.dataSource.query<CountRow[]>(sql, params);
+    const rows = await queryOffThread<CountRow>(this.dataSource, sql, params);
     return Number(rows[0]?.n ?? 0);
   }
 }

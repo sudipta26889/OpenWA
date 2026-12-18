@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -29,6 +30,7 @@ import {
   User,
 } from 'lucide-react';
 import { useRole } from '../../hooks/useRole';
+import type { ButtonPromptState } from '../../hooks/useChatMessageActions';
 import { sessionApi, type Chat } from '../../services/api';
 import {
   buildMentionNameMap,
@@ -98,6 +100,8 @@ interface ChatThreadProps {
   onDelete: (message: ChatMessageView) => void;
   /** Tap a choice on an inbound business button/list prompt (Baileys click-button). */
   onClickButton: (message: ChatMessageView, button: { id: string; text: string }) => Promise<void>;
+  /** Lifted per-message prompt states for the active (sessionId, activeChat.id), owned by useChatMessageActions. */
+  buttonPromptState?: Record<string, ButtonPromptState>;
 }
 
 /**
@@ -107,6 +111,17 @@ interface ChatThreadProps {
  * was held; a focus long after the pointer's last event is a script's or an assistive technology's.
  */
 const POINTER_FOCUS_WINDOW_MS = 1000;
+const MAX_TRACKED_BUTTON_PROMPTS = 500;
+
+function setBoundedEntry<K, V>(map: Map<K, V>, key: K, value: V, maxEntries: number): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 // The messages area of the active chat room: the bubble list (media, quotes, reactions, hover
 // actions) plus the floating scroll-to-bottom button. The page owns the message query and the
@@ -135,6 +150,7 @@ function ChatThread({
   onReact,
   onDelete,
   onClickButton,
+  buttonPromptState,
 }: ChatThreadProps) {
   const { t } = useTranslation();
   // Reply, react, delete and prompt taps all need an operator key, like the composer; a viewer
@@ -286,9 +302,11 @@ function ChatThread({
   // second answer, and WhatsApp accepts it as another reply to the same prompt, so the flag is a
   // courtesy against a double click rather than a guarantee; making it durable means persisting the
   // answered state with the message, not widening this state.
-  const [buttonClick, setButtonClick] = useState<
-    Record<string, { loadingId?: string; done?: boolean; selectedId?: string }>
-  >({});
+  const [buttonClick, setButtonClick] = useState<Record<string, ButtonPromptState>>({});
+  const inFlightButtonPromptsRef = useRef<Map<string, { token: symbol; buttonId: string }>>(new Map());
+  const settledButtonPromptsRef = useRef<Map<string, string>>(new Map());
+  const buttonScopeRef = useRef(`${sessionId}\u0000${activeChat?.id ?? ''}`);
+  const activeButtonClick = buttonPromptState ?? buttonClick;
 
   const downloadMedia = useCallback(
     async (message: ChatMessageView) => {
@@ -353,32 +371,56 @@ function ChatThread({
     }
   }, []);
 
+  const hasLiftedButtonState = buttonPromptState !== undefined;
   const handleClickButton = useCallback(
     async (message: ChatMessageView, button: { id: string; text: string }) => {
+      if (hasLiftedButtonState) {
+        try {
+          await onClickButton(message, button);
+        } catch {
+          // Parent already toasts; in-flight lock is cleared by useChatMessageActions.
+        }
+        return;
+      }
       const key = message.waMessageId || message.id;
       if (!key) return;
-      let blocked = false;
-      setButtonClick(prev => {
-        if (prev[key]?.loadingId || prev[key]?.done) {
-          blocked = true;
-          return prev;
-        }
-        return { ...prev, [key]: { loadingId: button.id } };
-      });
-      if (blocked) return;
+      const scope = `${sessionId}\u0000${activeChat.id}`;
+      const scopedKey = `${scope}\u0000${key}`;
+      if (inFlightButtonPromptsRef.current.has(scopedKey) || settledButtonPromptsRef.current.has(scopedKey)) {
+        return;
+      }
+      const token = Symbol('button-click');
+      setBoundedEntry(
+        inFlightButtonPromptsRef.current,
+        scopedKey,
+        { token, buttonId: button.id },
+        MAX_TRACKED_BUTTON_PROMPTS,
+      );
+      setButtonClick(prev => ({ ...prev, [key]: { loadingId: button.id } }));
       try {
         await onClickButton(message, button);
-        setButtonClick(prev => ({ ...prev, [key]: { done: true, selectedId: button.id } }));
+        if (inFlightButtonPromptsRef.current.get(scopedKey)?.token === token) {
+          setBoundedEntry(settledButtonPromptsRef.current, scopedKey, button.id, MAX_TRACKED_BUTTON_PROMPTS);
+          if (buttonScopeRef.current === scope) {
+            setButtonClick(prev => ({ ...prev, [key]: { done: true, selectedId: button.id } }));
+          }
+        }
       } catch {
         // Parent already toasts; clear the in-flight state so the user can retry.
-        setButtonClick(prev => {
-          const next = { ...prev };
-          delete next[key];
-          return next;
-        });
+        if (inFlightButtonPromptsRef.current.get(scopedKey)?.token === token && buttonScopeRef.current === scope) {
+          setButtonClick(prev => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        }
+      } finally {
+        if (inFlightButtonPromptsRef.current.get(scopedKey)?.token === token) {
+          inFlightButtonPromptsRef.current.delete(scopedKey);
+        }
       }
     },
-    [onClickButton],
+    [sessionId, activeChat.id, onClickButton, hasLiftedButtonState],
   );
 
   // Scroll-to-bottom button visibility. The main scroll-position memory is owned by
@@ -476,11 +518,33 @@ function ChatThread({
     el.scrollTo({ top: el.scrollHeight });
   }, [messagesContainerRef]);
 
-  // Reset the prompt-answer map whenever the active chat changes: its ids belong to the chat being
-  // left, and holding them would disable a button in the chat being entered if the two ever shared a message id.
-  useEffect(() => {
-    setButtonClick({});
-  }, [activeChat?.id]);
+  // Hydrate the local fallback prompt-answer map whenever the active chat or session changes
+  // (used only when ChatThread is rendered standalone without lifted buttonPromptState).
+  useLayoutEffect(() => {
+    if (hasLiftedButtonState) return;
+    const scope = `${sessionId}\u0000${activeChat?.id ?? ''}`;
+    buttonScopeRef.current = scope;
+    const prefix = `${scope}\u0000`;
+    const next: Record<string, ButtonPromptState> = {};
+    for (const [scopedKey, selectedId] of settledButtonPromptsRef.current) {
+      if (scopedKey.startsWith(prefix)) {
+        next[scopedKey.slice(prefix.length)] = { done: true, selectedId };
+      }
+    }
+    for (const [scopedKey, entry] of inFlightButtonPromptsRef.current) {
+      if (scopedKey.startsWith(prefix)) {
+        next[scopedKey.slice(prefix.length)] = { loadingId: entry.buttonId };
+      }
+    }
+    setButtonClick(next);
+  }, [sessionId, activeChat?.id, hasLiftedButtonState]);
+
+  useEffect(
+    () => () => {
+      buttonScopeRef.current = '';
+    },
+    [],
+  );
 
   // Helper formats. Times and dates follow the browser's locale, as on the other pages.
   const formatTime = (timestamp?: number) => {
@@ -972,7 +1036,7 @@ function ChatThread({
                         <div className="message-prompt-buttons" role="group" aria-label={t('chats.promptButtons')}>
                           {msg.metadata!.buttons!.map((btn, idx) => {
                             const clickKey = msg.waMessageId || msg.id;
-                            const state = buttonClick[clickKey];
+                            const state = activeButtonClick[clickKey];
                             const loading = state?.loadingId === btn.id;
                             const disabled = Boolean(state?.loadingId || state?.done);
                             return (

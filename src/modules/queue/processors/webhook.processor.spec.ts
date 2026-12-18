@@ -39,7 +39,7 @@ describe('WebhookProcessor', () => {
     isMessageHeld: jest.Mock;
     forgetUnwritten: jest.Mock;
   };
-  let failureRows: Array<{ webhookId?: string; idempotencyKey?: string | null; attempts?: number }>;
+  let failureRows: Array<{ webhookId?: string; idempotencyKey?: string | null; event?: string; attempts?: number }>;
   let hookManager: { execute: jest.Mock };
   let configService: { get: jest.Mock };
   let mockFetch: jest.Mock;
@@ -98,37 +98,44 @@ describe('WebhookProcessor', () => {
     };
     failureRepo = {
       update: jest.fn().mockResolvedValue({ affected: 1 }),
-      insert: jest.fn().mockImplementation((rowToInsert: { webhookId?: string; idempotencyKey?: string | null }) => {
-        insertedFailures.push(rowToInsert);
-        return Promise.resolve({});
-      }),
+      insert: jest
+        .fn()
+        .mockImplementation((rowToInsert: { webhookId?: string; idempotencyKey?: string | null; event?: string }) => {
+          insertedFailures.push(rowToInsert);
+          return Promise.resolve({});
+        }),
       delete: jest
         .fn()
-        .mockImplementation((where: { webhookId?: string; idempotencyKey?: string; attempts?: number }) => {
-          const keep = failureRows.filter(
-            r =>
-              r.webhookId !== where.webhookId ||
-              r.idempotencyKey !== where.idempotencyKey ||
-              (where.attempts !== undefined && r.attempts !== where.attempts),
-          );
-          const affected = failureRows.length - keep.length;
-          failureRows.splice(0, failureRows.length, ...keep);
-          return Promise.resolve({ affected });
-        }),
+        .mockImplementation(
+          (where: { webhookId?: string; idempotencyKey?: string; event?: string; attempts?: number }) => {
+            const keep = failureRows.filter(
+              r =>
+                r.webhookId !== where.webhookId ||
+                r.idempotencyKey !== where.idempotencyKey ||
+                (where.event !== undefined && r.event !== where.event) ||
+                (where.attempts !== undefined && r.attempts !== where.attempts),
+            );
+            const affected = failureRows.length - keep.length;
+            failureRows.splice(0, failureRows.length, ...keep);
+            return Promise.resolve({ affected });
+          },
+        ),
       count: jest
         .fn()
-        .mockImplementation((opts: { where: { webhookId?: string; idempotencyKey?: string; attempts?: unknown } }) =>
-          Promise.resolve(
-            insertedFailures.filter(
-              r =>
-                r.webhookId === opts.where.webhookId &&
-                r.idempotencyKey === opts.where.idempotencyKey &&
-                (opts.where.attempts === undefined ||
-                  (opts.where.attempts instanceof FindOperator && opts.where.attempts.type === 'moreThan'
-                    ? ((r as { attempts?: number }).attempts ?? 0) > (opts.where.attempts.value as number)
-                    : (r as { attempts?: number }).attempts === opts.where.attempts)),
-            ).length,
-          ),
+        .mockImplementation(
+          (opts: { where: { webhookId?: string; idempotencyKey?: string; event?: string; attempts?: unknown } }) =>
+            Promise.resolve(
+              insertedFailures.filter(
+                r =>
+                  r.webhookId === opts.where.webhookId &&
+                  r.idempotencyKey === opts.where.idempotencyKey &&
+                  (opts.where.event === undefined || r.event === opts.where.event) &&
+                  (opts.where.attempts === undefined ||
+                    (opts.where.attempts instanceof FindOperator && opts.where.attempts.type === 'moreThan'
+                      ? ((r as { attempts?: number }).attempts ?? 0) > (opts.where.attempts.value as number)
+                      : (r as { attempts?: number }).attempts === opts.where.attempts)),
+              ).length,
+            ),
         ),
     };
     hookManager = { execute: jest.fn().mockResolvedValue({ continue: true, data: {} }) };
@@ -273,7 +280,7 @@ describe('WebhookProcessor', () => {
       key === 'webhook.failurePayloadRetentionHours' ? 24 : def,
     );
     mockFetch.mockResolvedValue({ ok: false, status: 503, statusText: 'Service Unavailable' });
-    failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', attempts: 3 });
+    failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', event: 'message.received', attempts: 3 });
 
     await expect(processor.process(makeJob({ maxRetries: 3, replayData: { body: 'hi' } }, 2))).rejects.toThrow();
 
@@ -308,12 +315,17 @@ describe('WebhookProcessor', () => {
 
   it("replaces a replayed delivery's attempts-0 shed row with its own final-attempt row", async () => {
     // The shed row's dedup entry would otherwise suppress this row and keep only the capacity reason.
-    failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', attempts: 0 });
+    failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', event: 'message.received', attempts: 0 });
     mockFetch.mockResolvedValue({ ok: false, status: 503, statusText: 'Service Unavailable' });
 
     await expect(processor.process(makeJob({ maxRetries: 3 }, 2))).rejects.toThrow();
 
-    expect(failureRepo.delete).toHaveBeenCalledWith({ webhookId: 'wh-1', idempotencyKey: 'k', attempts: 0 });
+    expect(failureRepo.delete).toHaveBeenCalledWith({
+      webhookId: 'wh-1',
+      idempotencyKey: 'k',
+      event: 'message.received',
+      attempts: 0,
+    });
     expect(failureRows).toEqual([expect.objectContaining({ idempotencyKey: 'k', attempts: 3, lastStatusCode: 503 })]);
   });
 
@@ -321,7 +333,7 @@ describe('WebhookProcessor', () => {
     // The final-attempt row is written before the shed row is removed, so a failed delete leaves
     // the event recorded twice rather than not at all. It is logged, not thrown: process() still
     // rejects with the HTTP error.
-    failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', attempts: 0 });
+    failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', event: 'message.received', attempts: 0 });
     failureRepo.delete.mockRejectedValueOnce(new Error('db down'));
     mockFetch.mockResolvedValue({ ok: false, status: 503, statusText: 'Service Unavailable' });
 
@@ -345,7 +357,7 @@ describe('WebhookProcessor', () => {
   });
 
   it('leaves the shed row alone on an attempt that is not final', async () => {
-    failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', attempts: 0 });
+    failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', event: 'message.received', attempts: 0 });
     mockFetch.mockResolvedValue({ ok: false, status: 500, statusText: 'Server Error' });
 
     await expect(processor.process(makeJob({ maxRetries: 3 }, 0))).rejects.toThrow();
@@ -403,15 +415,19 @@ describe('WebhookProcessor', () => {
     // An earlier inline replay failed (attempts > 0) after a shed (attempts 0); this queued replay
     // then delivered. Both rows would list a delivered event as lost. Another delivery's row stays.
     failureRows.push(
-      { webhookId: 'wh-1', idempotencyKey: 'k', attempts: 0 },
-      { webhookId: 'wh-1', idempotencyKey: 'k', attempts: 3 },
-      { webhookId: 'wh-1', idempotencyKey: 'other', attempts: 3 },
+      { webhookId: 'wh-1', idempotencyKey: 'k', event: 'message.received', attempts: 0 },
+      { webhookId: 'wh-1', idempotencyKey: 'k', event: 'message.received', attempts: 3 },
+      { webhookId: 'wh-1', idempotencyKey: 'k', event: 'message.sent', attempts: 3 },
+      { webhookId: 'wh-1', idempotencyKey: 'other', event: 'message.received', attempts: 3 },
     );
     mockFetch.mockResolvedValue({ ok: true, status: 200 });
 
     await expect(processor.process(makeJob())).resolves.toMatchObject({ success: true });
 
-    expect(failureRows).toEqual([expect.objectContaining({ idempotencyKey: 'other' })]);
+    expect(failureRows).toEqual([
+      expect.objectContaining({ idempotencyKey: 'k', event: 'message.sent' }),
+      expect.objectContaining({ idempotencyKey: 'other' }),
+    ]);
   });
 
   it('keeps the success outcome when clearing the failure rows fails', async () => {
@@ -595,7 +611,7 @@ describe('WebhookProcessor', () => {
     });
 
     it("replaces a replayed delivery's attempts-0 shed row with the stall row", async () => {
-      failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', attempts: 0 });
+      failureRows.push({ webhookId: 'wh-1', idempotencyKey: 'k', event: 'message.received', attempts: 0 });
 
       await processor.onWorkerFailed(makeStalledJob(), new Error('job stalled more than allowable limit'));
 
@@ -620,7 +636,7 @@ describe('WebhookProcessor', () => {
     // the event, whether that row is new or was already on record, and not before.
     it.each<[string, typeof failureRows]>([
       ['a new row', []],
-      ['a row already on record', [{ webhookId: 'wh-1', idempotencyKey: 'k', attempts: 3 }]],
+      ['a row already on record', [{ webhookId: 'wh-1', idempotencyKey: 'k', event: 'message.received', attempts: 3 }]],
     ])('retires the outbox row once the stall is recorded in %s', async (_label, existing) => {
       failureRows.push(...existing);
 
@@ -1206,6 +1222,36 @@ describe('WebhookProcessor', () => {
           expect(messages.find).not.toHaveBeenCalled();
         });
 
+        it('withholds delivery when a later DB revoke overrides a stale unwrittenChange edit', async () => {
+          messages.find.mockResolvedValue([stored({ type: 'revoked', body: '' })]);
+
+          const result = await processor.process(
+            withMark({ unwrittenChange: { ...queuedData, body: 'older edit', edited: true } }),
+          );
+
+          expect(result.success).toBe(false);
+          expect(messages.find).toHaveBeenCalledTimes(1);
+          expect(mockFetch).not.toHaveBeenCalled();
+        });
+
+        it('delivers a newer DB edit over a stale unwrittenChange edit', async () => {
+          messages.find.mockResolvedValue([stored({ body: 'newer db edit', metadata: { edited: true } })]);
+
+          await processor.process(withMark({ unwrittenChange: { ...queuedData, body: 'older edit', edited: true } }));
+
+          expect(messages.find).toHaveBeenCalledTimes(1);
+          expect(sentBody().data).toMatchObject({ id: 'M-1', body: 'newer db edit', edited: true });
+        });
+
+        it('falls back to unwrittenChange edit when the stored row has no newer change', async () => {
+          messages.find.mockResolvedValue([]);
+
+          await processor.process(withMark({ unwrittenChange: { ...queuedData, body: 'queued edit', edited: true } }));
+
+          expect(messages.find).toHaveBeenCalledTimes(1);
+          expect(sentBody().data).toMatchObject({ id: 'M-1', body: 'queued edit', edited: true });
+        });
+
         describe('and the lease it keeps in Redis', () => {
           let lease: jest.Mock;
           beforeEach(() => {
@@ -1569,6 +1615,200 @@ describe('WebhookProcessor', () => {
         expect(failureRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ attempts: 3, payload: rowData }));
       });
 
+      it('withholds the DLQ payload on final failure when a cross-node unwritten job was revoked in Redis while the attempt ran', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        const job = queuedJob(2);
+        Object.assign(job.data, { unwritten: queuedData });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue({
+            ...job,
+            data: { ...job.data, unwrittenChange: null },
+          }),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = undefined;
+
+        await expect(processor.process(job)).rejects.toThrow('HTTP 503');
+
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls[0] as [Record<string, unknown>])[0];
+        expect(inserted).not.toHaveProperty('payload');
+      });
+
+      it('stores the edited copy from Redis on final failure for a cross-node unwritten job', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        const job = queuedJob(2);
+        Object.assign(job.data, { unwritten: queuedData });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue({
+            ...job,
+            data: { ...job.data, unwrittenChange: rowData },
+          }),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = undefined;
+
+        await expect(processor.process(job)).rejects.toThrow('HTTP 503');
+
+        expect(failureRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ attempts: 3, payload: rowData }));
+      });
+
+      it('withholds replay copy when queuing node holds a lease even if unwrittenLost is kept', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        const job = queuedJob(2);
+        Object.assign(job.data, { unwritten: queuedData });
+        const redisClient = {
+          get: jest
+            .fn()
+            .mockResolvedValueOnce(null) // deliver() check before POST
+            .mockResolvedValueOnce('1'), // replayCopy() check after POST fails: queuing node now holds a revoke
+        };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue({
+            ...job,
+            data: { ...job.data, unwrittenLost: 'kept' as const },
+          }),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = undefined;
+
+        await expect(processor.process(job)).rejects.toThrow('HTTP 503');
+
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls[0] as [Record<string, unknown>])[0];
+        expect(inserted).not.toHaveProperty('payload');
+      });
+
+      it('prefers unwrittenChange over stale replayData when unwrittenLost is kept after an edit', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        (outbox as unknown as { unwrittenCopy: jest.Mock }).unwrittenCopy = jest.fn().mockReturnValue(undefined);
+        const job = queuedJob(2);
+        Object.assign(job.data, { unwritten: queuedData });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue({
+            ...job,
+            data: { ...job.data, unwrittenChange: rowData, unwrittenLost: 'kept' as const },
+          }),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = undefined;
+
+        await expect(processor.process(job)).rejects.toThrow('HTTP 503');
+
+        expect(failureRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ attempts: 3, payload: rowData }));
+      });
+
+      it('withholds DLQ payload on final failure when unwrittenLost is kept but the stored message was revoked', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        (outbox as unknown as { unwrittenCopy: jest.Mock }).unwrittenCopy = jest.fn().mockReturnValue(undefined);
+        const job = queuedJob(2);
+        Object.assign(job.data, { unwritten: queuedData });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue({
+            ...job,
+            data: { ...job.data, unwrittenLost: 'kept' as const },
+          }),
+        };
+        const msgRepo = {
+          find: jest
+            .fn()
+            .mockResolvedValueOnce([])
+            .mockResolvedValueOnce([
+              {
+                id: 'row-1',
+                chatId: queuedData.chatId,
+                from: queuedData.chatId,
+                to: 'me',
+                direction: 'incoming',
+                type: 'revoked',
+                body: '',
+                metadata: null,
+                engineRef: null,
+              },
+            ]),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = msgRepo;
+
+        await expect(processor.process(job)).rejects.toThrow('HTTP 503');
+
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls[0] as [Record<string, unknown>])[0];
+        expect(inserted).not.toHaveProperty('payload');
+      });
+
+      it('withholds DLQ payload in stopLostCopy when unwrittenLost is kept and the stored message was revoked', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        (outbox as unknown as { unwrittenCopy: jest.Mock }).unwrittenCopy = jest.fn().mockReturnValue(undefined);
+        const job = queuedJob(0);
+        Object.assign(job.data, { unwritten: queuedData, unwrittenLost: 'kept' as const });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue(job),
+        };
+        const msgRepo = {
+          find: jest.fn().mockResolvedValue([
+            {
+              id: 'row-1',
+              chatId: queuedData.chatId,
+              from: queuedData.chatId,
+              to: 'me',
+              direction: 'incoming',
+              type: 'revoked',
+              body: '',
+              metadata: null,
+              engineRef: null,
+            },
+          ]),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = msgRepo;
+
+        const result = await processor.process(job);
+
+        expect(result.success).toBe(false);
+        expect(mockFetch).not.toHaveBeenCalled();
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls[0] as [Record<string, unknown>])[0];
+        expect(inserted).not.toHaveProperty('payload');
+      });
+
+      it('fails closed and withholds replay copy when Redis getJob throws on an unwritten job', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        const job = queuedJob(2);
+        Object.assign(job.data, { unwritten: queuedData });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockRejectedValue(new Error('redis down')),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = undefined;
+
+        await expect(processor.process(job)).rejects.toThrow('HTTP 503');
+
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls[0] as [Record<string, unknown>])[0];
+        expect(inserted).not.toHaveProperty('payload');
+      });
+
       it('is none once the message was taken back while the POST was out', async () => {
         outbox.currentMessagePayload.mockResolvedValueOnce({ ...queuedData }).mockResolvedValueOnce(null);
 
@@ -1577,14 +1817,15 @@ describe('WebhookProcessor', () => {
         expect((failureRepo.insert.mock.calls as unknown[][])[0][0]).not.toHaveProperty('payload');
       });
 
-      it("is the job's copy when the row cannot be read then", async () => {
+      it('is none when the row cannot be read then', async () => {
         outbox.currentMessagePayload
           .mockResolvedValueOnce({ ...queuedData })
           .mockRejectedValueOnce(new Error('connection terminated'));
 
         await expect(processor.process(queuedJob(2))).rejects.toThrow('HTTP 503');
 
-        expect(failureRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ payload: queuedData }));
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        expect((failureRepo.insert.mock.calls as unknown[][])[0][0]).not.toHaveProperty('payload');
       });
 
       it('is what the row holds for a job that stalled past the limit', async () => {
@@ -1596,6 +1837,324 @@ describe('WebhookProcessor', () => {
         );
 
         expect(failureRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ payload: rowData }));
+      });
+
+      it('is none for a stalled job when the row cannot be read', async () => {
+        outbox.currentMessagePayload.mockRejectedValue(new Error('connection terminated'));
+
+        await processor.onWorkerFailed(
+          Object.assign(queuedJob(1), { deferredFailure: 'job stalled more than allowable limit' }),
+          new Error('job stalled more than allowable limit'),
+        );
+
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        expect((failureRepo.insert.mock.calls as unknown[][])[0][0]).not.toHaveProperty('payload');
+      });
+
+      it('withholds DLQ payload in stopLostCopy when currentMessagePayload fails with a non-transient SyntaxError', async () => {
+        outbox.currentMessagePayload
+          .mockResolvedValueOnce(undefined)
+          .mockRejectedValueOnce(new SyntaxError('Unexpected token'));
+        (outbox as unknown as { unwrittenCopy: jest.Mock }).unwrittenCopy = jest.fn().mockReturnValue(undefined);
+        const job = queuedJob(0);
+        Object.assign(job.data, { unwritten: queuedData, unwrittenLost: 'kept' as const });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue(job),
+        };
+
+        const result = await processor.process(job);
+
+        expect(result.success).toBe(false);
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        expect((failureRepo.insert.mock.calls as unknown[][])[0][0]).not.toHaveProperty('payload');
+      });
+
+      it('withholds DLQ payload on final failure when a change of the message is locally held on this node', async () => {
+        outbox.currentMessagePayload.mockResolvedValue({ ...queuedData });
+        outbox.isMessageHeld
+          .mockReturnValueOnce(false) // deliver() check before POST
+          .mockReturnValueOnce(true); // replayCopy() check after POST fails: local revoke hold active
+
+        await expect(processor.process(queuedJob(2))).rejects.toThrow('HTTP 503');
+
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls[0] as [Record<string, unknown>])[0];
+        expect(inserted).not.toHaveProperty('payload');
+      });
+
+      it('withholds DLQ payload for an unwritten job when a later DB revoke overrides stale unwrittenChange', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        const job = queuedJob(2);
+        Object.assign(job.data, { unwritten: queuedData });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue({
+            ...job,
+            data: { ...job.data, unwrittenChange: rowData },
+          }),
+        };
+        const msgRepo = {
+          find: jest
+            .fn()
+            .mockResolvedValueOnce([]) // deliver() check before POST
+            .mockResolvedValueOnce([
+              {
+                id: 'row-1',
+                chatId: queuedData.chatId,
+                from: queuedData.chatId,
+                to: 'me',
+                direction: 'incoming',
+                type: 'revoked',
+                body: '',
+                metadata: null,
+                engineRef: null,
+              },
+            ]),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = msgRepo;
+
+        await expect(processor.process(job)).rejects.toThrow('HTTP 503');
+
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls[0] as [Record<string, unknown>])[0];
+        expect(inserted).not.toHaveProperty('payload');
+      });
+
+      it('prefers a later DB edit over stale unwrittenChange on final failure for an unwritten job', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        const job = queuedJob(2);
+        Object.assign(job.data, { unwritten: queuedData });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue({
+            ...job,
+            data: { ...job.data, unwrittenChange: { ...queuedData, body: 'older edit' } },
+          }),
+        };
+        const msgRepo = {
+          find: jest
+            .fn()
+            .mockResolvedValueOnce([]) // deliver() check before POST
+            .mockResolvedValueOnce([
+              {
+                id: 'row-1',
+                chatId: queuedData.chatId,
+                from: queuedData.chatId,
+                to: 'me',
+                direction: 'incoming',
+                type: 'text',
+                body: 'newer db edit',
+                metadata: { edited: true },
+                engineRef: null,
+              },
+            ]),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = msgRepo;
+
+        await expect(processor.process(job)).rejects.toThrow('HTTP 503');
+
+        expect(failureRepo.insert).toHaveBeenCalledWith(
+          expect.objectContaining({
+            attempts: 3,
+            payload: expect.objectContaining({ id: 'M-1', body: 'newer db edit' }) as Record<string, unknown>,
+          }),
+        );
+      });
+
+      it('withholds DLQ payload in replayCopy when local copy is lost and fresh Redis unwrittenChange is null', async () => {
+        outbox.currentMessagePayload.mockResolvedValue('lost');
+        (outbox as unknown as { unwrittenCopy: jest.Mock }).unwrittenCopy = jest.fn().mockReturnValue(undefined);
+        const jobRevoked = queuedJob(0);
+        Object.assign(jobRevoked.data, { unwritten: queuedData });
+        (jobRevoked as unknown as { moveToDelayed: jest.Mock }).moveToDelayed = jest.fn().mockResolvedValue(undefined);
+        const msgRepo = { find: jest.fn().mockResolvedValue([]) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve({ get: jest.fn().mockResolvedValue(null) }) }),
+          getJob: jest.fn().mockResolvedValue({
+            ...jobRevoked,
+            data: { ...jobRevoked.data, unwrittenChange: null },
+          }),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = msgRepo;
+
+        await processor.process(jobRevoked);
+
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        expect((failureRepo.insert.mock.calls[0] as [Record<string, unknown>])[0]).not.toHaveProperty('payload');
+      });
+
+      it('stores fresh Redis unwrittenChange edit in replayCopy when local copy is lost', async () => {
+        outbox.currentMessagePayload.mockResolvedValue('lost');
+        (outbox as unknown as { unwrittenCopy: jest.Mock }).unwrittenCopy = jest.fn().mockReturnValue(undefined);
+        const jobEdited = queuedJob(0);
+        Object.assign(jobEdited.data, { unwritten: queuedData });
+        (jobEdited as unknown as { moveToDelayed: jest.Mock }).moveToDelayed = jest.fn().mockResolvedValue(undefined);
+        const msgRepo = { find: jest.fn().mockResolvedValue([]) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve({ get: jest.fn().mockResolvedValue(null) }) }),
+          getJob: jest.fn().mockResolvedValue({
+            ...jobEdited,
+            data: { ...jobEdited.data, unwrittenChange: rowData },
+          }),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = msgRepo;
+
+        await processor.process(jobEdited);
+
+        expect(failureRepo.insert).toHaveBeenCalledWith(expect.objectContaining({ payload: rowData }));
+      });
+
+      it.each([
+        ['webhookQueue.getJob', 'getJob'],
+        ['heldByQueuingNode', 'redis'],
+        ['storedChange', 'db'],
+      ] as const)(
+        'delays without attempt in stopLostCopy on transient %s error instead of recording a payload-less DLQ row',
+        async (_label, failureSource) => {
+          outbox.currentMessagePayload.mockResolvedValue(undefined);
+          (outbox as unknown as { unwrittenCopy: jest.Mock }).unwrittenCopy = jest.fn().mockReturnValue(undefined);
+          const job = queuedJob(0);
+          Object.assign(job.data, { unwritten: queuedData, unwrittenLost: 'kept' as const });
+          const move = jest.fn().mockResolvedValue(undefined);
+          (job as unknown as { moveToDelayed: jest.Mock }).moveToDelayed = move;
+
+          const redisGet =
+            failureSource === 'redis'
+              ? jest.fn().mockResolvedValueOnce(null).mockRejectedValueOnce(new Error('redis blip'))
+              : jest.fn().mockResolvedValue(null);
+          const getJob =
+            failureSource === 'getJob'
+              ? jest.fn().mockRejectedValue(new Error('redis down'))
+              : jest.fn().mockResolvedValue(job);
+          const msgFind =
+            failureSource === 'db'
+              ? jest.fn().mockRejectedValue(new Error('db connection reset'))
+              : jest.fn().mockResolvedValue([]);
+
+          (processor as unknown as { webhookQueue: unknown }).webhookQueue = {
+            toKey: (type: string) => `bull:webhook:${type}`,
+            getBackend: () => ({ client: Promise.resolve({ get: redisGet }) }),
+            getJob,
+          };
+          (processor as unknown as { messages: unknown }).messages = { find: msgFind };
+
+          await expect(processor.process(job, 'tok')).rejects.toBeInstanceOf(DelayedError);
+
+          expect(move).toHaveBeenCalledWith(expect.any(Number), 'tok');
+          expect(failureRepo.insert).not.toHaveBeenCalled();
+          expect(outbox.close).not.toHaveBeenCalled();
+        },
+      );
+
+      it('withholds replay copy when held is lost and fresh Redis job has revoke mark even if DB has an earlier edit', async () => {
+        outbox.currentMessagePayload.mockResolvedValue('lost');
+        (outbox as unknown as { unwrittenCopy: jest.Mock }).unwrittenCopy = jest.fn().mockReturnValue(undefined);
+        const job = queuedJob(0);
+        Object.assign(job.data, { unwritten: queuedData });
+        const freshRevoked = {
+          ...job,
+          data: { ...job.data, unwrittenChange: null },
+        };
+        const msgFind = jest.fn().mockResolvedValue([
+          {
+            waMessageId: 'wa-1',
+            chatId: 'c@c.us',
+            body: 'earlier edit',
+            caption: null,
+            type: 'text',
+            deleted: false,
+            editedAt: new Date(),
+            metadata: {},
+          },
+        ]);
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve({ get: jest.fn().mockResolvedValue(null) }) }),
+          getJob: jest.fn().mockResolvedValue(freshRevoked),
+        };
+        (processor as unknown as { messages: unknown }).messages = { find: msgFind };
+
+        await processor.process(job);
+
+        expect(msgFind).not.toHaveBeenCalled();
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls as Array<[Record<string, unknown>]>)[0][0];
+        expect(inserted).not.toHaveProperty('payload');
+      });
+
+      it('withholds replay copy when held is lost and queuing node holds a lease', async () => {
+        outbox.currentMessagePayload.mockResolvedValue('lost');
+        (outbox as unknown as { unwrittenCopy: jest.Mock }).unwrittenCopy = jest.fn().mockReturnValue(undefined);
+        const job = queuedJob(0);
+        Object.assign(job.data, { unwritten: queuedData });
+        const msgFind = jest.fn().mockResolvedValue([]);
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve({ get: jest.fn().mockResolvedValue('1') }) }),
+          getJob: jest.fn().mockResolvedValue(job),
+        };
+        (processor as unknown as { messages: unknown }).messages = { find: msgFind };
+
+        await processor.process(job);
+
+        expect(msgFind).not.toHaveBeenCalled();
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls as Array<[Record<string, unknown>]>)[0][0];
+        expect(inserted).not.toHaveProperty('payload');
+      });
+
+      it('posts an unwritten API-delete placeholder but keeps no DLQ payload when the stored row is revoked', async () => {
+        outbox.currentMessagePayload.mockResolvedValue(undefined);
+        const placeholder = { ...queuedData, type: 'revoked', body: '' };
+        const job = queuedJob(2);
+        Object.assign(job.data, { unwritten: queuedData, unwrittenChange: placeholder });
+        const redisClient = { get: jest.fn().mockResolvedValue(null) };
+        const queueStub = {
+          toKey: (type: string) => `bull:webhook:${type}`,
+          getBackend: () => ({ client: Promise.resolve(redisClient) }),
+          getJob: jest.fn().mockResolvedValue(job),
+        };
+        const msgRepo = {
+          find: jest.fn().mockResolvedValue([
+            {
+              id: 'row-1',
+              chatId: queuedData.chatId,
+              from: queuedData.chatId,
+              to: 'me',
+              direction: 'incoming',
+              type: 'revoked',
+              body: '',
+              metadata: null,
+              engineRef: null,
+            },
+          ]),
+        };
+        (processor as unknown as { webhookQueue: unknown }).webhookQueue = queueStub;
+        (processor as unknown as { messages: unknown }).messages = msgRepo;
+
+        await expect(processor.process(job)).rejects.toThrow('HTTP 503');
+
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        const posted = JSON.parse((mockFetch.mock.calls[0] as [string, { body: string }])[1].body) as {
+          data: Record<string, unknown>;
+        };
+        expect(posted.data).toMatchObject({ id: 'M-1', type: 'revoked', body: '' });
+        expect(failureRepo.insert).toHaveBeenCalledTimes(1);
+        const inserted = (failureRepo.insert.mock.calls as Array<[Record<string, unknown>]>)[0][0];
+        expect(inserted).not.toHaveProperty('payload');
       });
     });
   });

@@ -9,7 +9,7 @@ services:
   docker-proxy:
     # Pinned by release tag and digest: this container holds the Docker socket, so a re-pushed tag
     # must not change what runs here.
-    image: tecnativa/docker-socket-proxy:3.4@sha256:027f9fa5ee70be5836eeaa10ce889d7a83f34a8db16a7f412818b92997e0beab
+    image: tecnativa/docker-socket-proxy:3.4@sha256:176254e4ac5b6d95baa498748b832b7473708154724c5208fbb788efa38a5c28
     container_name: openwa-docker-proxy
     profiles: ['docker-proxy']
     restart: unless-stopped
@@ -63,12 +63,12 @@ services:
     # Chromium, the usage flush and the database close short. Bounded stages in order: drain 3s
     # (SHUTDOWN_DELAY_MS) + ingress reconciler 5s + engines 10s + kept message changes 1s + auto-start
     # wait 5s + bulk batch drain 5s + maintenance prune/index waits 4s + storage fallback sync drain 1s
-    # + webhook drain 5s (WEBHOOK_SHUTDOWN_DRAIN_MS) + usage flush 5s = 44s. An enabled plugin adds 10s.
-    # QUEUE_ENABLED and REDIS_ENABLED add 22s (worker close 10s, producer queue close 2s for each of two
-    # queues, four Redis quits 2s each): 76s worst case. The process force-exits 82s after the drain and 5s before
-    # this deadline. Raising SHUTDOWN_DELAY_MS or WEBHOOK_SHUTDOWN_DRAIN_MS moves that exit later by the
-    # same amount, so raise this by the same amount too. The session count does not add: engines stop
-    # in parallel.
+    # + webhook drain 5s (WEBHOOK_SHUTDOWN_DRAIN_MS) + usage flush 5s + SQLite reader threads close 1s = 45s.
+    # An enabled plugin adds 10s. QUEUE_ENABLED and REDIS_ENABLED add 22s (worker close 10s, producer queue
+    # close 2s for each of two queues, four Redis quits 2s each): 77s worst case. The process force-exits 82s
+    # after the drain and 5s before this deadline. Raising SHUTDOWN_DELAY_MS or WEBHOOK_SHUTDOWN_DRAIN_MS
+    # moves that exit later by the same amount, so raise this by the same amount too. The session count does
+    # not add: engines stop in parallel.
     stop_grace_period: 90s
     # App network for datastores + the isolated network to reach
     # docker-proxy (DOCKER_HOST). createService() in docker.service.ts attaches
@@ -95,7 +95,7 @@ services:
       - SETUID # gosu: drop to the openwa user
     read_only: true
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,size=512m
     # Per-container PID ceiling (writes the cgroup pids.max). A fork-bomb guard, NOT an allocation —
     # the kernel only rejects new forks once the count is reached, so a higher limit is free for
     # light containers. The old default (512, from the #243 hardening pass) was picked without
@@ -290,7 +290,7 @@ services:
       # Plugins
       - PLUGINS_DIR=${PLUGINS_DIR:-/app/data/plugins}
       - PLUGIN_STATE_DIR=${PLUGIN_STATE_DIR:-}
-      # Plugin install-from-URL redirect policy (ssrf-guard): off unless the exact string 'true'.
+      # https-to-http redirect policy (ssrf-guard) for plugin installs, media URLs and link previews: off unless the exact string 'true'.
       - PLUGIN_DOWNLOAD_ALLOW_INSECURE_REDIRECTS=${PLUGIN_DOWNLOAD_ALLOW_INSECURE_REDIRECTS:-false}
       # Security
       - API_MASTER_KEY=${API_MASTER_KEY:-}
@@ -363,7 +363,14 @@ services:
       - DATABASE_STATEMENT_TIMEOUT_MS=${DATABASE_STATEMENT_TIMEOUT_MS:-}
       - DATABASE_IDLE_TIMEOUT_MS=${DATABASE_IDLE_TIMEOUT_MS:-}
       - DATABASE_CONNECTION_TIMEOUT_MS=${DATABASE_CONNECTION_TIMEOUT_MS:-}
+      - MAIN_DATABASE_TYPE=${MAIN_DATABASE_TYPE:-}
+      - MAIN_DATABASE_HOST=${MAIN_DATABASE_HOST:-}
+      - MAIN_DATABASE_PORT=${MAIN_DATABASE_PORT:-}
+      - MAIN_DATABASE_USERNAME=${MAIN_DATABASE_USERNAME:-}
+      - MAIN_DATABASE_PASSWORD=${MAIN_DATABASE_PASSWORD:-}
       - MAIN_DATABASE_NAME=${MAIN_DATABASE_NAME:-}
+      - MAIN_DATABASE_SCHEMA=${MAIN_DATABASE_SCHEMA:-}
+      - MAIN_SQLITE_PATH=${MAIN_SQLITE_PATH:-}
       - SQLITE_JOURNAL_MODE=${SQLITE_JOURNAL_MODE:-}
       - REDIS_USERNAME=${REDIS_USERNAME:-}
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
@@ -409,6 +416,7 @@ services:
       - PLUGIN_CATALOG_URL=${PLUGIN_CATALOG_URL:-}
       - PLUGIN_CAP_TIMEOUT_MS=${PLUGIN_CAP_TIMEOUT_MS:-}
       - PLUGIN_STORAGE_MAX_BYTES=${PLUGIN_STORAGE_MAX_BYTES:-}
+      - PLUGIN_REGISTRY_RESYNC_INTERVAL_MS=${PLUGIN_REGISTRY_RESYNC_INTERVAL_MS:-}
       # The dashboard's update notice asks GitHub for the latest release; false turns that request off.
       - UPDATE_CHECK_ENABLED=${UPDATE_CHECK_ENABLED:-}
       # Misc application tuning.
@@ -442,7 +450,7 @@ services:
         condition: service_healthy
         required: false
     healthcheck:
-      test: ['CMD', 'curl', '-f', 'http://localhost:2785/api/health/ready']
+      test: ['CMD', 'curl', '-f', 'http://127.0.0.1:2785/api/health/ready']
       interval: 30s
       timeout: 10s
       retries: 3
@@ -457,7 +465,7 @@ services:
 
   # ===== OPTIONAL: Built-in PostgreSQL =====
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6
     container_name: openwa-postgres
     profiles: ['postgres', 'full']
     restart: unless-stopped
@@ -476,16 +484,25 @@ services:
     mem_limit: 1g
     pids_limit: 256
     environment:
-      POSTGRES_USER: ${DATABASE_USERNAME:-openwa}
+      # Falls back to MAIN_DATABASE_USERNAME for split-DB setups where only the main DB uses Postgres.
+      POSTGRES_USER: ${DATABASE_USERNAME:-${MAIN_DATABASE_USERNAME:-openwa}}
       # No committed default secret. Empty unless the operator sets it; the postgres
       # image refuses to initialize with an empty password (clear fail-fast), and the app's
       # production boot guard rejects empty/placeholder secrets before startup.
-      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-}
+      # Falls back to MAIN_DATABASE_PASSWORD for split-DB setups where only the main DB uses Postgres.
+      POSTGRES_PASSWORD: ${DATABASE_PASSWORD:-${MAIN_DATABASE_PASSWORD:-}}
       POSTGRES_DB: ${DATABASE_NAME:-openwa}
       # PostgreSQL schema for OpenWA's tables + migration ledger. Default 'public'. The init
       # script below creates the schema (if non-public) and sets the database default search_path,
       # so the built-in container works zero-config with a custom schema. Ignored when 'public'.
       POSTGRES_SCHEMA: ${POSTGRES_SCHEMA:-public}
+      # Passed to scripts/postgres-init-schema.sh so split-DB setups (MAIN_DATABASE_TYPE=postgres
+      # with a separate MAIN_DATABASE_NAME or MAIN_DATABASE_SCHEMA, or DATABASE_TYPE=sqlite with
+      # MAIN_DATABASE_TYPE=postgres) initialize the main database and schema automatically.
+      DATABASE_TYPE: ${DATABASE_TYPE:-}
+      MAIN_DATABASE_TYPE: ${MAIN_DATABASE_TYPE:-}
+      MAIN_DATABASE_NAME: ${MAIN_DATABASE_NAME:-}
+      MAIN_DATABASE_SCHEMA: ${MAIN_DATABASE_SCHEMA:-}
     volumes:
       - postgres-data:/var/lib/postgresql/data
       # Runs only on first init (postgres image docker-entrypoint-initdb.d semantics): creates the
@@ -493,7 +510,7 @@ services:
       # on an already-initialized volume (see the note in scripts/postgres-init-schema.sh).
       - ./scripts/postgres-init-schema.sh:/docker-entrypoint-initdb.d/01-create-schema.sh:ro
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U ${DATABASE_USERNAME:-openwa}']
+      test: ['CMD-SHELL', 'pg_isready -U ${DATABASE_USERNAME:-${MAIN_DATABASE_USERNAME:-openwa}}']
       interval: 5s
       timeout: 3s
       retries: 5
@@ -503,7 +520,7 @@ services:
 
   # ===== OPTIONAL: Built-in Redis =====
   redis:
-    image: redis:7-alpine
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: openwa-redis
     profiles: ['redis', 'full']
     restart: unless-stopped
@@ -579,7 +596,7 @@ services:
       - '127.0.0.1:9000:9000'
       - '127.0.0.1:9001:9001'
     healthcheck:
-      test: ['CMD', 'curl', '-f', 'http://localhost:9000/minio/health/live']
+      test: ['CMD', 'curl', '-f', 'http://127.0.0.1:9000/minio/health/live']
       interval: 10s
       timeout: 5s
       retries: 3

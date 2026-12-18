@@ -1,16 +1,20 @@
 /**
  * Post-install hook (npm `postinstall`).
  *
- * Sixteen conditional steps, each skipped when its target is absent so the hook is a no-op where the
+ * Fifteen conditional steps, each skipped when its target is absent so the hook is a no-op where the
  * piece is missing (the Docker builder stage copies package*.json long before any source):
  *
- *   1. `npm ci` inside dashboard/ when dashboard/ exists: the dashboard carries its own lockfile and
- *      the root install would otherwise leave it without dependencies. We run `npm ci` directly in
- *      dashboard/ with any `npm_config_allow_scripts` environment variable stripped so that npm 11
- *      does not reject `allow-scripts=true` from user `.npmrc` with EALLOWSCRIPTS. A failure here
- *      MUST abort the install: the old inline hook swallowed spawnSync's exit status, so a red
- *      dashboard install still reported `npm install` success and the breakage surfaced only at
- *      build/run time.
+ *   1. `npm ci` inside dashboard/ when dashboard/ exists (unless `OPENWA_SKIP_DASHBOARD_POSTINSTALL`
+ *      is `1` or `true` for backend-only CI jobs): the dashboard carries its own lockfile and
+ *      the root install would otherwise leave it without dependencies. We invoke `npm ci` directly
+ *      via `process.execPath` and `npm_execpath` when `npm_execpath` points to `npm-cli.*`
+ *      (avoiding `shell: true`, falling back to `npm` / `npm.cmd` when `npm_execpath` is absent
+ *      or points to another package manager such as pnpm, yarn, or bun) with any
+ *      `npm_config_allow_scripts`
+ *      environment variable stripped so that npm 11 does not reject `allow-scripts=true` from user
+ *      `.npmrc` with EALLOWSCRIPTS. A failure here MUST abort the install: the old inline hook
+ *      swallowed spawnSync's exit status, so a red dashboard install still reported `npm install`
+ *      success and the breakage surfaced only at build/run time.
  *   2. `node scripts/patch-wwebjs-newsletter-preview.js --best-effort` when present. The production
  *      Docker stage runs it again without best-effort, making dependency drift a build failure.
  *   3. `node scripts/patch-wwebjs-status.js --best-effort` when present: the status posting
@@ -23,26 +27,24 @@
  *      model's private id from the outgoing message so media sends work again, gated the same way.
  *   7. `node scripts/patch-wwebjs-send-error.js --best-effort` when present, making a failed send
  *      report what the page threw instead of `t: t`, gated the same way.
- *   8. `node scripts/patch-baileys-appstate.js --best-effort` when present, the app-state resync
- *      bound, gated the same way.
- *   9. `node scripts/patch-baileys-newsletter-create.js --best-effort` when present, the
- *      newsletter-create parse fix. Steps 8-14 are the Baileys patches. Every patcher runs whenever
+ *   8. `node scripts/patch-baileys-newsletter-create.js --best-effort` when present, the
+ *      newsletter-create parse fix. Steps 8-12 are the Baileys patches. Every patcher runs whenever
  *      its script is present, whatever ENGINE_TYPE is set to.
- *  10. `node scripts/patch-baileys-pairing.js --best-effort` when present, preserving pre-login
- *      notification ACKs and refreshing pairing credentials. A partial patch remains fatal.
- *  11. `node scripts/patch-baileys-media-stream.js --best-effort` when present, so an abandoned
- *      inbound media download cannot crash the process.
- *  12. `node scripts/patch-baileys-media-signal.js --best-effort` when present, forwarding
- *      `options.signal` into `getHttpStream`'s `fetch()` call so aborted downloads cancel promptly.
- *  13. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
+ *   9. `node scripts/patch-baileys-pairing.js --best-effort` when present, stopping the QR timer
+ *      once `creds.me` is set, clearing prior timers, and guarding closed-socket refresh.
+ *  10. `node scripts/patch-baileys-status-ack.js --best-effort` when present, decoding and
  *      acknowledging the top-level `<status>` stanza, so its status is delivered and the server stops
  *      ending the stream over it.
- *  14. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
+ *  11. `node scripts/patch-baileys-event-buffer.js --best-effort` when present, so the library's
  *      event buffer keeps every group update, history sync lid to phone pair and RSVP it holds.
- *  15. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
+ *  12. `node scripts/patch-baileys-sync-actions.js --best-effort` when present, so every chat action of the
+ *      app-state sync, a deletion included, reaches the adapter with its date.
+ *  13. `node scripts/patch-wwebjs-puppeteer.js` when present. Browser teardown must use the
  *      connected getter required by Puppeteer 25; an unknown source shape aborts the install.
- *  16. `node scripts/patch-wwebjs-login-route.js --best-effort` when present, so a session not linked
+ *  14. `node scripts/patch-wwebjs-login-route.js --best-effort` when present, so a session not linked
  *      yet still gets a QR or pairing code on WhatsApp Web's /login/ page, gated the same way.
+ *  15. `node scripts/patch-wwebjs-chat-removed.js --best-effort` when present, so a deleted chat is
+ *      reported without whatsapp-web.js creating it again, gated the same way.
  *
  * Structured with pure planning + injectable spawn, so the spec (scripts/postinstall.spec.js,
  * node:test) exercises every branch without a real npm run.
@@ -75,16 +77,45 @@ function sanitizeEnv(env = process.env) {
   return clean;
 }
 
+function shouldSkipDashboardInstall(env) {
+  const raw = env.OPENWA_SKIP_DASHBOARD_POSTINSTALL;
+  if (typeof raw !== 'string') return false;
+  const normalized = raw.trim().toLowerCase();
+  return normalized === '1' || normalized === 'true';
+}
+
+function dashboardInstallStep(root, cleanEnv, platform = process.platform) {
+  const cwd = path.join(root, 'dashboard');
+  if (cleanEnv.npm_execpath && /(?:^|[\\/])npm-cli\.[cm]?js$/i.test(cleanEnv.npm_execpath)) {
+    return {
+      name: 'dashboard dependencies (npm ci)',
+      command: process.execPath,
+      args: [cleanEnv.npm_execpath, 'ci'],
+      options: { stdio: 'inherit', cwd, env: cleanEnv },
+    };
+  }
+  if (platform === 'win32') {
+    return {
+      name: 'dashboard dependencies (npm ci)',
+      command: 'npm.cmd',
+      args: ['ci'],
+      options: { stdio: 'inherit', shell: true, cwd, env: cleanEnv },
+    };
+  }
+  return {
+    name: 'dashboard dependencies (npm ci)',
+    command: 'npm',
+    args: ['ci'],
+    options: { stdio: 'inherit', cwd, env: cleanEnv },
+  };
+}
+
 /** The steps to run for a given repo root, in order. */
-function planSteps(root, env = process.env) {
+function planSteps(root, env = process.env, platform = process.platform) {
   const cleanEnv = sanitizeEnv(env);
   const steps = [];
-  if (fs.existsSync(path.join(root, 'dashboard'))) {
-    steps.push({
-      name: 'dashboard dependencies (npm ci)',
-      command: 'npm ci',
-      options: { stdio: 'inherit', shell: true, cwd: path.join(root, 'dashboard'), env: cleanEnv },
-    });
+  if (fs.existsSync(path.join(root, 'dashboard')) && !shouldSkipDashboardInstall(cleanEnv)) {
+    steps.push(dashboardInstallStep(root, cleanEnv, platform));
   }
   const previewPatcher = path.join(root, 'scripts', 'patch-wwebjs-newsletter-preview.js');
   if (fs.existsSync(previewPatcher)) {
@@ -140,15 +171,6 @@ function planSteps(root, env = process.env) {
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
-  const baileysAppStatePatcher = path.join(root, 'scripts', 'patch-baileys-appstate.js');
-  if (fs.existsSync(baileysAppStatePatcher)) {
-    steps.push({
-      name: 'Baileys app-state resync bound (scripts/patch-baileys-appstate.js --best-effort)',
-      command: process.execPath,
-      args: [baileysAppStatePatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
   const baileysNewsletterPatcher = path.join(root, 'scripts', 'patch-baileys-newsletter-create.js');
   if (fs.existsSync(baileysNewsletterPatcher)) {
     steps.push({
@@ -164,24 +186,6 @@ function planSteps(root, env = process.env) {
       name: 'Baileys pairing refresh (scripts/patch-baileys-pairing.js --best-effort)',
       command: process.execPath,
       args: [baileysPairingPatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
-  const baileysMediaStreamPatcher = path.join(root, 'scripts', 'patch-baileys-media-stream.js');
-  if (fs.existsSync(baileysMediaStreamPatcher)) {
-    steps.push({
-      name: 'Baileys media download stream fix (scripts/patch-baileys-media-stream.js --best-effort)',
-      command: process.execPath,
-      args: [baileysMediaStreamPatcher, '--best-effort'],
-      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
-    });
-  }
-  const baileysMediaSignalPatcher = path.join(root, 'scripts', 'patch-baileys-media-signal.js');
-  if (fs.existsSync(baileysMediaSignalPatcher)) {
-    steps.push({
-      name: 'Baileys media download AbortSignal forwarding (scripts/patch-baileys-media-signal.js --best-effort)',
-      command: process.execPath,
-      args: [baileysMediaSignalPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
@@ -203,6 +207,15 @@ function planSteps(root, env = process.env) {
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }
+  const baileysSyncActionsPatcher = path.join(root, 'scripts', 'patch-baileys-sync-actions.js');
+  if (fs.existsSync(baileysSyncActionsPatcher)) {
+    steps.push({
+      name: 'Baileys app-state sync actions (scripts/patch-baileys-sync-actions.js --best-effort)',
+      command: process.execPath,
+      args: [baileysSyncActionsPatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
   const puppeteerPatcher = path.join(root, 'scripts', 'patch-wwebjs-puppeteer.js');
   if (fs.existsSync(puppeteerPatcher)) {
     steps.push({
@@ -218,6 +231,15 @@ function planSteps(root, env = process.env) {
       name: 'whatsapp-web.js /login/ route handling (scripts/patch-wwebjs-login-route.js --best-effort)',
       command: process.execPath,
       args: [loginRoutePatcher, '--best-effort'],
+      options: { stdio: 'inherit', cwd: root, env: cleanEnv },
+    });
+  }
+  const chatRemovedPatcher = path.join(root, 'scripts', 'patch-wwebjs-chat-removed.js');
+  if (fs.existsSync(chatRemovedPatcher)) {
+    steps.push({
+      name: 'whatsapp-web.js removed chat report (scripts/patch-wwebjs-chat-removed.js --best-effort)',
+      command: process.execPath,
+      args: [chatRemovedPatcher, '--best-effort'],
       options: { stdio: 'inherit', cwd: root, env: cleanEnv },
     });
   }

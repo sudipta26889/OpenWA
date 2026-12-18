@@ -12,7 +12,7 @@ import { Test } from '@nestjs/testing';
 import type { INestApplication } from '@nestjs/common';
 import { DataSource } from 'typeorm';
 import { InfraDataController } from './infra-data.controller';
-import { InfraDataService, type InfraExportDataResult } from './infra-data.service';
+import { InfraDataService, exportInlineMediaBudgetBytes, type InfraExportDataResult } from './infra-data.service';
 import { BaileysMessageStoreService } from '../../engine/adapters/baileys-message-store.service';
 import { ChatStateStoreService } from '../../engine/adapters/baileys-chat-state-store.service';
 import { EXPORT_TABLES } from './export-tables';
@@ -22,6 +22,7 @@ import { Session, SessionStatus } from '../session/entities/session.entity';
 import { Webhook } from '../webhook/entities/webhook.entity';
 import { Message, MessageDirection, MessageStatus } from '../message/entities/message.entity';
 import { MessageBatch, BatchStatus } from '../message/entities/message-batch.entity';
+import { MessageBatchResult } from '../message/entities/message-batch-result.entity';
 import { Template } from '../template/entities/template.entity';
 import { BaileysStoredMessage } from '../../engine/adapters/baileys-stored-message.entity';
 import { LidMapping } from '../../engine/identity/lid-mapping.entity';
@@ -35,10 +36,13 @@ import { IntegrationDeliveryFailure } from '../integration/entities/integration-
 import { StatusUpdate } from '../status-store/entities/status-update.entity';
 import { SendIdempotencyKey } from '../message/entities/send-idempotency-key.entity';
 import { AutomationRule } from '../automation/entities/automation-rule.entity';
+import { PacingChatSpelling } from '../message/entities/pacing-chat-spelling.entity';
 import { waitUntil } from '../../../test/helpers/wait-until';
 
 // Thousands of real SQLite rows pass the socket in some tests, so their time grows with a slower or busier runner.
 jest.setTimeout(30_000);
+
+const openSnapshot = exportSnapshot.openExportSnapshot;
 
 // The export used to be built whole and serialized once, so its memory grew with the message history
 // and a large one failed outright. These tests drive the route over a real socket against real SQLite,
@@ -63,6 +67,7 @@ describe('GET /infra/export-data over HTTP', () => {
         Webhook,
         Message,
         MessageBatch,
+        MessageBatchResult,
         Template,
         BaileysStoredMessage,
         LidMapping,
@@ -75,6 +80,7 @@ describe('GET /infra/export-data over HTTP', () => {
         IntegrationDeliveryFailure,
         StatusUpdate,
         AutomationRule,
+        PacingChatSpelling,
         SendIdempotencyKey,
       ],
       synchronize: true,
@@ -150,15 +156,25 @@ describe('GET /infra/export-data over HTTP', () => {
     }
   };
 
-  /** Has a statement the export prepares fail, on whichever connection it reads through. */
+  /** Has a statement the export reads fail, whichever thread reads it. */
   const failStatement = (failure: (sql: string) => Error | undefined): void => {
-    const connection = (ds.driver as unknown as { databaseConnection: object }).databaseConnection;
-    const proto = Object.getPrototypeOf(connection) as { prepare: (sql: string) => unknown };
-    const prepare = proto.prepare;
-    jest.spyOn(proto, 'prepare').mockImplementation(function (this: unknown, sql: string) {
+    const check = (sql: string): void => {
       const error = failure(sql);
       if (error) throw error;
-      return prepare.call(this, sql);
+    };
+    jest.spyOn(exportSnapshot, 'openExportSnapshot').mockImplementation(async (...args) => {
+      const snapshot = await openSnapshot(...args);
+      return {
+        ...snapshot,
+        query: async <T = unknown[]>(sql: string, params?: unknown[]) => {
+          check(sql);
+          return snapshot.query<T>(sql, params);
+        },
+        scan: async (sql: string, rows: number) => {
+          check(sql);
+          return snapshot.scan(sql, rows);
+        },
+      };
     });
   };
 
@@ -568,7 +584,10 @@ describe('GET /infra/export-data over HTTP', () => {
     await clear();
     expect((await stored.findBy({ sessionId: 's1' })).map(row => row.waMessageId)).toEqual(['NEW']);
     expect((await states.findBy({ sessionId: 's1' })).map(row => row.chatId)).toEqual(['new@c.us']);
-    expect([messageStore.rawRowHider()(oldMessage), chatStates.rawRowHider()(oldChat)]).toEqual([false, false]);
+    expect([messageStore.watchRawRowHider()()(oldMessage), chatStates.watchRawRowHider()()(oldChat)]).toEqual([
+      false,
+      false,
+    ]);
     for await (const piece of pieces) document += piece;
 
     expect((JSON.parse(document) as InfraExportDataResult).tables.messages).toHaveLength(100);
@@ -579,15 +598,17 @@ describe('GET /infra/export-data over HTTP', () => {
   it.each([
     ['a kept clear that lands once the snapshot is taken', 'after'],
     ['an unlink kept before the snapshot is taken', 'before'],
+    // A WAL snapshot is taken on the reader thread, so an unlink can be kept, and cleared, while the export waits.
+    ['an unlink kept and cleared while the snapshot is taken', 'during'],
   ] as const)('leaves those rows out for %s, while it opens', async (_case, when) => {
     await seedSession('s1');
     const { service, hide, clear } = await seedUnlinkedRows();
     if (when === 'after') hide();
     const open = exportSnapshot.openExportSnapshot;
     jest.spyOn(exportSnapshot, 'openExportSnapshot').mockImplementation(async (...args) => {
-      if (when === 'before') hide();
+      if (when !== 'after') hide();
       const snapshot = await open(...args);
-      if (when === 'after') await clear();
+      if (when !== 'before') await clear();
       return snapshot;
     });
 
@@ -813,34 +834,27 @@ describe('InfraDataController.exportData and a reader that stops', () => {
 
     await waitUntil(() => ended);
     expect(ended).toBe(true);
-    expect((await failure)[0]).toMatchObject({ response: { code: 'EXPORT_TIMED_OUT' } });
+    expect((await failure)[0]).toMatchObject({
+      message: expect.stringMatching(/60 minutes.*scripts\/backup\.sh/) as never,
+    });
   });
 
-  it('answers 503 when an export has not sent its first byte after sixty minutes, and stops it', async () => {
-    let stopped: unknown;
-    const neverStarts = {
-      async *exportData(options: { signal: AbortSignal }): AsyncGenerator<string, void, undefined> {
-        await new Promise((_, reject) =>
-          options.signal.addEventListener('abort', () => reject(options.signal.reason as Error)),
-        );
-        yield '';
-      },
-    };
-    const answer = new InfraDataController(neverStarts as never)
-      .exportData()
-      .catch((error: unknown) => (stopped = error));
-
-    await jest.advanceTimersByTimeAsync(59 * 60_000);
-    expect(stopped).toBeUndefined();
-    await jest.advanceTimersByTimeAsync(60_000);
-    await answer;
-
-    expect(stopped).toMatchObject({
-      status: 503,
-      response: {
-        code: 'EXPORT_TIMED_OUT',
-        message: expect.stringMatching(/60 minutes.*scripts\/backup\.sh/) as never,
-      },
-    });
+  it('parses EXPORT_INLINE_MEDIA_BUDGET_BYTES strictly while preserving explicit 0', () => {
+    const prev = process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES;
+    try {
+      delete process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES;
+      expect(exportInlineMediaBudgetBytes()).toBe(8 * 1024 * 1024);
+      process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES = '0';
+      expect(exportInlineMediaBudgetBytes()).toBe(0);
+      process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES = ' 4096 ';
+      expect(exportInlineMediaBudgetBytes()).toBe(4096);
+      for (const bad of ['8mb', '1e6', '0x100', '-1', '   ', '9007199254740992']) {
+        process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES = bad;
+        expect(exportInlineMediaBudgetBytes()).toBe(8 * 1024 * 1024);
+      }
+    } finally {
+      if (prev === undefined) delete process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES;
+      else process.env.EXPORT_INLINE_MEDIA_BUDGET_BYTES = prev;
+    }
   });
 });

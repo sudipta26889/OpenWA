@@ -1149,32 +1149,25 @@ test('privacy ids the page already holds answers for are kept for a day and neit
 });
 
 for (const reactStrictMode of [false, true]) {
-  test(`a group is created with the picked contacts on Baileys, and whatsapp-web.js is not offered one${reactStrictMode ? ' (StrictMode)' : ''}`, async () => {
-    const { screen, fireEvent, waitFor, within } = rtl;
-    const { container } = renderPage({ reactStrictMode });
-    await screen.findByText('Alice');
-    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
-    fireEvent.click(screen.getByRole('button', { name: 'New group' }));
-    fireEvent.change(screen.getByLabelText('Group name'), { target: { value: 'Team' } });
-    fireEvent.click(await screen.findByRole('button', { name: /Bob/ }));
-    fireEvent.click(screen.getByRole('button', { name: 'Create group' }));
+  // Both engines create groups (whatsapp-web.js since #2186), so both offer one.
+  for (const engine of ['baileys', 'whatsapp-web.js']) {
+    test(`a group is created with the picked contacts on ${engine}${reactStrictMode ? ' (StrictMode)' : ''}`, async () => {
+      const { screen, fireEvent, waitFor, within } = rtl;
+      window.sessionStorage.setItem('openwa_engine_type', engine);
+      const { container } = renderPage({ reactStrictMode });
+      await screen.findByText('Alice');
+      fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
+      fireEvent.click(screen.getByRole('button', { name: 'New group' }));
+      fireEvent.change(screen.getByLabelText('Group name'), { target: { value: 'Team' } });
+      fireEvent.click(await screen.findByRole('button', { name: /Bob/ }));
+      fireEvent.click(screen.getByRole('button', { name: 'Create group' }));
 
-    await waitFor(() => assert.ok(container.querySelector('.room-header'), 'the new group did not open'));
-    const create = fetchCalls.find(c => c.method === 'POST' && c.path === `/api/sessions/${SESSION.id}/groups`);
-    assert.deepEqual(create?.body, { name: 'Team', participants: [CONTACT.id] });
-    await within(container.querySelector('.room-header') as HTMLElement).findByText('Team');
-    rtl.cleanup();
-
-    window.sessionStorage.setItem('openwa_engine_type', 'whatsapp-web.js');
-    renderPage({ reactStrictMode });
-    await screen.findByText('Alice');
-    fireEvent.click(screen.getByRole('button', { name: 'New chat' }));
-    await screen.findByText('Bob');
-    assert.ok(
-      !screen.queryByRole('button', { name: 'New group' }),
-      'whatsapp-web.js, which answers 501, offered a group',
-    );
-  });
+      await waitFor(() => assert.ok(container.querySelector('.room-header'), 'the new group did not open'));
+      const create = fetchCalls.find(c => c.method === 'POST' && c.path === `/api/sessions/${SESSION.id}/groups`);
+      assert.deepEqual(create?.body, { name: 'Team', participants: [CONTACT.id] });
+      await within(container.querySelector('.room-header') as HTMLElement).findByText('Team');
+    });
+  }
 }
 
 test('the session switcher lists every session with its state, and only a connected one can be picked', async () => {
@@ -2336,18 +2329,29 @@ test("a pin that answers after a switch does not pin the other session's chat wi
   assert.ok(!screen.queryByRole('img', { name: 'Pinned' }), "B's row was pinned by A's late answer");
 });
 
-test("a dismissed block's late answer leaves the next confirmation open and enabled", async () => {
-  const { screen, fireEvent, waitFor, within } = rtl;
+test('a busy confirmation dialog stays locked against Escape and double-click, and a late answer after session switch leaves the next confirmation enabled', async () => {
+  const { screen, fireEvent, waitFor, within, act } = rtl;
   listGroup = true;
+  listSecond = true;
   const release = hold('block');
-  renderPage();
+  const { container } = renderPage();
   await screen.findByText('Team');
   pickRowAction('Alice', 'Block contact');
-  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Block contact' }));
-  await waitFor(() => assert.ok(fetchCalls.some(c => c.method === 'POST' && c.path.endsWith('/block'))));
-  fireEvent.keyDown(document, { key: 'Escape' });
-  await waitFor(() => assert.ok(!screen.queryByRole('dialog')));
+  const blockDialog = await screen.findByRole('dialog');
+  const blockBtn = within(blockDialog).getByRole('button', { name: 'Block contact' });
+  act(() => {
+    fireEvent.click(blockBtn);
+    fireEvent.click(blockBtn);
+    fireEvent.keyDown(document, { key: 'Escape' });
+  });
+  await waitFor(() => assert.equal(fetchCalls.filter(c => c.method === 'POST' && c.path.endsWith('/block')).length, 1));
+  assert.equal(screen.queryByRole('dialog') === blockDialog, true, 'busy block dialog must stay open on Escape');
+  assert.equal(within(blockDialog).queryByRole('button', { name: 'Close' }) === null, true);
+  assert.equal(within(blockDialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' }).disabled, true);
 
+  switchSession(container, SECOND_SESSION.name);
+  await waitFor(() => assert.equal(selectedSessionName(container), SECOND_SESSION.name));
+  await screen.findByText('Team');
   pickRowAction('Team', 'Leave group');
   const dialog = await screen.findByRole('dialog');
   assert.equal(confirmButton(dialog).disabled, false, "the block's busy state showed on the next dialog");
@@ -2357,18 +2361,31 @@ test("a dismissed block's late answer leaves the next confirmation open and enab
   assert.ok(!fetchCalls.some(c => c.path.endsWith('/leave')), 'the Leave dialog sent a request nobody asked for');
 });
 
-test("a dismissed mute's late answer leaves the next mute dialog open and enabled", async () => {
-  const { screen, fireEvent, waitFor, within } = rtl;
+test('a busy mute dialog stays locked against Escape and double-click, and a late answer after session switch leaves the next mute dialog enabled', async () => {
+  const { screen, fireEvent, waitFor, within, act } = rtl;
   listGroup = true;
+  listSecond = true;
   const release = hold('mute');
-  renderPage();
+  const { container } = renderPage();
   await screen.findByText('Team');
   pickRowAction('Alice', 'Mute notifications');
-  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Mute notifications' }));
-  await waitFor(() => assert.ok(fetchCalls.some(c => c.method === 'POST' && c.path.endsWith('/chats/mute'))));
-  fireEvent.keyDown(document, { key: 'Escape' });
-  await waitFor(() => assert.ok(!screen.queryByRole('dialog')));
+  const muteDialog = await screen.findByRole('dialog');
+  const muteBtn = within(muteDialog).getByRole('button', { name: 'Mute notifications' });
+  act(() => {
+    fireEvent.click(muteBtn);
+    fireEvent.click(muteBtn);
+    fireEvent.keyDown(document, { key: 'Escape' });
+  });
+  await waitFor(() =>
+    assert.equal(fetchCalls.filter(c => c.method === 'POST' && c.path.endsWith('/chats/mute')).length, 1),
+  );
+  assert.equal(screen.queryByRole('dialog') === muteDialog, true, 'busy mute dialog must stay open on Escape');
+  assert.equal(within(muteDialog).queryByRole('button', { name: 'Close' }) === null, true);
+  assert.equal(within(muteDialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' }).disabled, true);
 
+  switchSession(container, SECOND_SESSION.name);
+  await waitFor(() => assert.equal(selectedSessionName(container), SECOND_SESSION.name));
+  await screen.findByText('Team');
   pickRowAction('Team', 'Mute notifications');
   const dialog = await screen.findByRole('dialog');
   assert.equal(confirmButton(dialog).disabled, false, "the first mute's busy state showed on the next dialog");
@@ -2377,18 +2394,31 @@ test("a dismissed mute's late answer leaves the next mute dialog open and enable
   assert.ok(screen.queryByRole('dialog'), "the first mute's answer closed the next dialog");
 });
 
-test("a dismissed contact save's late answer leaves the next save dialog open and enabled", async () => {
-  const { screen, fireEvent, waitFor, within } = rtl;
+test('a busy contact save dialog stays locked against Escape and double-click, and a late answer after session switch leaves the next save dialog enabled', async () => {
+  const { screen, fireEvent, waitFor, within, act } = rtl;
   listExtra = true;
+  listSecond = true;
   const release = hold('saveContact');
-  renderPage();
+  const { container } = renderPage();
   await screen.findByText('Bobby');
   await pickRowActionOnceLoaded('Alice', 'Rename contact');
-  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Save' }));
-  await waitFor(() => assert.ok(fetchCalls.some(c => c.method === 'PUT' && c.path.includes('/contacts/'))));
-  fireEvent.keyDown(document, { key: 'Escape' });
-  await waitFor(() => assert.ok(!screen.queryByRole('dialog')));
+  const saveDialog = await screen.findByRole('dialog');
+  const saveBtn = within(saveDialog).getByRole('button', { name: 'Save' });
+  act(() => {
+    fireEvent.click(saveBtn);
+    fireEvent.click(saveBtn);
+    fireEvent.keyDown(document, { key: 'Escape' });
+  });
+  await waitFor(() =>
+    assert.equal(fetchCalls.filter(c => c.method === 'PUT' && c.path.includes('/contacts/')).length, 1),
+  );
+  assert.equal(screen.queryByRole('dialog') === saveDialog, true, 'busy save contact dialog must stay open on Escape');
+  assert.equal(within(saveDialog).queryByRole('button', { name: 'Close' }) === null, true);
+  assert.equal(within(saveDialog).getByRole<HTMLButtonElement>('button', { name: 'Cancel' }).disabled, true);
 
+  switchSession(container, SECOND_SESSION.name);
+  await waitFor(() => assert.equal(selectedSessionName(container), SECOND_SESSION.name));
+  await screen.findByText('Bobby');
   pickRowAction('Bobby', 'Save contact');
   const dialog = await screen.findByRole('dialog');
   fireEvent.change(within(dialog).getByLabelText('First name'), { target: { value: 'Robert' } });
@@ -2398,19 +2428,22 @@ test("a dismissed contact save's late answer leaves the next save dialog open an
   assert.ok(screen.queryByRole('dialog'), "the first save's answer closed the next dialog");
 });
 
-test("a dismissed block's late answer leaves the Leave dialog that is out busy, so it is not sent twice", async () => {
+test("an earlier session block's late answer leaves the Leave dialog that is out busy, so it is not sent twice", async () => {
   const { screen, fireEvent, waitFor, within } = rtl;
   listGroup = true;
+  listSecond = true;
   const releaseBlock = hold('block');
-  renderPage();
+  const { container } = renderPage();
   await screen.findByText('Team');
   pickRowAction('Alice', 'Block contact');
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Block contact' }));
   await waitFor(() => assert.ok(fetchCalls.some(c => c.path.endsWith('/block'))));
-  fireEvent.keyDown(document, { key: 'Escape' });
+  switchSession(container, SECOND_SESSION.name);
+  await waitFor(() => assert.equal(selectedSessionName(container), SECOND_SESSION.name));
   await waitFor(() => assert.ok(!screen.queryByRole('dialog')));
 
   const releaseLeave = hold('leave');
+  await screen.findByText('Team');
   pickRowAction('Team', 'Leave group');
   const dialog = await screen.findByRole('dialog');
   fireEvent.click(within(dialog).getByRole('button', { name: 'Leave group' }));
@@ -2428,21 +2461,24 @@ test("a dismissed block's late answer leaves the Leave dialog that is out busy, 
   await settle();
 });
 
-test("a dismissed mute's late answer leaves the mute dialog that is out busy", async () => {
+test("an earlier session mute's late answer leaves the mute dialog that is out busy", async () => {
   const { screen, fireEvent, waitFor, within } = rtl;
   listGroup = true;
+  listSecond = true;
   const releaseFirst = hold('mute');
-  renderPage();
+  const { container } = renderPage();
   await screen.findByText('Team');
   pickRowAction('Alice', 'Mute notifications');
   fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Mute notifications' }));
   await waitFor(() => assert.equal(fetchCalls.filter(c => c.path.endsWith('/chats/mute')).length, 1));
-  fireEvent.keyDown(document, { key: 'Escape' });
+  switchSession(container, SECOND_SESSION.name);
+  await waitFor(() => assert.equal(selectedSessionName(container), SECOND_SESSION.name));
   await waitFor(() => assert.ok(!screen.queryByRole('dialog')));
 
   // The second mute gets a gate of its own, so the first can answer while the second is still out.
   gates.delete('mute');
   const releaseSecond = hold('mute');
+  await screen.findByText('Team');
   pickRowAction('Team', 'Mute notifications');
   const dialog = await screen.findByRole('dialog');
   fireEvent.click(within(dialog).getByRole('button', { name: 'Mute notifications' }));
@@ -2752,6 +2788,53 @@ for (const race of RELOAD_RACES) {
     race.shows();
   });
 }
+
+test('a chat list asked for before a pin keeps it, though a mute was made after another list was asked for', async () => {
+  const { screen, fireEvent, waitFor, within } = rtl;
+  listGroup = true;
+  renderPage();
+  await screen.findByText('Alice');
+  // A list asked for before the pin, held back: it answers with the flags from before it.
+  const releaseFirst = hold('chats');
+  receiveEvent('message.edited', {
+    messageId: 'wamid.edit.first',
+    chatId: CHAT.id,
+    body: 'edited',
+    timestamp: 1_700_001_000,
+  });
+  await waitFor(() => assert.equal(chatListReads(), 2, 'the first edit did not ask for the list'));
+
+  pickRowAction('Alice', 'Pin chat');
+  await waitFor(() => assert.ok(screen.getByRole('img', { name: 'Pinned' }), 'the chat was not pinned'));
+
+  // Leaving a group asks for the list outside the realtime refetch, which waits for the list that is out. This one is
+  // asked for after the pin, so it carries it, and it is held back too.
+  aliceNow.pinned = true;
+  const releaseSecond = hold('chats');
+  fireEvent.click(screen.getByRole('button', { name: 'Actions for Team' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Leave group' }));
+  fireEvent.click(within(await screen.findByRole('dialog')).getByRole('button', { name: 'Leave group' }));
+  await waitFor(() => assert.equal(chatListReads(), 3, 'leaving the group did not ask for the list'));
+
+  pickRowAction('Alice', 'Mute notifications');
+  await confirmDialog('Mute notifications');
+  await waitFor(() => assert.ok(screen.getByRole('img', { name: 'Muted' }), 'the chat was not muted'));
+
+  // The first list answers now, with the chat neither pinned nor muted.
+  aliceNow.pinned = false;
+  releaseFirst();
+  await settle();
+  await settle();
+  assert.ok(screen.getByRole('img', { name: 'Muted' }), 'the mute was undone');
+  assert.ok(screen.getByRole('img', { name: 'Pinned' }), 'the pin was undone by a list asked for before it');
+
+  aliceNow.pinned = true;
+  releaseSecond();
+  await settle();
+  await settle();
+  assert.ok(screen.getByRole('img', { name: 'Muted' }), 'the mute was undone by the second list');
+  assert.ok(screen.getByRole('img', { name: 'Pinned' }), 'the pin was undone by the second list');
+});
 
 test('a chat that writes again after its delete is listed by the list that message asks for', async () => {
   const { screen, waitFor } = rtl;

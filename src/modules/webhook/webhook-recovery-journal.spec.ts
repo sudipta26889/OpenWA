@@ -31,6 +31,7 @@ import { EventsGateway } from '../events/events.gateway';
 import { StatusStoreService } from '../status-store/status-store.service';
 import { SessionLidResolver } from '../session/session-lid-resolver.service';
 import { LoggerService } from '../../common/services/logger.service';
+import { stopRecovery } from '../../../test/helpers/recovery-queue';
 import { waitUntil } from '../../../test/helpers/wait-until';
 import { RecoveryJournal } from '../../common/utils/recovery-journal';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
@@ -159,12 +160,7 @@ describe('What the database refused, across a restart', () => {
   /** The process dies while the database is away: no pass of its own runs again, and the journal is all that is left. */
   const crash = (): Promise<void> => {
     outage = 'on';
-    const queue = node.delivery.recoveryQueue() as unknown as {
-      stopped: Set<string>;
-      timer?: ReturnType<typeof setTimeout>;
-    };
-    clearTimeout(queue.timer);
-    for (const lane of ['send', 'receive', 'change', 'dispatch']) queue.stopped.add(lane);
+    stopRecovery(node.delivery.recoveryQueue());
     node.journal.close();
     // Nothing of the dead process reaches the file the next one opens.
     node.journal.put = () => false;
@@ -286,6 +282,7 @@ describe('What the database refused, across a restart', () => {
     await node.outbox.onModuleDestroy();
     node.journal.close();
     await ds.destroy();
+    stopRecovery(node.delivery.recoveryQueue());
     jest.restoreAllMocks();
     rmSync(dir, { recursive: true, force: true });
   });
@@ -600,6 +597,97 @@ describe('What the database refused, across a restart', () => {
     expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(false);
   });
 
+  it('writes a copy the store refused as it was revised since, after a crash, with the time it was kept', async () => {
+    outage = 'on';
+    const keptFrom = Date.now();
+    node.projector.keepStoredCopy(sessionId, { messageId: 'J-1', raw: '{"key":{"id":"J-1"}}' });
+    const keptTo = Date.now();
+    await new Promise(resolve => setTimeout(resolve, 5));
+    const revise = jest.fn((raw: string) => raw.replace('"J-1"}', '"J-1","server_id":"7001"}'));
+    node.projector.reviseStoredCopy(sessionId, 'J-1', revise);
+    await settle();
+
+    await crash();
+    node = boot({ engine: false });
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(true);
+    await recover();
+    const restoreStoredCopy = jest.fn().mockResolvedValue(true);
+    node.engines.set(sessionId, { redeliverInbound: jest.fn(), restoreStoredCopy } as unknown as IWhatsAppEngine);
+    await recover();
+    await recover();
+
+    expect(restoreStoredCopy.mock.calls).toEqual([
+      ['{"key":{"id":"J-1","server_id":"7001"}}', false, expect.any(Number)],
+    ]);
+    const [[, , keptAt]] = restoreStoredCopy.mock.calls as Array<[string, boolean, number]>;
+    expect(keptAt >= keptFrom && keptAt <= keptTo).toBe(true);
+    expect(revise).toHaveBeenCalledTimes(1);
+  });
+
+  it('revises no copy that is not kept: none is brought back for a message whose copy landed', async () => {
+    const revise = jest.fn((raw: string) => `${raw} revised`);
+    node.projector.reviseStoredCopy(sessionId, 'J-1', revise);
+    expect(revise).not.toHaveBeenCalled();
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(false);
+
+    outage = 'on';
+    node.projector.keepStoredCopy(sessionId, { messageId: 'J-1', raw: 'copy' });
+    const restoreStoredCopy = jest.fn().mockResolvedValue(true);
+    node.engines.set(sessionId, { redeliverInbound: jest.fn(), restoreStoredCopy } as unknown as IWhatsAppEngine);
+    outage = 'off';
+    await recover();
+    await recover();
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(false);
+
+    node.projector.reviseStoredCopy(sessionId, 'J-1', revise);
+    expect(revise).not.toHaveBeenCalled();
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(false);
+  });
+
+  it('keeps the place of a copy it revises: a change of its message is still applied after it, after a crash', async () => {
+    outage = 'on';
+    node.projector.keepStoredCopy(sessionId, { messageId: 'J-1', raw: '{"key":{"id":"J-1"}}' });
+    node.projector.keepStoredChange(sessionId, { messageId: 'J-1', changeId: 'RV-1', raw: 'blank', kind: 'blank' });
+    node.projector.keepStoredCopy(sessionId, { messageId: 'J-2', raw: '{"key":{"id":"J-2"}}' });
+    node.projector.reviseStoredCopy(sessionId, 'J-1', raw => raw.replace('"J-1"}', '"J-1","server_id":"7001"}'));
+    await settle();
+
+    await crash();
+    node = boot({ engine: false });
+    await recover();
+    const order: string[] = [];
+    node.engines.set(sessionId, {
+      redeliverInbound: jest.fn(),
+      restoreStoredCopy: jest.fn((raw: string) => Promise.resolve(order.push(`copy ${raw}`) > 0)),
+      restoreStoredChange: jest.fn((raw: string) => Promise.resolve(order.push(`change ${raw}`) > 0)),
+    } as unknown as IWhatsAppEngine);
+    await recover();
+    await recover();
+    await recover();
+
+    expect(order).toEqual([
+      'copy {"key":{"id":"J-1","server_id":"7001"}}',
+      'change blank',
+      'copy {"key":{"id":"J-2"}}',
+    ]);
+  });
+
+  it('goes on with the tries of a copy it revises: the third failed pass gives it up', async () => {
+    node.projector.keepStoredCopy(sessionId, { messageId: 'J-1', raw: '{"key":{"id":"J-1"}}' });
+    const restoreStoredCopy = jest.fn().mockRejectedValue(new Error('the copy cannot be written'));
+    node.engines.set(sessionId, { redeliverInbound: jest.fn(), restoreStoredCopy } as unknown as IWhatsAppEngine);
+    await recover();
+    await recover();
+    expect(restoreStoredCopy).toHaveBeenCalledTimes(2);
+
+    node.projector.reviseStoredCopy(sessionId, 'J-1', raw => raw.replace('"J-1"}', '"J-1","server_id":"7001"}'));
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(true);
+    await recover();
+
+    expect(restoreStoredCopy).toHaveBeenCalledTimes(3);
+    expect(node.projector.isStoredCopyKept(sessionId, 'J-1')).toBe(false);
+  });
+
   it('applies a delete of a stored copy the store refused before a crash, after the copy it waits for', async () => {
     outage = 'on';
     node.projector.keepStoredCopy(sessionId, { messageId: 'J-1', raw: 'copy' });
@@ -620,6 +708,64 @@ describe('What the database refused, across a restart', () => {
     await recover();
 
     expect(calls).toEqual(['copy copy', 'change blank']);
+  });
+
+  it('hands back the server id of a channel post the store refused before a crash, once its engine runs again', async () => {
+    outage = 'on';
+    node.projector.keepStoredChange(sessionId, {
+      messageId: 'J-1',
+      changeId: 'server-id',
+      raw: '{"messageId":"J-1","change":{"kind":"server-id","serverId":"7001"}}',
+      kind: 'server-id',
+    });
+    await settle();
+
+    await crash();
+    node = boot({ engine: false });
+    expect(node.projector.isChangeKept(sessionId, 'J-1')).toBe(true);
+    await recover();
+    const redeliverInbound = jest.fn();
+    const calls: string[] = [];
+    node.engines.set(sessionId, {
+      redeliverInbound,
+      restoreStoredChange: jest.fn((raw: string) => Promise.resolve(calls.push(raw) > 0)),
+    } as unknown as IWhatsAppEngine);
+    await recover();
+    await recover();
+
+    expect(calls).toEqual(['{"messageId":"J-1","change":{"kind":"server-id","serverId":"7001"}}']);
+    expect(redeliverInbound).not.toHaveBeenCalled();
+    expect(node.projector.isChangeKept(sessionId, 'J-1')).toBe(false);
+  });
+
+  it('keeps the server id of a channel post beside a change whose own message id reads server-id', async () => {
+    outage = 'on';
+    node.projector.keepStoredChange(sessionId, {
+      messageId: 'J-1',
+      changeId: 'server-id',
+      raw: 'the server id',
+      kind: 'server-id',
+    });
+    node.projector.keepStoredChange(sessionId, {
+      messageId: 'J-1',
+      changeId: 'server-id',
+      raw: 'the delete',
+      kind: 'remove',
+    });
+    await settle();
+
+    await crash();
+    node = boot({ engine: false });
+    await recover();
+    const calls: string[] = [];
+    node.engines.set(sessionId, {
+      redeliverInbound: jest.fn(),
+      restoreStoredChange: jest.fn((raw: string) => Promise.resolve(calls.push(raw) > 0)),
+    } as unknown as IWhatsAppEngine);
+    await recover();
+    await recover();
+
+    expect(calls).toEqual(['the server id', 'the delete']);
   });
 
   it('hides an unlinked account from the start after a crash, and clears it once the database answers, no engine run', async () => {
@@ -743,5 +889,59 @@ describe('What the database refused, across a restart', () => {
     await recover();
 
     expect(readFileSync(join(dir, 'recovery-journal.jsonl'), 'utf8')).toBe('');
+  });
+
+  it('journals a teardown-kept message across a shutdown and crash with its account and seven-day bound', async () => {
+    outage = 'on';
+    const now = Date.now();
+    const dateSpy = jest.spyOn(Date, 'now').mockReturnValue(now - 2 * 60 * 60 * 1000);
+    try {
+      node.projector.keepUnreadInbound(sessionId, {
+        messageId: 'TD-JOURNAL-1',
+        raw: '{"key":{"id":"TD-JOURNAL-1"}}',
+        targetId: 'TD-JOURNAL-1',
+        account: '6281111',
+        teardown: true,
+      });
+    } finally {
+      dateSpy.mockRestore();
+    }
+    await settle();
+
+    // Even after shutdown pass, parking another message keeps it in the journal.
+    await shutdown();
+    node.projector.keepUnreadInbound(sessionId, {
+      messageId: 'TD-AFTER-SHUTDOWN',
+      raw: '{"key":{"id":"TD-AFTER-SHUTDOWN"}}',
+      targetId: 'TD-AFTER-SHUTDOWN',
+      account: '6281111',
+      teardown: true,
+    });
+    await settle();
+    expect(readFileSync(join(dir, 'recovery-journal.jsonl'), 'utf8')).toContain('TD-JOURNAL-1');
+    expect(readFileSync(join(dir, 'recovery-journal.jsonl'), 'utf8')).toContain('TD-AFTER-SHUTDOWN');
+
+    // Boot under another number -> held, not handed back and not lost at two hours.
+    node = boot({ engine: false });
+    const redeliverOther = jest.fn().mockResolvedValue(true);
+    node.engines.set(sessionId, {
+      redeliverInbound: redeliverOther,
+      getPhoneNumber: () => '6289999',
+    } as unknown as IWhatsAppEngine);
+    await recover();
+    expect(redeliverOther).not.toHaveBeenCalled();
+
+    // Same account -> both delivered.
+    const redeliverSame = jest.fn().mockResolvedValue(true);
+    node.engines.set(sessionId, {
+      redeliverInbound: redeliverSame,
+      getPhoneNumber: () => '6281111:1@s.whatsapp.net',
+    } as unknown as IWhatsAppEngine);
+    await recover();
+    await recover();
+    expect(redeliverSame.mock.calls).toEqual([
+      ['{"key":{"id":"TD-JOURNAL-1"}}'],
+      ['{"key":{"id":"TD-AFTER-SHUTDOWN"}}'],
+    ]);
   });
 });

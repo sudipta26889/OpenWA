@@ -1,4 +1,7 @@
+import * as fs from 'node:fs';
 import { readFileSync } from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
 import { join } from 'node:path';
 import { ConfigService } from '@nestjs/config';
 import { ModuleRef } from '@nestjs/core';
@@ -20,7 +23,7 @@ import {
   PLUGIN_SESSION_PORT,
 } from './plugin-host-ports';
 import * as pluginNet from './plugin-net';
-import { PluginWorkerHost } from './sandbox/plugin-worker-host';
+import { PluginWorkerHost, type CapabilityDispatcher } from './sandbox/plugin-worker-host';
 import type { HostToWorkerMessage, PluginLogLevel, PluginWorkerChannel, WorkerToHostMessage } from './sandbox/protocol';
 import { WorkerCapabilityClient } from './sandbox/worker-capability';
 import { WorkerHookRegistry } from './sandbox/worker-hooks';
@@ -501,6 +504,23 @@ describe('PluginLoaderService capability facade — ctx.net', () => {
       };
     }
 
+    it('forwards pluginId to performPluginFetch for per-plugin concurrency fair share', async () => {
+      const { loader } = buildNetLoader([]);
+      const plugin = scopedNetPlugin({ allow: ['static.example.com'] });
+      const ctx = contextFor(loader, plugin);
+      const controller = new AbortController();
+
+      await ctx.net.fetch('https://static.example.com/a');
+      expect(fetchSpy).toHaveBeenLastCalledWith('https://static.example.com/a', undefined, { pluginId: 'net-ext' });
+
+      await ctx.net.fetch('https://static.example.com/b', { method: 'POST' }, controller.signal);
+      expect(fetchSpy).toHaveBeenLastCalledWith(
+        'https://static.example.com/b',
+        { method: 'POST' },
+        { signal: controller.signal, pluginId: 'net-ext' },
+      );
+    });
+
     it('outside dispatch, restricts ctx.net.fetch strictly to static manifest net.allow', async () => {
       const { loader } = buildNetLoader([
         instanceRow('inst-active', 'sess-1', 'https://inst-active.example'),
@@ -736,10 +756,13 @@ describe('PluginLoaderService capability facade — ctx.net', () => {
       });
     });
 
-    it('inside a concrete ingress dispatch, withholds sessionConfig when listing sibling instances fails', async () => {
+    it('inside a concrete ingress dispatch, withholds both plugin.config and sessionConfig when listing sibling instances fails', async () => {
       const sparse = {
         ...instanceRow('inst-a', 'sess-1', 'https://unused.example'),
         config: { apiToken: 'tok-a' } as Record<string, unknown>,
+      };
+      const ownHost = {
+        ...instanceRow('inst-own', 'sess-1', 'https://own-instance.example'),
       };
       const hookManager = new HookManager();
       const configService = { get: jest.fn().mockReturnValue(undefined) } as unknown as ConfigService;
@@ -749,13 +772,16 @@ describe('PluginLoaderService capability facade — ctx.net', () => {
           token === PLUGIN_INSTANCE_PORT
             ? {
                 list: jest.fn().mockRejectedValue(new Error('db unavailable')),
-                resolve: jest.fn().mockResolvedValue(sparse),
+                resolve: jest.fn((_pluginId: string, instanceId: string) =>
+                  Promise.resolve(instanceId === 'inst-own' ? ownHost : sparse),
+                ),
               }
             : undefined,
         ),
       } as unknown as ModuleRef;
       const loader = new PluginLoaderService(configService, hookManager, pluginStorage, moduleRef);
       const plugin = scopedNetPlugin({
+        allow: ['static.example:443'],
         config: { baseUrl: 'https://base.example' },
         sessionConfig: { 'sess-1': { baseUrl: 'https://sibling-projected.example' } },
         activeSessions: ['sess-1'],
@@ -764,10 +790,16 @@ describe('PluginLoaderService capability facade — ctx.net', () => {
       const caps = capabilitiesOf(loader);
 
       await caps.runWithDispatchContext({ sessionId: 'sess-1', instanceId: 'inst-a' }, async () => {
-        await expect(ctx.net.fetch('https://base.example/ok')).resolves.toMatchObject({ ok: true });
+        await expect(ctx.net.fetch('https://static.example/ok')).resolves.toMatchObject({ ok: true });
+        await expect(ctx.net.fetch('https://base.example/no')).rejects.toBeInstanceOf(PluginCapabilityError);
         await expect(ctx.net.fetch('https://sibling-projected.example/no')).rejects.toBeInstanceOf(
           PluginCapabilityError,
         );
+      });
+
+      await caps.runWithDispatchContext({ sessionId: 'sess-1', instanceId: 'inst-own' }, async () => {
+        await expect(ctx.net.fetch('https://own-instance.example/ok')).resolves.toMatchObject({ ok: true });
+        await expect(ctx.net.fetch('https://base.example/no')).rejects.toBeInstanceOf(PluginCapabilityError);
       });
     });
 
@@ -1087,6 +1119,145 @@ describe('PluginLoaderService capability facade — ctx.net', () => {
         });
       });
     });
+
+    it('inside a wildcard ingress dispatch with sibling wildcard instances, withholds projected base config hosts', async () => {
+      const sparseA = {
+        ...instanceRow('inst-wild-a', null, 'https://unused.example'),
+        config: { apiToken: 'tok-a' } as Record<string, unknown>,
+      };
+      const siblingB = instanceRow('inst-wild-b', '*', 'https://sibling-b.example');
+      const { loader } = buildNetLoader([sparseA, siblingB]);
+      const plugin = scopedNetPlugin({
+        allow: ['static.example:443'],
+        config: { baseUrl: 'https://sibling-b.example' },
+        activeSessions: ['*'],
+      });
+      const ctx = contextFor(loader, plugin);
+      const caps = capabilitiesOf(loader);
+
+      await caps.runWithDispatchContext({ sessionId: undefined, instanceId: 'inst-wild-a' }, async () => {
+        await expect(ctx.net.fetch('https://static.example/ok')).resolves.toMatchObject({ ok: true });
+        await expect(ctx.net.fetch('https://sibling-b.example/no')).rejects.toBeInstanceOf(PluginCapabilityError);
+      });
+
+      await caps.runWithDispatchContext({ sessionId: undefined, instanceId: 'inst-wild-b' }, async () => {
+        await expect(ctx.net.fetch('https://sibling-b.example/ok')).resolves.toMatchObject({ ok: true });
+      });
+
+      // A lone wildcard instance may still inherit base config hosts when sibling listing succeeds.
+      const single = buildNetLoader([sparseA]);
+      const singleCtx = contextFor(single.loader, plugin);
+      const singleCaps = capabilitiesOf(single.loader);
+      await singleCaps.runWithDispatchContext({ sessionId: undefined, instanceId: 'inst-wild-a' }, async () => {
+        await expect(singleCtx.net.fetch('https://sibling-b.example/ok')).resolves.toMatchObject({ ok: true });
+      });
+    });
+
+    it('inside a concrete ingress dispatch, withholds plugin.config hosts while an enabled wildcard instance exists and keeps them when none exist', async () => {
+      const concrete = {
+        ...instanceRow('inst-conc', 'sess-1', 'https://unused.example'),
+        config: { apiToken: 'tok-c' } as Record<string, unknown>,
+      };
+      const wildcard = instanceRow('inst-wild', null, 'https://wild-projected.example');
+      const { loader } = buildNetLoader([concrete, wildcard]);
+      const plugin = scopedNetPlugin({
+        allow: ['static.example:443'],
+        config: { baseUrl: 'https://wild-projected.example' },
+        sessionConfig: { 'sess-1': { baseUrl: 'https://concrete-override.example' } },
+        activeSessions: ['*'],
+      });
+      const ctx = contextFor(loader, plugin);
+      const caps = capabilitiesOf(loader);
+
+      // Even without sessionConfig override on sess-1, wildcard-projected plugin.config host is withheld.
+      const pluginNoSessionOverride = scopedNetPlugin({
+        allow: ['static.example:443'],
+        config: { baseUrl: 'https://wild-projected.example' },
+        activeSessions: ['*'],
+      });
+      const ctxNoOverride = contextFor(loader, pluginNoSessionOverride);
+      await caps.runWithDispatchContext({ sessionId: 'sess-1', instanceId: 'inst-conc' }, async () => {
+        await expect(ctxNoOverride.net.fetch('https://static.example/ok')).resolves.toMatchObject({ ok: true });
+        await expect(ctxNoOverride.net.fetch('https://wild-projected.example/no')).rejects.toBeInstanceOf(
+          PluginCapabilityError,
+        );
+        // Its own concrete sessionConfig override remains allowed when lone on its concrete scope.
+        await expect(ctx.net.fetch('https://concrete-override.example/ok')).resolves.toMatchObject({ ok: true });
+      });
+
+      // With zero enabled wildcard instances, concrete instance keeps inheriting plugin.config hosts.
+      const disabledWildcard = instanceRow('inst-wild', null, 'https://wild-projected.example', false);
+      const noWild = buildNetLoader([concrete, disabledWildcard]);
+      const noWildCtx = contextFor(noWild.loader, pluginNoSessionOverride);
+      const noWildCaps = capabilitiesOf(noWild.loader);
+      await noWildCaps.runWithDispatchContext({ sessionId: 'sess-1', instanceId: 'inst-conc' }, async () => {
+        await expect(noWildCtx.net.fetch('https://wild-projected.example/ok')).resolves.toMatchObject({ ok: true });
+      });
+    });
+
+    it('inside a wildcard ingress dispatch, withholds base config hosts when listing instances fails', async () => {
+      const sparse = {
+        ...instanceRow('inst-wild-a', null, 'https://unused.example'),
+        config: { apiToken: 'tok-a' } as Record<string, unknown>,
+      };
+      const hookManager = new HookManager();
+      const configService = { get: jest.fn().mockReturnValue(undefined) } as unknown as ConfigService;
+      const pluginStorage = { createPluginStorage: jest.fn().mockReturnValue({}) } as unknown as PluginStorageService;
+      const moduleRef = {
+        get: jest.fn((token: unknown) =>
+          token === PLUGIN_INSTANCE_PORT
+            ? {
+                list: jest.fn().mockRejectedValue(new Error('db unavailable')),
+                resolve: jest.fn().mockResolvedValue(sparse),
+              }
+            : undefined,
+        ),
+      } as unknown as ModuleRef;
+      const loader = new PluginLoaderService(configService, hookManager, pluginStorage, moduleRef);
+      const plugin = scopedNetPlugin({
+        allow: ['static.example:443'],
+        config: { baseUrl: 'https://projected-wild.example' },
+        activeSessions: ['*'],
+      });
+      const ctx = contextFor(loader, plugin);
+      const caps = capabilitiesOf(loader);
+
+      await caps.runWithDispatchContext({ sessionId: undefined, instanceId: 'inst-wild-a' }, async () => {
+        await expect(ctx.net.fetch('https://static.example/ok')).resolves.toMatchObject({ ok: true });
+        await expect(ctx.net.fetch('https://projected-wild.example/no')).rejects.toBeInstanceOf(PluginCapabilityError);
+      });
+    });
+
+    it('skips plugin instance lookups during ctx.net.fetch when manifest.net.allowConfigHosts is empty', async () => {
+      const list = jest.fn().mockResolvedValue([instanceRow('inst-a', 'sess-1', 'https://inst-a.example')]);
+      const resolve = jest.fn().mockResolvedValue(instanceRow('inst-a', 'sess-1', 'https://inst-a.example'));
+      const hookManager = new HookManager();
+      const configService = { get: jest.fn().mockReturnValue(undefined) } as unknown as ConfigService;
+      const pluginStorage = { createPluginStorage: jest.fn().mockReturnValue({}) } as unknown as PluginStorageService;
+      const moduleRef = {
+        get: jest.fn((token: unknown) => (token === PLUGIN_INSTANCE_PORT ? { list, resolve } : undefined)),
+      } as unknown as ModuleRef;
+      const loader = new PluginLoaderService(configService, hookManager, pluginStorage, moduleRef);
+      const plugin: PluginInstance = {
+        ...scopedNetPlugin({ allow: ['static.example:443'], activeSessions: ['sess-1'] }),
+        manifest: {
+          ...scopedNetPlugin({ allow: ['static.example:443'], activeSessions: ['sess-1'] }).manifest,
+          net: { allow: ['static.example:443'] },
+        },
+      };
+      const ctx = contextFor(loader, plugin);
+      const caps = capabilitiesOf(loader);
+
+      await caps.runWithDispatchContext({ sessionId: 'sess-1', instanceId: 'inst-a' }, async () => {
+        await expect(ctx.net.fetch('https://static.example/ok')).resolves.toMatchObject({ ok: true });
+      });
+      await caps.runWithDispatchContext({ sessionId: 'sess-1' }, async () => {
+        await expect(ctx.net.fetch('https://static.example/ok')).resolves.toMatchObject({ ok: true });
+      });
+
+      expect(list).not.toHaveBeenCalled();
+      expect(resolve).not.toHaveBeenCalled();
+    });
   });
 });
 
@@ -1315,5 +1486,192 @@ describe('PluginLoaderService capability facade — ctx.storage', () => {
     const ctx = contextFor(makePlugin(['sess-1'], ['storage:use'], ['sess-1']));
     await expect(ctx.storage.get('anything')).resolves.toBeNull();
     expect(backing.get).toHaveBeenCalledWith('anything');
+  });
+});
+
+describe('PluginSandboxBridge pre-dedup send capability permission gate', () => {
+  it('rejects messages.sendText and conversation.send during webhook dispatch before digesting when permissions are absent', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'openwa-cap-preauth-'));
+    const pluginDir = path.join(tmpDir, 'ingress-only');
+    fs.mkdirSync(pluginDir, { recursive: true });
+    fs.writeFileSync(path.join(pluginDir, 'index.js'), 'module.exports = class {};');
+
+    try {
+      let hostListener: ((m: WorkerToHostMessage) => void) | undefined;
+      const sentToWorker: HostToWorkerMessage[] = [];
+      const channel: PluginWorkerChannel = {
+        postMessage: (msg: HostToWorkerMessage) => {
+          sentToWorker.push(msg);
+          if (msg.kind === 'load') {
+            setImmediate(() => hostListener?.({ kind: 'ready' }));
+          } else if (msg.kind === 'lifecycle') {
+            setImmediate(() => hostListener?.({ kind: 'lifecycle-result', id: msg.id, ok: true }));
+          }
+        },
+        onMessage: cb => {
+          hostListener = cb;
+        },
+        onExit: () => undefined,
+        terminate: () => Promise.resolve(),
+      };
+
+      class IngressTestLoader extends PluginLoaderService {
+        protected createSandboxHost(
+          capDispatcher?: CapabilityDispatcher,
+          onHookSubscribe?: (event: string, priority?: number) => void,
+          onWebhookSubscribe?: (route: string) => void,
+          onLog?: (level: PluginLogLevel, message: string, meta?: Record<string, unknown>) => void,
+          runWithHookGuard?: (inFlightEvents: string[], run: () => Promise<unknown>) => Promise<unknown>,
+          onSearchProviderRegister?: () => void,
+          onWorkerExit?: (code: number, intentional: boolean, reason?: string) => void,
+          onUnresponsive?: () => void,
+        ): PluginWorkerHost {
+          return new PluginWorkerHost(
+            channel,
+            capDispatcher,
+            onHookSubscribe,
+            onWebhookSubscribe,
+            onLog,
+            runWithHookGuard,
+            32,
+            onSearchProviderRegister,
+            onWorkerExit,
+            5000,
+            5000,
+            onUnresponsive,
+          );
+        }
+      }
+
+      const configService = {
+        get: jest.fn((key: string) => (key === 'plugins.dir' ? tmpDir : undefined)),
+      } as unknown as ConfigService;
+      const pluginStorage = {
+        createPluginStorage: jest.fn().mockReturnValue({}),
+        setPluginStatus: jest.fn(),
+        getPluginEntry: jest.fn().mockReturnValue(undefined),
+      } as unknown as PluginStorageService;
+      const instanceRow = {
+        id: 'row-1',
+        pluginId: 'ingress-only',
+        instanceId: 'inst-1',
+        sessionScope: 'sess-1',
+        enabled: true,
+        config: {},
+      };
+      const moduleRef = {
+        get: jest.fn((token: unknown) =>
+          token === PLUGIN_INSTANCE_PORT
+            ? {
+                list: jest.fn().mockResolvedValue([instanceRow]),
+                resolve: jest.fn().mockResolvedValue(instanceRow),
+              }
+            : undefined,
+        ),
+      } as unknown as ModuleRef;
+
+      const loader = new IngressTestLoader(configService, new HookManager(), pluginStorage, moduleRef);
+      const plugin: PluginInstance = {
+        manifest: {
+          id: 'ingress-only',
+          name: 'Ingress Only',
+          version: '1.0.0',
+          type: PluginType.EXTENSION,
+          main: 'index.js',
+          permissions: ['webhook:ingress'],
+          ingress: [
+            {
+              route: 'events',
+              mode: 'async',
+              verify: 'core',
+              maxBodyBytes: 64 * 1024,
+              signature: { scheme: 'shared-secret', header: 'x-token' },
+            },
+          ],
+        },
+        status: PluginStatus.INSTALLED,
+        config: {},
+        instance: null,
+        loadedAt: new Date(),
+        builtIn: false,
+        packageDir: pluginDir,
+      };
+      (loader as unknown as { plugins: Map<string, PluginInstance> }).plugins.set('ingress-only', plugin);
+      await loader.enablePlugin('ingress-only');
+
+      const dispatch = loader.dispatchWebhookForInstance({
+        pluginId: 'ingress-only',
+        instanceId: 'inst-1',
+        route: 'events',
+        method: 'POST',
+        deliveryId: 'del-preauth-1',
+        sessionId: 'sess-1',
+        payload: { headers: {}, query: {}, body: '{}', rawBody: '{}' },
+      });
+      await new Promise(resolve => setImmediate(resolve));
+      const whMsg = sentToWorker.find(m => m.kind === 'webhook') as Extract<HostToWorkerMessage, { kind: 'webhook' }>;
+      expect(whMsg?.dispatchId).toBeDefined();
+
+      let dag: unknown = Object.defineProperty({}, 'trap', {
+        enumerable: true,
+        get() {
+          throw new Error('should not be visited before permission check');
+        },
+      });
+      for (let i = 0; i < 30; i++) dag = { a: dag, b: dag };
+
+      hostListener?.({
+        kind: 'cap',
+        id: 1,
+        verb: 'messages.sendText',
+        args: ['sess-1', 'c@c.us', dag],
+        dispatchId: whMsg.dispatchId,
+      });
+      hostListener?.({ kind: 'cap', id: 2, verb: 'conversation.send', args: [dag], dispatchId: whMsg.dispatchId });
+      await new Promise(resolve => setImmediate(resolve));
+
+      expect(sentToWorker.find(m => m.kind === 'cap-result' && m.id === 1)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/missing the 'messages:send' permission/) as string,
+      });
+      expect(sentToWorker.find(m => m.kind === 'cap-result' && m.id === 2)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/missing the 'conversation:send' permission/) as string,
+      });
+
+      hostListener?.({ kind: 'webhook-result', id: whMsg.id, status: 200 });
+      await expect(dispatch).resolves.toBeUndefined();
+      await loader.disablePlugin('ingress-only');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('assertVerbPermission ignores Object.prototype keys so unknown prototype verb names fall through cleanly', () => {
+    const configService = { get: jest.fn().mockReturnValue(undefined) } as unknown as ConfigService;
+    const pluginStorage = { createPluginStorage: jest.fn().mockReturnValue({}) } as unknown as PluginStorageService;
+    const loader = new PluginLoaderService(configService, new HookManager(), pluginStorage, {
+      get: jest.fn(),
+    } as unknown as ModuleRef);
+    const capabilities = (
+      loader as unknown as {
+        capabilities: { assertVerbPermission: (manifest: PluginManifest, verb: string) => void };
+      }
+    ).capabilities;
+    const emptyPermManifest: PluginManifest = {
+      id: 'proto-check',
+      name: 'Proto Check',
+      version: '1.0.0',
+      type: PluginType.EXTENSION,
+      main: 'index.js',
+      permissions: [],
+    };
+
+    for (const protoVerb of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
+      expect(() => capabilities.assertVerbPermission(emptyPermManifest, protoVerb)).not.toThrow();
+    }
+    expect(() => capabilities.assertVerbPermission(emptyPermManifest, 'messages.sendText')).toThrow(
+      PluginCapabilityError,
+    );
   });
 });

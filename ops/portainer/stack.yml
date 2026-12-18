@@ -54,7 +54,7 @@ services:
       PING: 1
       POST: 1
       VOLUMES: 1
-    image: tecnativa/docker-socket-proxy:3.4@sha256:027f9fa5ee70be5836eeaa10ce889d7a83f34a8db16a7f412818b92997e0beab
+    image: tecnativa/docker-socket-proxy:3.4@sha256:176254e4ac5b6d95baa498748b832b7473708154724c5208fbb788efa38a5c28
     labels:
       - com.openwa.service=docker-proxy
       - com.openwa.core=true
@@ -282,7 +282,14 @@ services:
       - DATABASE_STATEMENT_TIMEOUT_MS=${DATABASE_STATEMENT_TIMEOUT_MS:-}
       - DATABASE_IDLE_TIMEOUT_MS=${DATABASE_IDLE_TIMEOUT_MS:-}
       - DATABASE_CONNECTION_TIMEOUT_MS=${DATABASE_CONNECTION_TIMEOUT_MS:-}
+      - MAIN_DATABASE_TYPE=${MAIN_DATABASE_TYPE:-}
+      - MAIN_DATABASE_HOST=${MAIN_DATABASE_HOST:-}
+      - MAIN_DATABASE_PORT=${MAIN_DATABASE_PORT:-}
+      - MAIN_DATABASE_USERNAME=${MAIN_DATABASE_USERNAME:-}
+      - MAIN_DATABASE_PASSWORD=${MAIN_DATABASE_PASSWORD:-}
       - MAIN_DATABASE_NAME=${MAIN_DATABASE_NAME:-}
+      - MAIN_DATABASE_SCHEMA=${MAIN_DATABASE_SCHEMA:-}
+      - MAIN_SQLITE_PATH=${MAIN_SQLITE_PATH:-}
       - SQLITE_JOURNAL_MODE=${SQLITE_JOURNAL_MODE:-}
       - REDIS_USERNAME=${REDIS_USERNAME:-}
       - REDIS_PASSWORD=${REDIS_PASSWORD:-}
@@ -322,6 +329,7 @@ services:
       - PLUGIN_CATALOG_URL=${PLUGIN_CATALOG_URL:-}
       - PLUGIN_CAP_TIMEOUT_MS=${PLUGIN_CAP_TIMEOUT_MS:-}
       - PLUGIN_STORAGE_MAX_BYTES=${PLUGIN_STORAGE_MAX_BYTES:-}
+      - PLUGIN_REGISTRY_RESYNC_INTERVAL_MS=${PLUGIN_REGISTRY_RESYNC_INTERVAL_MS:-}
       - UPDATE_CHECK_ENABLED=${UPDATE_CHECK_ENABLED:-}
       - AUDIT_RETENTION_DAYS=${AUDIT_RETENTION_DAYS:-}
       - MESSAGE_RETENTION_DAYS=${MESSAGE_RETENTION_DAYS:-}
@@ -348,7 +356,7 @@ services:
         - CMD
         - curl
         - -f
-        - http://localhost:2785/api/health/ready
+        - http://127.0.0.1:2785/api/health/ready
       timeout: 10s
     image: ghcr.io/sudipta26889/openwa-api:latest
     labels:
@@ -371,7 +379,7 @@ services:
       - no-new-privileges:true
     stop_grace_period: 90s
     tmpfs:
-      - /tmp
+      - /tmp:rw,noexec,nosuid,size=512m
     volumes:
       - source: openwa-data
         target: /app/data

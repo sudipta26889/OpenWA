@@ -98,11 +98,11 @@ export class ConversationMappingService implements PluginConversationMappingPort
   }
 
   /**
-   * A takeover is scoped to the chat, not to the plugin, and silences every other plugin there. The
-   * mappings stay, so a plugin installed again keeps its provider conversations; only the takeovers go.
+   * Delete every row of an uninstalled plugin, as its own storage is deleted. A row would otherwise keep the chat
+   * id with no way left to remove it, and a takeover it held would keep every other plugin silent on that chat.
    */
-  async releaseTakeovers(pluginId: string): Promise<void> {
-    await this.repo.update({ pluginId, handoverState: In(['human', 'closed']) }, { handoverState: 'bot' });
+  async deleteForPlugin(pluginId: string): Promise<void> {
+    await this.repo.delete({ pluginId });
   }
 
   get(key: MappingKey): Promise<ConversationMapping | null> {
@@ -119,15 +119,21 @@ export class ConversationMappingService implements PluginConversationMappingPort
   // it, and the bot answered a chat a human had taken over. Rows stay keyed on the literal id, so one
   // plugin instance can hold a row under each form; setHandover writes the decision to every one of
   // them, and a new row under another form starts in the state the instance already holds, so they agree.
+  //
+  // `has` names the plugins the caller has: a takeover held by any other, as one a plugin left when it was removed, is
+  // served by nobody and governs nothing.
   async findHandoverForChat(
     sessionId: string,
     chatId: string,
+    has: (pluginId: string) => boolean = () => true,
   ): Promise<{ pluginId: string; handoverState: HandoverState } | null> {
     const rows = await this.repo.find({
       where: { sessionId, chatId: In(await this.chatIdAliases(chatId)) },
       order: { updatedAt: 'DESC' },
     });
-    const held = rows.find(row => row.handoverState === 'human' || row.handoverState === 'closed');
+    const held = rows.find(
+      row => (row.handoverState === 'human' || row.handoverState === 'closed') && has(row.pluginId),
+    );
     return held ? { pluginId: held.pluginId, handoverState: held.handoverState } : null;
   }
 

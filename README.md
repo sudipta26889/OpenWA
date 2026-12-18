@@ -23,8 +23,18 @@
   <img src="https://img.shields.io/github/package-json/dependency-version/rmyndharis/OpenWA/@nestjs/core?label=NestJS&color=red" alt="NestJS"/>
   <img src="https://img.shields.io/badge/docker-ready-blue.svg" alt="Docker"/>
   <img src="https://img.shields.io/github/package-json/dependency-version/rmyndharis/OpenWA/dev/typescript?label=TypeScript&color=3178C6" alt="TypeScript"/>
-  <a href="https://buymeacoffee.com/rmyndharis"><img src="https://img.shields.io/badge/Buy_Me_a_Coffee-support-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee"/></a>
+  <a href="https://github.com/sponsors/rmyndharis"><img src="https://img.shields.io/badge/sponsor-GitHub-EA4AAA?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"/></a>
 </p>
+
+<p align="center">
+  <a href="https://affiliates.wati.io/openwa"><img src="docs/sponsors/wati-banner.png" alt="Sponsored by Wati. Want to send WhatsApp without unofficial-client risks? Use Wati's Official WhatsApp API."/></a>
+</p>
+
+<p align="center">Sponsored by Wati, an official WhatsApp API option</p>
+
+<p align="center">Want to send WhatsApp stably, without unofficial-client risks? Use Wati's official WhatsApp API: a managed cloud API with no self-hosting required, where you can start chats with customers who've opted in, using approved message templates. REST API, webhooks and an MCP server for MCP-compatible AI agents are built in.</p>
+
+<p align="center"><a href="https://affiliates.wati.io/openwa">Start for free →</a> · No credit card required</p>
 
 ---
 
@@ -101,7 +111,7 @@ These are practical guardrails, not guarantees — but they materially reduce th
 2. **Don't cold-blast strangers.** Sending the first-ever message to a large batch of numbers that have never messaged you is the single most reliable way to get restricted — on either engine.
 3. **Pace sends per session.** Set `SEND_PACING_ENABLED=true` (off by default) for a per-session daily cap: an allowance that grows with the session's age (`SEND_PACING_WARMUP_SCHEDULE`), a separate cap on new conversations (`SEND_PACING_COLD_DAILY_CAP`) and a consecutive-failure breaker; [R002 in the risk guide](docs/16-risk-management.md#r002-user-account-banned) lists what it counts. No per-minute cap is enforced, so spacing within a day is up to the caller: bulk sends wait `delayBetweenMessages` between messages, and single text sends pause behind a typing indicator (`SIMULATE_TYPING`, on by default). A few messages per minute per session is sustainable; "thousands in an hour" is not. The `RATE_LIMIT_*` variables are API abuse protection, counted per route and client IP, not a send cap: they throttle dashboard and read traffic too.
 4. **Use opted-in recipients.** The safest workloads are replies and alerts to people who already expect to hear from you (OTP to your own users, order updates, support replies).
-5. **Keep a fallback.** For anything auth-critical or revenue-critical, keep an SMS / email / official-Cloud-API path. Do not bet a login flow solely on an unofficial client.
+5. **Keep a fallback.** For anything auth-critical or revenue-critical, keep an SMS / email / official-Cloud-API path. Do not bet a login flow solely on an unofficial client. For a ready-made official path, try [Wati](https://affiliates.wati.io/openwa) (OpenWA's sponsor), an official Meta Business Partner that gives you the official WhatsApp Business API, you can start a trial for free.
 6. **Mind the hosting IP.** Cheap datacenter IPs are flagged more aggressively than residential ones. A residential proxy (supported per-session via the proxy settings) can help; it is not a license to spam.
 
 ### Known platform behaviour (not bugs)
@@ -115,6 +125,8 @@ A few things that look like bugs but are actually server-side WhatsApp policy, n
 ### Compliance
 
 For any deployment where ethical, legal, or regulatory compliance matters (healthcare, finance, large-scale commercial messaging, anything touching end users in the EU/EEA under DMA/GDPR framings), treat OpenWA as **not approved** and use Meta's [official WhatsApp Cloud API](https://developers.facebook.com/docs/whatsapp/cloud-api). OpenWA is an excellent fit for personal projects, internal tooling, automation hobbyists, and learning — it is not a drop-in replacement for the official API in regulated environments.
+
+Want the official API, ready to use? [Wati](https://affiliates.wati.io/openwa), OpenWA's sponsor, is an official Meta Business Partner that sets you up on the official WhatsApp Business API: number onboarding, approved message templates, REST API, webhooks and MCP, all built in. It avoids the risks that come with unofficial clients, and there's no need to self-host the WhatsApp API infrastructure.
 
 📖 For the deeper, maintainer-side risk analysis (protocol-change exposure, dependency strategy, security posture), see [Risk Management (`docs/16`)](./docs/16-risk-management.md).
 
@@ -321,8 +333,8 @@ without one, and a production boot rejects default credentials such as `openwa` 
 
 > **Development vs Production**
 >
-> - Development (`docker-compose.dev.yml`): SQLite, local storage, API serves the bundled dashboard
-> - Production (`docker-compose.yml`): Configurable database, profiles for optional services
+> - Development (`docker-compose.dev.yml`): SQLite, local storage, API serves the bundled dashboard, and `AUTO_START_SESSIONS` defaults to `true` when unset
+> - Production (`docker-compose.yml`): Configurable database, profiles for optional services, and `AUTO_START_SESSIONS` defaults to `false` (matching the runtime and Helm chart default; set `AUTO_START_SESSIONS=true` in `.env` on a single-instance deployment to auto-reconnect previously linked sessions on restart)
 >
 > Official GHCR images are published as multi-arch manifests for:
 >
@@ -419,7 +431,7 @@ curl -X POST http://localhost:2785/api/sessions/{sessionId}/webhooks \
 
 OpenWA can expose a **curated set of tools over the [Model Context Protocol](https://modelcontextprotocol.io)** so AI agents (Claude, Cursor, …) can drive WhatsApp. It is **off by default** and **additive** — every REST route keeps working unchanged.
 
-Set `MCP_ENABLED=true` to mount a stateless Streamable-HTTP transport at **`POST /mcp`** on the existing server (same port, no extra process). It mounts **27 read-only tools** by default — session, message, media, contact, group, webhook, label and automation-rule _reads_ — because the surface is read-only unless you opt out. Add `MCP_READONLY=false` to mount all **54 tools**, adding the write tier (send, reply, group operations). Either way it is a focused surface rather than the full API, so agents aren't overwhelmed.
+Set `MCP_ENABLED=true` to mount a stateless Streamable-HTTP transport at **`POST /mcp`** on the existing server (same port, no extra process). It mounts **29 read-only tools** by default — session, message, media, contact, group, webhook, label, automation-rule and template _reads_ — because the surface is read-only unless you opt out. Add `MCP_READONLY=false` to mount all **60 tools**, adding the write tier (send, reply, group and template operations). Either way it is a focused surface rather than the full API, so agents aren't overwhelmed.
 
 ```bash
 MCP_ENABLED=true npm run start:prod   # or set MCP_ENABLED in your .env / compose
@@ -445,7 +457,7 @@ The key can be passed as `Authorization: Bearer …` or `X-API-Key: …`. Every 
 
 - **Mint a dedicated, least-privilege key** for the agent — a non-admin, **session-scoped** key (`OPERATOR` role at most). The plaintext key is shown only once on creation; to rotate, create a new key and delete the old one.
 - The key **must not** carry an IP allow-list (`allowedIps`) — there is no genuine client IP over MCP, so such a key is rejected.
-- Read-only is the default, so leave **`MCP_READONLY`** unset unless the agent must write. **`MCP_READONLY=false`** adds the write tools (sends, replies, group changes).
+- Read-only is the default, so leave **`MCP_READONLY`** unset unless the agent must write. **`MCP_READONLY=false`** adds the write tools (sends, replies, group and template changes).
 - Set **`MCP_RATE_LIMIT_MAX`** (default `60`) to limit tool calls per API key per window.
 - Set **`MCP_RATE_LIMIT_WINDOW_MS`** (default `60000`) to control the sliding window size in milliseconds.
 - Set **`MCP_MAX_RESULT_BYTES`** (default `100000`) to cap each tool result as a single UTF-8 text block, keeping context bounded for clients such as claude.ai or ChatGPT; set `MCP_MAX_RESULT_BYTES=0` to opt out and restore embedded base64 resource offloading above 32 KiB.
@@ -533,11 +545,11 @@ Please read our [Development Guidelines](./docs/08-development-guidelines.md) fo
 
 ---
 
-## ☕ Support
+## 💖 Support
 
-OpenWA is free and open source. If it saves you time or helps your business, you can support its development by buying me a coffee.
+OpenWA is free and open source. If it saves you time or helps your business, you can support its development through GitHub Sponsors.
 
-<a href="https://buymeacoffee.com/rmyndharis"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="50"/></a>
+<a href="https://github.com/sponsors/rmyndharis"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-EA4AAA?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"/></a>
 
 ---
 

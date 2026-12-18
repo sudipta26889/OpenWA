@@ -11,6 +11,7 @@ import {
 } from './baileys-chat-state-store.service';
 import { userPart } from '../identity/wa-id';
 import type { StoredChatPreview } from './baileys-stored-chat-previews.service';
+import type { ChatUpdateEvent } from '../interfaces/whatsapp-engine.interface';
 
 /** In-memory ChatStateStore for tests: remember() applies synchronously so a following read sees it. */
 class FakeChatStateStore implements ChatStateStore {
@@ -28,7 +29,13 @@ class FakeChatStateStore implements ChatStateStore {
   remember(s: string, c: string, patch: Partial<ChatStateValue>, create = true): Promise<void> {
     // Same bookkeeping as the real store: a new row observes only what the patch carries, and a patch
     // that may not create one writes nothing when it only restates defaults.
-    const defaults: Partial<ChatStateValue> = { muteEndTime: null, archived: false, pinned: false };
+    const defaults: Partial<ChatStateValue> = {
+      muteEndTime: null,
+      archived: false,
+      pinned: false,
+      deletedAt: null,
+      deletionFloor: null,
+    };
     const restates = (Object.keys(patch) as ChatStateField[]).every(f => patch[f] === defaults[f]);
     if (!create && restates && !this.rows.has(this.key(s, c))) return Promise.resolve();
     const existing = this.rows.get(this.key(s, c)) ?? {
@@ -54,7 +61,7 @@ class FakeChatStateStore implements ChatStateStore {
     const found = twins.filter(t => this.rows.has(this.key(s, t)));
     if (!found.length) return this.remember(s, c, patch, create);
     const merged = mergeTwinStates([c, ...found].flatMap(t => this.get(s, t) ?? []));
-    const fields: ChatStateField[] = ['muteEndTime', 'archived', 'pinned', 'deletedAt'];
+    const fields: ChatStateField[] = ['muteEndTime', 'archived', 'pinned', 'deletedAt', 'deletionFloor'];
     const base = merged
       ? Object.fromEntries(fields.filter(f => !merged.observed || merged.observed.includes(f)).map(f => [f, merged[f]]))
       : {};
@@ -1184,13 +1191,16 @@ describe('BaileysSessionStore', () => {
       expect(s.lastInboundMessage('628111@c.us')).toBeNull();
       expect([...fake.rows.keys()]).toEqual([`sess-1\u0000${PHONE}`]);
       expect(fake.get('sess-1', PHONE)).toMatchObject({ pinned: false, deletedAt: expect.any(Number) as number });
-      expect(s.chatDeletedAt(LID)).toBe(fake.get('sess-1', PHONE)?.deletedAt);
-      // A later message re-creates the chat without the pin the deleted one carried, and the mark goes.
+      const deletedAt = fake.get('sess-1', PHONE)?.deletedAt;
+      expect(s.chatDeletedAt(LID)).toBe(deletedAt);
+      // A later message re-creates the chat without the pin the deleted one carried, and the date stays as the floor.
       const later = Math.ceil(Date.now() / 1000) + 60;
       s.recordMessage(msg(LID, 'NEW', later));
       expect(s.listChats().find(c => c.id === LID)).toEqual(expect.objectContaining({ pinned: false }));
-      expect(fake.rows.size).toBe(0);
-      expect(s.chatDeletedAt('628111@c.us')).toBeNull();
+      expect([...fake.rows.keys()]).toEqual([`sess-1\u0000${PHONE}`]);
+      expect(fake.get('sess-1', PHONE)).toMatchObject({ pinned: false, deletionFloor: deletedAt });
+      expect(fake.get('sess-1', PHONE)?.deletedAt ?? null).toBeNull();
+      expect(s.chatDeletedAt('628111@c.us')).toBe(deletedAt);
     });
 
     it('finds the lid twin through the persisted table as well', () => {
@@ -2139,11 +2149,13 @@ describe('BaileysSessionStore', () => {
         { id: PHONE, conversationTimestamp: 100, unreadCount: 1 },
       ]);
       expect(fake.get(SID, PHONE)).toMatchObject({ archived: false, deletedAt: expect.any(Number) as number });
+      const deletedAt = fake.get(SID, PHONE)?.deletedAt;
       expect(s.listChats()).toEqual([]);
       // The update a new message brings can arrive before the message itself.
       const later = Math.ceil(Date.now() / 1000) + 60;
       s.upsertChats([{ id: PHONE, conversationTimestamp: later, unreadCount: 1 }]);
-      expect(fake.rows.size).toBe(0);
+      expect(fake.get(SID, PHONE)).toMatchObject({ archived: false, deletionFloor: deletedAt });
+      expect(fake.get(SID, PHONE)?.deletedAt ?? null).toBeNull();
       expect(s.listChats()).toEqual([
         expect.objectContaining({ id: '628111@c.us', unreadCount: 1, timestamp: later, archived: false }),
       ]);
@@ -2154,18 +2166,34 @@ describe('BaileysSessionStore', () => {
       // Deleted while its lid was not yet mapped, so the mark sits under the lid.
       s.removeChats([LID]);
       expect([...fake.rows.keys()]).toEqual([K(LID)]);
-      // A mapping only this session holds is not read for every message, so this message leaves the mark.
+      const deletedAt = fake.get(SID, LID)?.deletedAt;
       s.addLidMappings([{ lid: LID, pn: PHONE }]);
+      // A newer message under the phone reads the lid twin via lidsOfPhone in O(1) and folds the mark immediately.
       const later = Math.ceil(Date.now() / 1000) + 60;
       s.recordMessage({ key: { remoteJid: PHONE, fromMe: false, id: 'NEW' }, messageTimestamp: later });
-      expect([...fake.rows.keys()]).toEqual([K(LID)]);
+      expect([...fake.rows.keys()]).toEqual([K(PHONE)]);
+      expect(fake.get(SID, PHONE)).toMatchObject({ deletionFloor: deletedAt });
+      expect(fake.get(SID, PHONE)?.deletedAt ?? null).toBeNull();
       // The newer message still dates the chat after the deletion.
       expect(s.listChats()).toEqual([expect.objectContaining({ id: '628111@c.us', timestamp: later })]);
-      expect(s.chatDeletedAt('628111@c.us')).toBe(fake.get(SID, LID)?.deletedAt);
-      // One under the lid, now filed under the phone, still reads the mark the lid row holds.
+      expect(s.chatDeletedAt('628111@c.us')).toBe(deletedAt);
+      // A follow-up under the lid keeps the folded phone row and deletion floor intact.
       s.recordMessage({ key: { remoteJid: LID, fromMe: false, id: 'NEXT' }, messageTimestamp: later + 1 });
-      expect(fake.rows.size).toBe(0);
-      expect(s.chatDeletedAt('628111@c.us')).toBeNull();
+      expect([...fake.rows.keys()]).toEqual([K(PHONE)]);
+      expect(fake.get(SID, PHONE)).toMatchObject({ deletionFloor: deletedAt });
+      expect(fake.get(SID, PHONE)?.deletedAt ?? null).toBeNull();
+      expect(s.chatDeletedAt('628111@c.us')).toBe(deletedAt);
+    });
+
+    it('keeps a chat deleted under its lid suppressed when an older phone-addressed message arrives', () => {
+      const s = newStore();
+      s.removeChats([LID]);
+      expect([...fake.rows.keys()]).toEqual([K(LID)]);
+      s.addLidMappings([{ lid: LID, pn: PHONE }]);
+      const earlier = Math.floor(Date.now() / 1000) - 120;
+      s.recordMessage({ key: { remoteJid: PHONE, fromMe: false, id: 'OLD' }, messageTimestamp: earlier });
+      expect(s.listChats()).toEqual([]);
+      expect(fake.get(SID, LID)?.deletedAt).toEqual(expect.any(Number));
     });
 
     it('lists a chat with a persisted state after a restart, before its next message', () => {
@@ -2407,19 +2435,29 @@ describe('BaileysSessionStore', () => {
   describe('persistent lid->phone table', () => {
     const makeFakeLidStore = () => {
       const map = new Map<string, string | null>();
+      const unreported = new Set<string>();
       const getCached = jest.fn((lid: string) => map.get(lid));
       return {
         map,
         getCached,
-        // Mirrors the real implementation: userPart of the JID through getCached, null on a miss.
-        resolveLid: jest.fn((jid: string) => getCached(userPart(jid)) ?? null),
-        lidsForPhone: jest.fn(() => [] as string[]),
+        // Mirrors the real implementation: excludes unreported entries, null on a miss.
+        resolveLid: jest.fn((jid: string) => {
+          const lid = userPart(jid);
+          return unreported.has(lid) ? null : (getCached(lid) ?? null);
+        }),
+        lidsForPhone: jest.fn((phone: string) =>
+          [...map.entries()].filter(([lid, pn]) => pn === phone && !unreported.has(lid)).map(([lid]) => lid),
+        ),
         remember: jest.fn((lid: string, phone: string | null) => {
+          unreported.delete(lid);
           map.set(lid, phone);
           return Promise.resolve(true);
         }),
         rememberIfUnknown: jest.fn((lid: string, phone: string) => {
-          if (!map.has(lid)) map.set(lid, phone);
+          if (!map.has(lid)) {
+            map.set(lid, phone);
+            unreported.add(lid);
+          }
           return Promise.resolve(true);
         }),
       };
@@ -2471,6 +2509,59 @@ describe('BaileysSessionStore', () => {
       const s = new BaileysSessionStore(lidStore, 'sess-1');
       expect(s.resolvePhone('555@lid')).toBeNull();
       expect(s.resolvePhone('666@lid')).toBeNull();
+    });
+
+    it('does not route chat state, twins, or deletion marks through an unreported lidStore pair', async () => {
+      const fakeChatState = new FakeChatStateStore();
+      // Mirrors LidMappingStoreService for an unreported pair: getCached returns it for display,
+      // while resolveLid and lidsForPhone exclude unreported rows.
+      const lidStore: LidMappingStore = {
+        getCached: lid => (lid === '111' ? '628999' : undefined),
+        resolveLid: () => null,
+        lidsForPhone: () => [],
+        findPhoneForLid: () => Promise.resolve(null),
+        findLidsForPhone: () => Promise.resolve([]),
+        remember: () => Promise.resolve(true),
+      };
+      const s = new BaileysSessionStore(lidStore, 'sess-1', fakeChatState);
+
+      // Display lookup still surfaces the cached phone number.
+      expect(s.resolvePhone('111@lid')).toBe('628999');
+      // Chat twin matching must ignore unreported pairs.
+      expect(s.chatTwins('111@lid')).not.toContain('628999@s.whatsapp.net');
+
+      // Archiving and deleting 111@lid must NOT touch 628999@s.whatsapp.net.
+      s.upsertChats([{ id: '628999@s.whatsapp.net', conversationTimestamp: 1_700_000_100 }]);
+      s.upsertChats([{ id: '111@lid', archived: true, conversationTimestamp: 1_700_000_200 }]);
+      expect(fakeChatState.get('sess-1', '111@lid')?.archived).toBe(true);
+      expect(fakeChatState.get('sess-1', '628999@s.whatsapp.net')).toBeUndefined();
+
+      s.removeChats(['111@lid']);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(fakeChatState.get('sess-1', '111@lid')?.deletedAt).toBeTruthy();
+      expect(fakeChatState.get('sess-1', '628999@s.whatsapp.net')?.deletedAt ?? null).toBeNull();
+      expect(s.listChats().map(c => c.id)).toEqual(['628999@c.us']);
+    });
+
+    it('isolates in-session unreported display mappings from chat state routing until confirmed', () => {
+      const fakeChatState = new FakeChatStateStore();
+      const lidStore = makeFakeLidStore();
+      const s = new BaileysSessionStore(lidStore, 'sess-1', fakeChatState);
+
+      s.addLidMappings([{ lid: '222@lid', pn: '628888@s.whatsapp.net' }], false);
+      expect(s.resolvePhone('222@lid')).toBe('628888');
+      expect(s.chatTwins('222@lid')).not.toContain('628888@s.whatsapp.net');
+      expect(s.chatTwins('628888@s.whatsapp.net')).not.toContain('222@lid');
+
+      s.upsertChats([{ id: '628888@s.whatsapp.net', conversationTimestamp: 1_700_000_100 }]);
+      s.upsertChats([{ id: '222@lid', archived: true, conversationTimestamp: 1_700_000_200 }]);
+      expect(fakeChatState.get('sess-1', '222@lid')?.archived).toBe(true);
+      expect(fakeChatState.get('sess-1', '628888@s.whatsapp.net')).toBeUndefined();
+
+      // Once confirmed (isReported=true), the pair becomes a confirmed twin symmetrically.
+      s.addLidMappings([{ lid: '222@lid', pn: '628888@s.whatsapp.net' }], true);
+      expect(s.chatTwins('222@lid')).toContain('628888@s.whatsapp.net');
+      expect(s.chatTwins('628888@s.whatsapp.net')).toContain('222@lid');
     });
   });
 
@@ -2744,5 +2835,662 @@ describe('BaileysSessionStore', () => {
         Date.now = origNow;
       }
     });
+  });
+});
+
+/** The fake above with its writes held until {@link release}, as the real store's queue holds them. */
+class HeldChatStateStore implements ChatStateStore {
+  readonly inner = new FakeChatStateStore();
+  private held: Array<() => void> = [];
+  get(s: string, c: string): ChatStateValue | undefined {
+    return this.inner.get(s, c);
+  }
+  chatIds(s: string): string[] {
+    return this.inner.chatIds(s);
+  }
+  remember(s: string, c: string, patch: Partial<ChatStateValue>, create?: boolean): Promise<void> {
+    return this.hold(() => this.inner.remember(s, c, patch, create));
+  }
+  fold(s: string, c: string, twins: string[], patch: Partial<ChatStateValue>, create?: boolean): Promise<void> {
+    return this.hold(() => this.inner.fold(s, c, twins, patch, create));
+  }
+  reload(): Promise<void> {
+    return Promise.resolve();
+  }
+  clearSession(): Promise<void> {
+    return Promise.resolve();
+  }
+  forget(s: string, chatIds: string[]): Promise<void> {
+    return this.inner.forget(s, chatIds);
+  }
+  refreshSession(): Promise<void> {
+    return Promise.resolve();
+  }
+  /** Lands the oldest held write, as the real store's queue lands one write of a chat at a time. */
+  releaseNext(): void {
+    this.held.shift()?.();
+  }
+  private hold(write: () => Promise<void>): Promise<void> {
+    return new Promise<void>(resolve =>
+      this.held.push(() => {
+        void write();
+        resolve();
+      }),
+    );
+  }
+}
+
+describe('BaileysSessionStore chat updates (chat.update)', () => {
+  const SID = 'sess-1';
+  const PHONE = '628111@s.whatsapp.net';
+  const LID = '484848@lid';
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  let fake: FakeChatStateStore;
+  let events: ChatUpdateEvent[];
+  beforeEach(() => {
+    fake = new FakeChatStateStore();
+    events = [];
+  });
+  const newStore = (store: ChatStateStore = fake) =>
+    new BaileysSessionStore(undefined, SID, store, event => events.push(event));
+  // A decoded proto.Conversation: the fields default to null on the prototype, own keys came on the wire.
+  const historyChat = (own: Record<string, unknown>) =>
+    Object.assign(Object.create({ archived: null, pinned: null, muteEndTime: null }) as object, {
+      id: PHONE,
+      name: 'Alice',
+      ...own,
+    }) as Record<string, unknown>;
+
+  it('reports a live mute with its end in ms, once its write has landed', async () => {
+    const s = newStore();
+    const end = Date.now() + 3_600_000;
+    s.upsertChats([{ id: PHONE, muteEndTime: end }]);
+    expect(events).toEqual([]);
+    await flush();
+    expect(events).toEqual([{ chatId: '628111@c.us', muted: true, muteExpiration: end, archived: false }]);
+  });
+
+  it('reports a mute with no end as muteExpiration 0, and a lengthened mute again', async () => {
+    const s = newStore();
+    const end = Date.now() + 3_600_000;
+    s.upsertChats([{ id: PHONE, muteEndTime: end }]);
+    s.upsertChats([{ id: PHONE, muteEndTime: -1 }]);
+    await flush();
+    expect(events.map(e => e.muteExpiration)).toEqual([end, 0]);
+  });
+
+  it('reports an unmute (null) as not muted, with no expiry at all', async () => {
+    const s = newStore();
+    s.upsertChats([{ id: PHONE, muteEndTime: -1, archived: true }]);
+    s.upsertChats([{ id: PHONE, muteEndTime: null }]);
+    await flush();
+    expect(events).toHaveLength(2);
+    expect(events[1]).toEqual({ chatId: '628111@c.us', muted: false, archived: true });
+    expect(events[1]).not.toHaveProperty('muteExpiration');
+  });
+
+  it('reports archive and unarchive, each with the mute it leaves in place', async () => {
+    const s = newStore();
+    s.upsertChats([{ id: PHONE, muteEndTime: -1 }]);
+    s.upsertChats([{ id: PHONE, archived: true }]);
+    s.upsertChats([{ id: PHONE, archived: false }]);
+    await flush();
+    expect(events.slice(1)).toEqual([
+      { chatId: '628111@c.us', muted: true, muteExpiration: 0, archived: true },
+      { chatId: '628111@c.us', muted: true, muteExpiration: 0, archived: false },
+    ]);
+  });
+
+  it('still reports a change whose write fails, once', async () => {
+    const failing = new FakeChatStateStore();
+    failing.remember = () => Promise.reject(new Error('database away'));
+    newStore(failing).upsertChats([{ id: PHONE, archived: true }]);
+    await flush();
+    expect(events).toEqual([{ chatId: '628111@c.us', muted: false, archived: true }]);
+  });
+
+  it('reports nothing for an update that leaves the state as it was', async () => {
+    const s = newStore();
+    s.upsertChats([{ id: PHONE, archived: true }]);
+    await flush();
+    events.length = 0;
+    // The same archive again, a pin, a name, and the unarchive a message carries for a chat that is not archived.
+    s.upsertChats([{ id: PHONE, archived: true }]);
+    s.upsertChats([{ id: PHONE, pinned: 3 }]);
+    s.upsertChats([{ id: PHONE, name: 'Alice' }]);
+    s.upsertChats([{ id: '628222@s.whatsapp.net', archived: false, readOnly: false }]);
+    // A timed mute that already ran out changes nothing a client can see either.
+    s.upsertChats([{ id: PHONE, muteEndTime: Date.now() - 1000 }]);
+    await flush();
+    expect(events).toEqual([]);
+  });
+
+  it('reports nothing for the state a history chunk brings, which still counts as the state before the next change', async () => {
+    const s = newStore();
+    s.upsertChats([historyChat({ muteEndTime: -1, archived: true })], true);
+    s.upsertChats([historyChat({})], true);
+    await flush();
+    expect(events).toEqual([]);
+    expect(fake.get(SID, PHONE)).toMatchObject({ muteEndTime: -1, archived: true });
+    s.upsertChats([{ id: PHONE, archived: false }]);
+    await flush();
+    expect(events).toEqual([{ chatId: '628111@c.us', muted: true, muteExpiration: 0, archived: false }]);
+  });
+
+  it('lets a history chunk fill only the state no app-state action carried, as it tells the state at pairing', async () => {
+    const s = newStore();
+    s.upsertChats([firstSync({ id: PHONE, muteEndTime: -1 })]);
+    s.upsertChats([{ id: PHONE, pinned: 2 }]);
+    s.upsertChats([{ id: PHONE, pinned: null }]);
+    await flush();
+    events.length = 0;
+    // The chat's chunk comes late, from before the unpin, and with the mute the phone held when the history was cut.
+    s.upsertChats([historyChat({ muteEndTime: null, pinned: 1, archived: true, conversationTimestamp: 100 })], true);
+    await flush();
+    expect(events).toEqual([]);
+    expect(fake.get(SID, PHONE)).toMatchObject({ muteEndTime: -1, pinned: false, archived: true });
+    expect(s.listChats()).toEqual([
+      expect.objectContaining({ id: '628111@c.us', muted: true, pinned: false, archived: true }),
+    ]);
+    // The next change is told over what the chat now holds.
+    s.upsertChats([{ id: PHONE, muteEndTime: null }]);
+    await flush();
+    expect(events).toEqual([{ chatId: '628111@c.us', muted: false, archived: true }]);
+  });
+
+  it('keeps a persisted state over a history chunk after a restart, and fills what it never saw', async () => {
+    newStore().upsertChats([{ id: PHONE, archived: false }]);
+    await flush();
+    const restarted = newStore();
+    restarted.upsertChats([historyChat({ archived: true, muteEndTime: -1, conversationTimestamp: 100 })], true);
+    await flush();
+    expect(events).toEqual([]);
+    expect(fake.get(SID, PHONE)).toMatchObject({ archived: false, muteEndTime: -1 });
+  });
+
+  it("lets the history of a later link tell the state an earlier link left, never this link's own", async () => {
+    newStore().upsertChats([{ id: PHONE, archived: false }]);
+    await flush();
+    const writtenAt = fake.get(SID, PHONE)!.updatedAt!;
+    // The same link, restarted: what it wrote is newer than its history.
+    const restarted = newStore();
+    restarted.setLinkedAt(writtenAt - 1);
+    restarted.upsertChats([historyChat({ archived: true, conversationTimestamp: 100 })], true);
+    await flush();
+    expect(fake.get(SID, PHONE)).toMatchObject({ archived: false });
+    // Linked again once its credentials were lost: the new link's history is newer than what the old one wrote.
+    const relinked = newStore();
+    relinked.setLinkedAt(writtenAt + 1);
+    relinked.upsertChats([historyChat({ archived: true, conversationTimestamp: 100 })], true);
+    await flush();
+    expect(fake.get(SID, PHONE)).toMatchObject({ archived: true });
+    expect(events).toEqual([]);
+  });
+
+  it('counts, of a chat kept under two spellings, only what this link wrote against its history', async () => {
+    const K = (chatId: string) => `${SID}\u0000${chatId}`;
+    fake.rows.set(K(LID), {
+      muteEndTime: null,
+      archived: true,
+      pinned: false,
+      updatedAt: 1000,
+      observed: ['archived'],
+    });
+    fake.rows.set(K(PHONE), {
+      muteEndTime: null,
+      archived: false,
+      pinned: true,
+      updatedAt: 3000,
+      observed: ['pinned'],
+    });
+    const s = newStore();
+    s.addLidMappings([{ lid: LID, pn: PHONE }]);
+    s.setLinkedAt(2000);
+    s.upsertChats([historyChat({ archived: false, pinned: false, conversationTimestamp: 100 })], true);
+    await flush();
+    // The archive came from the earlier link and yields to this link's history; the pin is this link's own.
+    expect(fake.get(SID, PHONE)).toMatchObject({ archived: false, pinned: true });
+    expect(fake.get(SID, LID)).toBeUndefined();
+  });
+
+  it('compares a change with the one before it while the store has not yet written that one', async () => {
+    const held = new HeldChatStateStore();
+    const listed: Array<boolean | undefined> = [];
+    const s: BaileysSessionStore = new BaileysSessionStore(undefined, SID, held, event => {
+      events.push(event);
+      listed.push(s.listChats()[0]?.muted);
+    });
+    s.upsertChats([{ id: PHONE, muteEndTime: -1 }]);
+    s.upsertChats([{ id: PHONE, muteEndTime: null }]);
+    await flush();
+    // Nothing is reported before its write lands, so a listing read on the event agrees with it.
+    expect(events).toEqual([]);
+    held.releaseNext();
+    await flush();
+    held.releaseNext();
+    await flush();
+    expect(events.map(e => e.muted)).toEqual([true, false]);
+    expect(listed).toEqual([true, false]);
+  });
+
+  it('reports a change under the other spelling of a chat against the state kept under the first', async () => {
+    const s = newStore();
+    // Muted under the lid while its phone was unknown, which lists the chat under the lid.
+    s.upsertChats([{ id: LID, muteEndTime: -1 }]);
+    await flush();
+    expect(events).toEqual([{ chatId: '484848@lid', muted: true, muteExpiration: 0, archived: false }]);
+    s.addLidMappings([{ lid: LID, pn: PHONE }]);
+    s.upsertChats([{ id: PHONE, muteEndTime: null }]);
+    await flush();
+    expect(events[1]).toEqual({ chatId: '484848@lid', muted: false, archived: false });
+  });
+
+  it('reports a change under the other spelling against the first while the first is not yet written', async () => {
+    const held = new HeldChatStateStore();
+    const s = newStore(held);
+    s.upsertChats([{ id: LID, muteEndTime: -1 }]);
+    s.addLidMappings([{ lid: LID, pn: PHONE }]);
+    s.upsertChats([{ id: PHONE, muteEndTime: null }]);
+    held.releaseNext();
+    held.releaseNext();
+    await flush();
+    expect(events.map(e => [e.chatId, e.muted])).toEqual([
+      ['484848@lid', true],
+      ['484848@lid', false],
+    ]);
+  });
+
+  it('reports a change under the other spelling against the row the first left, across a restart', async () => {
+    newStore().upsertChats([{ id: LID, muteEndTime: -1 }]);
+    await flush();
+    events.length = 0;
+    const restarted = newStore();
+    restarted.addLidMappings([{ lid: LID, pn: PHONE }]);
+    restarted.upsertChats([{ id: PHONE, muteEndTime: null }]);
+    await flush();
+    expect(events).toEqual([{ chatId: '628111@c.us', muted: false, archived: false }]);
+  });
+
+  it('names a chat as the listing does, a lid chat by its lid once the lid resolves, as its messages are', async () => {
+    const s = newStore();
+    s.addLidMappings([{ lid: LID, pn: PHONE }]);
+    s.upsertChats([{ id: LID, name: 'Alice', conversationTimestamp: 100 }]);
+    s.upsertChats([{ id: LID, archived: true }]);
+    // Synced under the phone, the change still names the row the chat is listed under.
+    s.upsertChats([{ id: PHONE, muteEndTime: -1 }]);
+    await flush();
+    expect(events).toEqual([
+      { chatId: '484848@lid', muted: false, archived: true },
+      { chatId: '484848@lid', muted: true, muteExpiration: 0, archived: true },
+    ]);
+    expect(s.listChats()).toEqual([expect.objectContaining({ id: '484848@lid', phone: '628111', archived: true })]);
+  });
+
+  it('reports a chat listed under both spellings under each, and an unlisted chat as its update names it', async () => {
+    const s = newStore();
+    s.addLidMappings([{ lid: LID, pn: PHONE }]);
+    s.upsertChats([
+      { id: PHONE, name: 'Alice', conversationTimestamp: 100 },
+      { id: LID, name: 'Alice', conversationTimestamp: 200 },
+    ]);
+    s.upsertChats([{ id: LID, archived: true }]);
+    s.upsertChats([{ id: '628333@s.whatsapp.net', archived: true }]);
+    await flush();
+    expect(events.map(e => e.chatId)).toEqual(['484848@lid', '628111@c.us', '628333@c.us']);
+  });
+
+  it('reports a deleted muted chat as neither muted nor archived, as a chat a message re-creates starts', async () => {
+    const s = newStore();
+    s.upsertChats([{ id: PHONE, name: 'Alice', conversationTimestamp: 100, muteEndTime: -1, archived: true }]);
+    s.upsertChats([{ id: '628222@s.whatsapp.net', name: 'Bob', conversationTimestamp: 100 }]);
+    await flush();
+    events.length = 0;
+    // One event deletes a muted chat by both its spellings, and a chat with no state, which is not reported.
+    s.addLidMappings([{ lid: LID, pn: PHONE }]);
+    s.removeChats([PHONE, LID, '628222@s.whatsapp.net']);
+    expect(events).toEqual([]);
+    await flush();
+    expect(events).toEqual([{ chatId: '628111@c.us', muted: false, archived: false }]);
+    events.length = 0;
+    const later = Math.ceil(Date.now() / 1000) + 60;
+    s.recordMessage({
+      key: { remoteJid: PHONE, fromMe: false, id: 'NEW' },
+      message: { conversation: 'hi' },
+      messageTimestamp: later,
+    });
+    s.upsertChats([{ id: PHONE, muteEndTime: -1 }]);
+    await flush();
+    expect(events).toEqual([{ chatId: '628111@c.us', muted: true, muteExpiration: 0, archived: false }]);
+  });
+
+  // The mapping table answers a lookup late: a deletion's reset has landed by then, a later change has not been told yet.
+  it('tells a deleted chat reset before a later archive of the chat, though the mapping table answers late', async () => {
+    let answer: (lids: string[]) => void = () => undefined;
+    const lidStore = {
+      getCached: jest.fn(() => undefined),
+      resolveLid: jest.fn(() => null),
+      lidsForPhone: jest.fn(() => []),
+      findPhoneForLid: jest.fn(() => Promise.resolve(null)),
+      findLidsForPhone: jest.fn(() => new Promise<string[]>(resolve => (answer = resolve))),
+      remember: jest.fn(() => Promise.resolve(true)),
+    };
+    const s = new BaileysSessionStore(lidStore, SID, fake, event => events.push(event));
+    s.upsertChats([{ id: PHONE, name: 'Alice', conversationTimestamp: 100, archived: true }]);
+    await flush();
+    events.length = 0;
+
+    s.removeChats([PHONE]);
+    await flush();
+    expect(lidStore.findLidsForPhone).toHaveBeenCalled();
+    // The chat is re-created and archived again while the deletion still waits on the table.
+    s.recordMessage({
+      key: { remoteJid: PHONE, fromMe: false, id: 'NEW' },
+      message: { conversation: 'hi' },
+      messageTimestamp: Math.ceil(Date.now() / 1000) + 60,
+    });
+    s.upsertChats([{ id: PHONE, archived: true }]);
+    await flush();
+    answer([]);
+    await flush();
+
+    expect(events).toEqual([
+      { chatId: '628111@c.us', muted: false, archived: false },
+      { chatId: '628111@c.us', muted: false, archived: true },
+    ]);
+  });
+
+  it('tells each deleted chat reset as its own write lands, not once every chat of the event is written', async () => {
+    const OTHER = '628222@s.whatsapp.net';
+    const slow = new FakeChatStateStore();
+    const fold = slow.fold.bind(slow);
+    let land: () => void = () => undefined;
+    slow.fold = (s, c, twins, patch, create) =>
+      c === OTHER
+        ? new Promise<void>(resolve => (land = () => resolve(fold(s, c, twins, patch, create))))
+        : fold(s, c, twins, patch, create);
+    const s = newStore(slow);
+    s.upsertChats([
+      { id: PHONE, name: 'Alice', conversationTimestamp: 100, archived: true },
+      { id: OTHER, name: 'Bob', conversationTimestamp: 100, archived: true },
+    ]);
+    await flush();
+    events.length = 0;
+
+    s.removeChats([PHONE, OTHER]);
+    await flush();
+    // The first chat is re-created and archived again while the write of the other is still queued.
+    s.recordMessage({
+      key: { remoteJid: PHONE, fromMe: false, id: 'NEW' },
+      message: { conversation: 'hi' },
+      messageTimestamp: Math.ceil(Date.now() / 1000) + 60,
+    });
+    s.upsertChats([{ id: PHONE, archived: true }]);
+    await flush();
+    expect(events).toEqual([
+      { chatId: '628111@c.us', muted: false, archived: false },
+      { chatId: '628111@c.us', muted: false, archived: true },
+    ]);
+
+    land();
+    await flush();
+    expect(events.slice(2)).toEqual([{ chatId: '628222@c.us', muted: false, archived: false }]);
+  });
+
+  // A first-sync update the event buffer released without its chat still carries Baileys' condition.
+  const firstSync = (update: NonNullable<Parameters<BaileysSessionStore['upsertChats']>[0]>[number]) =>
+    Object.assign({ ...update }, { conditional: () => undefined });
+
+  it('keeps first-sync state released without its chat quietly, listing a chat only for a state it shows', async () => {
+    const s = newStore();
+    const GROUP = '120363@g.us';
+    const GONE = '628444@s.whatsapp.net';
+    const OLD = '628555@s.whatsapp.net';
+    s.upsertChats([
+      firstSync({ id: PHONE, archived: true }),
+      firstSync({ id: GROUP, muteEndTime: -1 }),
+      // Defaults and a timed mute that has run out hold nothing: no row, no listing.
+      firstSync({ id: GONE, archived: false }),
+      firstSync({ id: GONE, muteEndTime: null }),
+      firstSync({ id: GONE, pinned: null }),
+      firstSync({ id: OLD, muteEndTime: Date.now() - 60_000 }),
+    ]);
+    await flush();
+    expect(events).toEqual([]);
+    expect(fake.get(SID, PHONE)).toMatchObject({ archived: true });
+    expect(fake.get(SID, GROUP)).toMatchObject({ muteEndTime: -1 });
+    expect(fake.get(SID, GONE)).toBeUndefined();
+    expect(fake.get(SID, OLD)).toBeUndefined();
+    const listed = (store: BaileysSessionStore) =>
+      store
+        .listChats()
+        .map(c => [c.id, c.muted, c.archived])
+        .sort();
+    // Listed as a chat with a persisted state is, and so after a restart.
+    expect(listed(s)).toEqual([
+      ['120363@g.us', true, false],
+      ['628111@c.us', false, true],
+    ]);
+    expect(listed(newStore())).toEqual(listed(s));
+    // The chat's next change is told over that state.
+    s.upsertChats([{ id: PHONE, muteEndTime: -1 }]);
+    await flush();
+    expect(events).toEqual([{ chatId: '628111@c.us', muted: true, muteExpiration: 0, archived: true }]);
+  });
+
+  it('applies first-sync state to the chat listed under it or its other spelling, quietly', async () => {
+    const s = newStore();
+    s.addLidMappings([{ lid: LID, pn: PHONE }]);
+    s.upsertChats([{ id: LID, name: 'Alice', conversationTimestamp: 100 }]);
+    s.upsertChats([firstSync({ id: PHONE, muteEndTime: -1 }), firstSync({ id: LID, archived: true })]);
+    await flush();
+    expect(events).toEqual([]);
+    expect(s.listChats()).toEqual([expect.objectContaining({ id: '484848@lid', muted: true, archived: true })]);
+    expect(s.listChats()[0]).not.toHaveProperty('conditional');
+  });
+
+  it('reports a deleted chat listed only by its persisted state under the id the listing gave it', async () => {
+    newStore().upsertChats([{ id: PHONE, muteEndTime: -1 }]);
+    await flush();
+    events.length = 0;
+    const restarted = newStore();
+    restarted.addLidMappings([{ lid: LID, pn: PHONE }]);
+    expect(restarted.listChats().map(c => c.id)).toEqual(['628111@c.us']);
+    restarted.removeChats([LID]);
+    await flush();
+    expect(events).toEqual([{ chatId: '628111@c.us', muted: false, archived: false }]);
+  });
+
+  it('reports a group by its own id', async () => {
+    const s = newStore();
+    s.upsertChats([{ id: '120363@g.us', archived: true }]);
+    await flush();
+    expect(events).toEqual([{ chatId: '120363@g.us', muted: false, archived: true }]);
+  });
+
+  it('reports nothing without a chat-state store, as the listing then has no state to report either', async () => {
+    const s = new BaileysSessionStore(undefined, SID, undefined, event => events.push(event));
+    s.upsertChats([{ id: PHONE, muteEndTime: -1 }]);
+    await flush();
+    expect(events).toEqual([]);
+  });
+
+  // The patched library stamps each field an app-state action set with the action's time and value; one made before the
+  // device was linked is the account's state, which reports nothing, and one made after it is a change.
+  describe('a field an app-state action set, told by the link time', () => {
+    const LINKED_AT = 1_800_000_000_000;
+    const BEFORE = LINKED_AT - 60_000;
+    const AFTER = LINKED_AT + 60_000;
+    const stamped = <T extends object>(update: T, stamps: Record<string, { at: number; value: unknown }>): T => {
+      const out = { ...update } as Record<string | symbol, unknown>;
+      for (const [field, stamp] of Object.entries(stamps)) out[Symbol.for(`openwa.sync-action.${field}`)] = stamp;
+      return out as T;
+    };
+    const linkedStore = () => {
+      const s = newStore();
+      s.setLinkedAt(LINKED_AT);
+      return s;
+    };
+    afterEach(() => jest.restoreAllMocks());
+
+    it("keeps a state an action made before the link set as the account's, reporting nothing", async () => {
+      const s = linkedStore();
+      s.upsertChats([stamped({ id: PHONE, archived: true }, { archived: { at: BEFORE, value: true } })]);
+      await flush();
+
+      expect(events).toEqual([]);
+      expect(fake.get(SID, PHONE)).toMatchObject({ archived: true });
+    });
+
+    it('takes an action made at the link time itself as a change', async () => {
+      const s = linkedStore();
+      s.upsertChats([stamped({ id: PHONE, archived: true }, { archived: { at: LINKED_AT, value: true } })]);
+      await flush();
+
+      expect(events).toEqual([{ chatId: '628111@c.us', muted: false, archived: true }]);
+    });
+
+    it("takes a field an update changed since an action before the link set it as that update's change", async () => {
+      const s = linkedStore();
+      s.upsertChats([stamped({ id: PHONE, archived: true }, { archived: { at: BEFORE, value: false } })]);
+      await flush();
+
+      expect(events).toEqual([{ chatId: '628111@c.us', muted: false, archived: true }]);
+    });
+
+    it('takes the echo of its own write as a change, though it is dated before the link the phone gave', async () => {
+      const s = linkedStore();
+      // The phone's clock runs ahead of this machine's: the write starts before the link time the phone gave.
+      jest.spyOn(Date, 'now').mockReturnValueOnce(BEFORE);
+      s.noteOwnChatWrite(PHONE, 'archived');
+      jest.restoreAllMocks();
+      s.upsertChats([stamped({ id: PHONE, archived: true }, { archived: { at: BEFORE, value: true } })]);
+      await flush();
+
+      expect(events).toEqual([{ chatId: '628111@c.us', muted: false, archived: true }]);
+    });
+
+    it('reports a live field merged with one set before the link, and only that field', async () => {
+      const s = linkedStore();
+      const end = Date.now() + 3_600_000;
+      s.upsertChats([
+        stamped({ id: PHONE, archived: true, muteEndTime: end }, { archived: { at: BEFORE, value: true } }),
+      ]);
+      await flush();
+      expect(events).toEqual([{ chatId: '628111@c.us', muted: true, muteExpiration: end, archived: true }]);
+
+      // A pin is reported to no client: beside an archive or a mute set before the link, nothing is.
+      events.length = 0;
+      const other = '628222@s.whatsapp.net';
+      s.upsertChats([
+        stamped({ id: other, archived: true, pinned: 2 }, { archived: { at: BEFORE, value: true } }),
+        stamped({ id: other, muteEndTime: -1, pinned: 3 }, { muteEndTime: { at: BEFORE, value: -1 } }),
+      ]);
+      await flush();
+      expect(events).toEqual([]);
+      expect(fake.get(SID, other)).toMatchObject({ archived: true, muteEndTime: -1, pinned: true });
+    });
+
+    it('reports a change made after the link that the event buffer merged into the chat of a history chunk', async () => {
+      const s = linkedStore();
+      s.upsertChats([stamped(historyChat({ archived: true }), { archived: { at: AFTER, value: true } })], true);
+      await flush();
+
+      expect(events).toEqual([{ chatId: '628111@c.us', muted: false, archived: true }]);
+    });
+
+    it("keeps as the chunk's own a field a change after the link set and a later update replaced", async () => {
+      const s = linkedStore();
+      s.upsertChats([stamped(historyChat({ archived: true }), { archived: { at: AFTER, value: false } })], true);
+      await flush();
+
+      expect(events).toEqual([]);
+      expect(fake.get(SID, PHONE)).toMatchObject({ archived: true });
+    });
+
+    it('writes a pin made after the link that a history chunk carries, over the one a write already set', async () => {
+      const s = linkedStore();
+      s.upsertChats([{ id: PHONE, pinned: null }]);
+      await flush();
+      s.upsertChats([stamped(historyChat({ pinned: 1 }), { pinned: { at: AFTER, value: 1 } })], true);
+      await flush();
+
+      expect(fake.get(SID, PHONE)).toMatchObject({ pinned: true });
+    });
+  });
+
+  describe('markDeleted unlink fencing', () => {
+    it('aborts post-await twin forget/fold writes when accountClears advances during LID lookup', async () => {
+      let clears = 0;
+      let releaseLidLookup!: (phone: string | null) => void;
+      const lidStore = {
+        resolveLid: jest.fn().mockReturnValue(null),
+        lidsForPhone: jest.fn().mockReturnValue([]),
+        remember: jest.fn(),
+        rememberMany: jest.fn(),
+        findPhoneForLid: jest.fn(() => new Promise<string | null>(resolve => (releaseLidLookup = resolve))),
+        findLidsForPhone: jest.fn().mockResolvedValue([]),
+      } as unknown as LidMappingStore;
+
+      const s = new BaileysSessionStore(lidStore, SID, fake, undefined, undefined, () => clears);
+      const forgetSpy = jest.spyOn(fake, 'forget');
+      const foldSpy = jest.spyOn(fake, 'fold');
+
+      // Delete under LID; phone twin is unknown in memory and resolved asynchronously via lidStore.
+      s.removeChats([LID]);
+      expect(foldSpy).toHaveBeenCalledTimes(1);
+      foldSpy.mockClear();
+
+      // Simulate an unlink while findPhoneForLid is still in flight, plus a newly learned mapping.
+      clears += 1;
+      s.addLidMappings([{ lid: LID, pn: PHONE }]);
+      releaseLidLookup('628111');
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      expect(forgetSpy).not.toHaveBeenCalled();
+      expect(foldSpy).not.toHaveBeenCalled();
+    });
+
+    it('still forgets missed persisted twins when no unlink happened during LID lookup', async () => {
+      const clears = 0;
+      const lidStore = {
+        resolveLid: jest.fn().mockReturnValue(null),
+        lidsForPhone: jest.fn().mockReturnValue([]),
+        remember: jest.fn(),
+        rememberMany: jest.fn(),
+        findPhoneForLid: jest.fn().mockResolvedValue('628111'),
+        findLidsForPhone: jest.fn().mockResolvedValue([]),
+      } as unknown as LidMappingStore;
+
+      const s = new BaileysSessionStore(lidStore, SID, fake, undefined, undefined, () => clears);
+      const forgetSpy = jest.spyOn(fake, 'forget');
+
+      s.removeChats([LID]);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await new Promise<void>(resolve => setImmediate(resolve));
+
+      expect(clears).toBe(0);
+      expect(forgetSpy).toHaveBeenCalledWith(SID, [PHONE]);
+    });
+  });
+});
+
+// WhatsApp writes every id in lower case and Baileys compares servers exactly, so `@G.US` was no group to it.
+describe('BaileysSessionStore.toEngineJid', () => {
+  it.each([
+    ['6281234567890@c.us', '6281234567890@s.whatsapp.net'],
+    ['6281234567890:5@C.US', '6281234567890@s.whatsapp.net'],
+    // WhatsApp Web reads `<n>.0` as the account `<n>`; Baileys would put the suffix in the user part.
+    ['6281234567890.0@c.us', '6281234567890@s.whatsapp.net'],
+    ['6281234567890.0:5@S.WHATSAPP.NET', '6281234567890@s.whatsapp.net'],
+    ['120363401234567890@G.US', '120363401234567890@g.us'],
+    ['628123456789-1600000000@g.us', '628123456789-1600000000@g.us'],
+    ['484848484848@LID', '484848484848@lid'],
+    ['484848484848:5@LID', '484848484848:5@lid'],
+    ['484848484848.0:5@LID', '484848484848:5@lid'],
+    ['120363401234567890@NEWSLETTER', '120363401234567890@newsletter'],
+    ['status@BROADCAST', 'status@broadcast'],
+  ])('hands Baileys %j as %j', (jid, engine) => {
+    expect(new BaileysSessionStore().toEngineJid(jid)).toBe(engine);
   });
 });

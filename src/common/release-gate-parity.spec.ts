@@ -39,14 +39,14 @@ const jobSteps = (file: string, job: string): Step[] => {
 // command `npm run x` when the shell runs one named `<U+00A0>npm` (127).
 const stripBlanks = (text: string): string => text.replace(/^[ \t]+|[ \t]+$/g, '');
 
-// The lines of these scripts that are an npm or npx command. They are compared whole, so they are read
-// exactly; a caller that looks for a name inside them passes the conservative reading.
+// The lines of these scripts that are an npm, npx, or repo node-script gate command. They are compared
+// whole, so they are read exactly; a caller that looks for a name inside them passes the conservative reading.
 const commandLines = (runs: string[], read: (run: string) => string = executableLines): string[] =>
   runs.flatMap(run =>
     read(run)
       .split('\n')
       .map(stripBlanks)
-      .filter(line => /^npx |^npm /.test(line)),
+      .filter(line => /^(?:npx |npm |node scripts\/)/.test(line)),
   );
 
 const gateCommands = (file: string, job: string, read: (run: string) => string = executableLines): string[] =>
@@ -88,10 +88,26 @@ describe('release gate parity (the tag path runs every branch gate)', () => {
   it('the two gates this spec was born from still run on the tag path', () => {
     expect(gateCommands('release.yml', 'lint')).toContain('npm run check:contract-shapes');
     expect(gateCommands('release.yml', 'test')).toContain('npm run test:docs');
-    // The postgres lane names its specs inline, so a spec added to ci.yml alone would otherwise
-    // leave the tag path running a strictly weaker suite than the branch it was cut from.
-    expect(gateCommands('release.yml', 'test-postgres', executableLinesConservative).join(' ')).toContain(
-      'message-list-ordering.pg.spec.ts',
+    // Both branch and tag test-postgres jobs execute the shared PG spec runner and 2-node HA smoke.
+    const pgCommands = gateCommands('release.yml', 'test-postgres', executableLinesConservative);
+    expect(pgCommands).toContain('node scripts/run-pg-specs.mjs');
+    expect(pgCommands).toContain('node scripts/ha-ci-smoke.mjs');
+    const sharedRunner = fs.readFileSync(path.join(__dirname, '..', '..', 'scripts', 'run-pg-specs.mjs'), 'utf8');
+    expect(sharedRunner).toContain('message-list-ordering.pg.spec.ts');
+  });
+
+  it.each(['ci.yml', 'release.yml'])('%s test-postgres provisions pg tools, uuid-ossp in public, and Redis', file => {
+    const runs = jobSteps(file, 'test-postgres')
+      .map(step => executableLinesConservative(step.run ?? ''))
+      .join('\n');
+    expect(runs).toContain('postgresql-client');
+    expect(runs).toContain('CREATE EXTENSION IF NOT EXISTS "uuid-ossp" SCHEMA public;');
+    const workflow = yaml.load(fs.readFileSync(path.join(workflowDir, file), 'utf8')) as {
+      jobs?: Record<string, { services?: Record<string, { image?: string }> }>;
+    };
+    expect(workflow.jobs?.['test-postgres']?.services?.redis?.image).toMatch(/^redis:7-alpine@sha256:[0-9a-f]{64}$/);
+    expect(workflow.jobs?.['test-postgres']?.services?.postgres?.image).toMatch(
+      /^postgres:16-alpine@sha256:[0-9a-f]{64}$/,
     );
   });
 });
@@ -126,14 +142,17 @@ describe('release gate jobs can stop the publish jobs', () => {
   const jobs = (): Record<string, GateJob> =>
     (yaml.load(fs.readFileSync(path.join(workflowDir, 'release.yml'), 'utf8')) as { jobs?: Record<string, GateJob> })
       .jobs ?? {};
-  const GATES = ['lint', 'test', 'test-postgres', 'dashboard', 'scripts-smoke', 'chart', 'build'];
+  const GATES = ['lint', 'audit', 'test', 'test-postgres', 'dashboard', 'scripts-smoke', 'chart', 'build'];
   // The jobs that put the image on the registries and the Release on GitHub.
   const PUBLISHERS = ['docker', 'promote', 'release'];
   const needsOf = (job: GateJob): string[] => (typeof job.needs === 'string' ? [job.needs] : (job.needs ?? []));
   // A job with a condition of its own (always(), failure(), ...) or continue-on-error can run, and
   // succeed, after one of its needs failed, so its needs say nothing about whether it ran on a green tree.
+  // A pure event-name guard (`github.event_name == 'push'`) retains GitHub Actions' implicit `success()`
+  // gate (never running if any upstream need failed or was skipped), so it is not soft.
+  const PUSH_ONLY_IF = "github.event_name == 'push'";
   const isSoft = (job: GateJob | undefined): boolean =>
-    job?.if !== undefined || job?.['continue-on-error'] !== undefined;
+    (job?.if !== undefined && job.if !== PUSH_ONLY_IF) || job?.['continue-on-error'] !== undefined;
   // What a job can only run after: its needs, and theirs wherever the job in between is not soft.
   const closure = (start: string): Set<string> => {
     const seen = new Set<string>();
@@ -269,8 +288,84 @@ describe('release gate jobs can stop the publish jobs', () => {
   it.each(PUBLISHERS)('%s has no condition of its own that lets it run after a failed gate', publisher => {
     const job = jobs()[publisher];
     expect(job).toBeDefined();
-    expect(job.if).toBeUndefined();
+    if (publisher === 'docker') {
+      expect(job.if).toBeUndefined();
+    } else {
+      // promote and release must never run on workflow_dispatch rehearsals, while keeping implicit success().
+      expect(job.if).toBe(PUSH_ONLY_IF);
+    }
     expect(job['continue-on-error']).toBeUndefined();
+  });
+
+  it('workflow_dispatch dry-run can never reach promote, verify-published, or release and cleans up staging', () => {
+    const raw = yaml.load(fs.readFileSync(path.join(workflowDir, 'release.yml'), 'utf8')) as {
+      on?: { workflow_dispatch?: { inputs?: { dry_run?: { default?: unknown; type?: string } } } };
+      jobs?: Record<string, GateJob>;
+    };
+    expect(raw.on?.workflow_dispatch?.inputs?.dry_run).toMatchObject({ type: 'boolean', default: true });
+    expect(raw.jobs?.promote?.if).toBe(PUSH_ONLY_IF);
+    expect(raw.jobs?.release?.if).toBe(PUSH_ONLY_IF);
+    expect(raw.jobs?.['verify-published']?.if).toBe("always() && needs.promote.result == 'success'");
+    const cleanupStep = (raw.jobs?.['cleanup-staging']?.steps ?? []).find(step =>
+      (step.name ?? '').includes('Remove the staging tag'),
+    );
+    const cleanupIf = typeof cleanupStep?.if === 'string' ? cleanupStep.if : '';
+    expect(cleanupIf).toContain("github.event_name == 'workflow_dispatch'");
+    expect(cleanupIf).toContain("needs.promote.result == 'skipped'");
+  });
+
+  it.each(['ci.yml', 'release.yml'])('%s digest-pins all service and helper container images', file => {
+    type ServiceWorkflow = {
+      jobs?: Record<string, { services?: Record<string, { image?: string }>; steps?: GateStep[] }>;
+    };
+    const workflow = yaml.load(fs.readFileSync(path.join(workflowDir, file), 'utf8')) as ServiceWorkflow;
+    const unpinned: string[] = [];
+    for (const [jobName, job] of Object.entries(workflow.jobs ?? {})) {
+      for (const [svcName, svc] of Object.entries(job.services ?? {})) {
+        if (!/@sha256:[0-9a-f]{64}$/.test(svc.image ?? '')) {
+          unpinned.push(`${jobName}.services.${svcName}: ${String(svc.image)}`);
+        }
+      }
+      for (const step of job.steps ?? []) {
+        const run = executableLinesConservative(step.run ?? '');
+        for (const match of run.matchAll(
+          /\b(?:alpine\/helm|ghcr\.io\/yannh\/kubeconform|rhysd\/actionlint):[^\s\\]+/g,
+        )) {
+          if (!/@sha256:[0-9a-f]{64}$/.test(match[0])) {
+            unpinned.push(`${jobName} (${step.name ?? 'step'}): ${match[0]}`);
+          }
+        }
+      }
+    }
+    expect(unpinned).toEqual([]);
+  });
+
+  it('codeql.yml pins all actions to 40-hex SHAs with minimal job-scoped permissions', () => {
+    type CodeqlWorkflow = {
+      permissions?: Record<string, string>;
+      jobs?: Record<
+        string,
+        {
+          permissions?: Record<string, string>;
+          strategy?: { matrix?: { include?: Array<{ language: string }> } };
+          steps?: Array<{ uses?: string }>;
+        }
+      >;
+    };
+    const codeql = yaml.load(fs.readFileSync(path.join(workflowDir, 'codeql.yml'), 'utf8')) as CodeqlWorkflow;
+    expect(codeql.permissions).toEqual({ contents: 'read' });
+    const analyze = codeql.jobs?.analyze;
+    expect(analyze).toBeDefined();
+    expect(analyze?.permissions).toEqual({
+      actions: 'read',
+      contents: 'read',
+      'security-events': 'write',
+    });
+    const languages = (analyze?.strategy?.matrix?.include ?? []).map(entry => entry.language).sort();
+    expect(languages).toEqual(['go', 'java-kotlin', 'javascript-typescript', 'python']);
+    const uses = (analyze?.steps ?? []).map(step => step.uses).filter(Boolean) as string[];
+    expect(uses.length).toBeGreaterThanOrEqual(3);
+    expect(uses.filter(u => !/^[^@\s]+@[0-9a-f]{40}$/.test(u))).toEqual([]);
   });
 
   it.each(PUBLISHERS)('%s waits, directly or through unconditional jobs, for every gate job', publisher => {
@@ -377,7 +472,9 @@ describe('a tag publishes only a commit that main holds', () => {
  */
 describe('one prerelease rule across the GitHub Release and the image channels', () => {
   type ReleaseStep = { uses?: string; run?: string; with?: { prerelease?: string; tags?: string } };
-  const PREDICATE = "contains(github.ref_name, '-')";
+  const PUSH_PREDICATE = "contains(github.ref_name, '-')";
+  const EFFECTIVE_PREDICATE =
+    "contains(github.event_name == 'workflow_dispatch' && steps.pkg.outputs.version || github.ref_name, '-')";
   const steps = (): ReleaseStep[] => {
     const workflow = yaml.load(fs.readFileSync(path.join(workflowDir, 'release.yml'), 'utf8')) as {
       jobs?: Record<string, { steps?: ReleaseStep[] }>;
@@ -388,7 +485,7 @@ describe('one prerelease rule across the GitHub Release and the image channels',
   it('flags the GitHub Release prerelease by the predicate that keeps a tag off X.Y and latest', () => {
     const ghRelease = steps().filter(step => (step.uses ?? '').startsWith('softprops/action-gh-release'));
     expect(ghRelease).toHaveLength(1);
-    expect((ghRelease[0].with?.prerelease ?? '').trim()).toBe(`\${{ ${PREDICATE} }}`);
+    expect((ghRelease[0].with?.prerelease ?? '').trim()).toBe(`\${{ ${PUSH_PREDICATE} }}`);
 
     const tagRules = steps()
       .filter(step => (step.uses ?? '').startsWith('docker/metadata-action'))
@@ -397,7 +494,7 @@ describe('one prerelease rule across the GitHub Release and the image channels',
     const enables = [...tagRules.matchAll(/enable=\$\{\{\s*(.*?)\s*\}\}/g)].map(match => match[1]);
     // Non-vacuity: the X.Y and latest channels are both gated.
     expect(enables.length).toBeGreaterThanOrEqual(2);
-    expect(enables.filter(expr => expr !== `!${PREDICATE}`)).toEqual([]);
+    expect(enables.filter(expr => expr !== `!${EFFECTIVE_PREDICATE}`)).toEqual([]);
 
     // The promote job's own skip for minor tags uses the same '-' test in bash.
     expect(steps().some(step => /\[\[ "\$REF_NAME" == \*-\* \]\]/.test(step.run ?? ''))).toBe(true);
@@ -658,7 +755,7 @@ describe('every npm tree is audited and kept current', () => {
   // carries the root and the dashboard, the npm package is built from the SDK. Exact, so moving a
   // tree from one path to the other is a deliberate edit here.
   it.each([
-    ['release.yml', 'lint', ['', 'dashboard']],
+    ['release.yml', 'audit', ['', 'dashboard']],
     ['js-sdk-release.yml', 'build', ['sdk/javascript']],
   ])('%s %s audits exactly the trees it publishes', (file, job, published) => {
     const audits = releaseAudits(file, job);
@@ -877,7 +974,7 @@ describe('released images carry a verifiable build-provenance attestation', () =
   });
 
   // The signing grant stays on the one job that needs it, away from the build and test jobs.
-  it.each(['docker', 'boot-smoke', 'image-scan'])('%s cannot mint an OIDC token', job => {
+  it.each(['docker-build', 'docker', 'boot-smoke', 'image-scan'])('%s cannot mint an OIDC token', job => {
     expect(jobs()[job]).toBeDefined();
     expect(grant(jobs()[job].permissions, 'id-token')).toBeUndefined();
   });
@@ -937,17 +1034,31 @@ describe('both paths exercise the real engine libraries', () => {
     expect(jobRun('ci.yml', 'docker')).toContain('./scripts/smoke-test-engine-libs.sh');
   });
 
-  it('release.yml loads both engine libraries on both architectures', () => {
-    const run = jobRun('release.yml', 'boot-smoke');
-    expect(run).toContain('./scripts/smoke-test-engine-libs.sh');
-    expect(run).toMatch(/for platform in linux\/amd64 linux\/arm64/);
-    expect(run).toContain('OPENWA_SMOKE_PLATFORM="$platform"');
+  it('release.yml loads both engine libraries natively on both architectures', () => {
+    type BootJob = {
+      'runs-on'?: string;
+      strategy?: { 'fail-fast'?: boolean; matrix?: { arch?: string[] } };
+      steps?: Array<{ name?: string; if?: string; run?: string; env?: Record<string, string> }>;
+    };
+    const workflow = yaml.load(fs.readFileSync(path.join(workflowDir, 'release.yml'), 'utf8')) as {
+      jobs?: Record<string, BootJob>;
+    };
+    const job = workflow.jobs?.['boot-smoke'];
+    expect(job?.['runs-on']).toBe("${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}");
+    expect(job?.strategy?.['fail-fast']).toBe(false);
+    expect(job?.strategy?.matrix?.arch).toEqual(['amd64', 'arm64']);
+    const libs = (job?.steps ?? []).find(step =>
+      executableLinesConservative(step.run ?? '').includes('./scripts/smoke-test-engine-libs.sh'),
+    );
+    expect(libs).toBeDefined();
+    expect(libs?.env?.PLATFORM).toBe('linux/${{ matrix.arch }}');
+    expect(executableLinesConservative(libs?.run ?? '')).toContain('OPENWA_SMOKE_PLATFORM="$PLATFORM"');
   });
 
-  // A failure on one architecture must not hide the other's result: both are probed, the step
-  // still fails, and the boot check after it still runs and reports.
-  it('release.yml probes both architectures and still boots them when one fails', () => {
-    type Step = { name?: string; if?: string; run?: string };
+  // A failure on one architecture must not hide the other's result (fail-fast: false on the matrix),
+  // and the boot check after engine-libs still runs on that leg so its log is not lost.
+  it('release.yml probes both architectures and still boots them when engine-libs fails', () => {
+    type Step = { name?: string; if?: string; run?: string; env?: Record<string, string> };
     const workflow = yaml.load(fs.readFileSync(path.join(workflowDir, 'release.yml'), 'utf8')) as {
       jobs?: Record<string, { steps?: Step[] }>;
     };
@@ -957,52 +1068,79 @@ describe('both paths exercise the real engine libraries', () => {
     expect(libs).toBeGreaterThan(-1);
     expect(boot).toBeGreaterThan(libs);
     expect(steps[boot].if).toBe('${{ !cancelled() }}');
+    expect(steps[boot].env?.PLATFORM).toBe('linux/${{ matrix.arch }}');
+  });
 
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-libs-'));
-    try {
-      fs.mkdirSync(path.join(dir, 'scripts'));
-      const stub = path.join(dir, 'scripts', 'smoke-test-engine-libs.sh');
-      fs.writeFileSync(stub, '#!/bin/sh\necho "$OPENWA_SMOKE_PLATFORM" >> probed\nexit 1\n', { mode: 0o755 });
-      // The runner's default shell for `run:` steps.
-      const result = spawnSync('bash', ['--noprofile', '--norc', '-eo', 'pipefail', '-c', steps[libs].run ?? ''], {
-        cwd: dir,
-        env: { ...process.env, IMAGE: 'img' },
-      });
-      expect(result.status).not.toBe(0);
-      expect(fs.readFileSync(path.join(dir, 'probed'), 'utf8').trim().split('\n')).toEqual([
-        'linux/amd64',
-        'linux/arm64',
-      ]);
-    } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
-    }
+  it('release.yml docker-build resolves a single-line lowercase image name without parsing multiline metadata tags', () => {
+    type Step = { id?: string; name?: string; run?: string; env?: Record<string, string> };
+    const workflow = yaml.load(fs.readFileSync(path.join(workflowDir, 'release.yml'), 'utf8')) as {
+      jobs?: Record<string, { steps?: Step[] }>;
+    };
+    const step = (workflow.jobs?.['docker-build']?.steps ?? []).find(s => s.id === 'image');
+    expect(step).toBeDefined();
+    expect(step?.env?.REPO).toBe('${{ github.repository }}');
+    expect(step?.env?.TAG).toBeUndefined();
+    expect(executableLinesConservative(step?.run ?? '')).toBe('echo "name=ghcr.io/${REPO,,}" >> "$GITHUB_OUTPUT"');
   });
 
   /**
    * Runs scripts/smoke-test-engine-libs.sh against a stub `docker` that records every call. What follows the
-   * image name is what the container would run: a `find` runs on the host inside a synthetic /app (the image's
-   * working directory), the migration CLI prints `listing`, and anything else is only recorded.
+   * image name is what the container would run: a `find` runs on the host inside a synthetic /app (and
+   * synthetic /usr/local/...) directory, `node --run` prints `listing`, and anything else is only recorded.
    */
+  const pinnedArm64Major =
+    fs
+      .readFileSync(path.join(__dirname, '..', '..', 'Dockerfile'), 'utf8')
+      .match(/^ARG EXPECTED_ARM64_CHROMIUM_MAJOR=(\d+)$/m)?.[1] ?? '';
+
   const smokeAgainstStubDocker = (
-    options: { platform?: string; layout?: (app: string) => void; listing?: string } = {},
+    options: {
+      platform?: string;
+      daemonArch?: 'amd64' | 'arm64';
+      chromium?: string;
+      layout?: (app: string) => void;
+      listing?: string;
+    } = {},
   ): { status: number | null; stderr: string; runs: string[] } => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-libs-docker-'));
     try {
       const app = path.join(dir, 'app');
       fs.mkdirSync(path.join(app, 'node_modules', '.bin'), { recursive: true });
+      fs.mkdirSync(path.join(app, 'usr', 'local', 'lib', 'node_modules'), { recursive: true });
+      fs.mkdirSync(path.join(app, 'usr', 'local', 'bin'), { recursive: true });
       options.layout?.(app);
       const calls = path.join(dir, 'calls');
       fs.writeFileSync(
         path.join(dir, 'docker'),
         [
           '#!/bin/sh',
-          'if [ "$1" = version ]; then echo amd64; exit 0; fi',
+          'if [ "$1" = version ]; then printf "%s\\n" "${DOCKER_DAEMON_ARCH:-amd64}"; exit 0; fi',
           `printf '%s\\n@@end@@\\n' "$*" >> '${calls}'`,
           'while [ "$#" -gt 0 ] && [ "$1" != img ]; do shift; done',
           'if [ "$#" -gt 0 ]; then shift; fi',
           'case "$1" in',
-          `  find) cd '${app}' && exec "$@" ;;`,
-          '  npm) printf "%s" "$MIGRATION_LISTING" ;;',
+          '  find)',
+          `    cd '${app}'`,
+          '    n=$#',
+          '    i=0',
+          '    while [ "$i" -lt "$n" ]; do',
+          '      arg=$1',
+          '      shift',
+          '      case "$arg" in',
+          `        /usr/local/*) set -- "$@" '${app}'"$arg" ;;`,
+          '        *) set -- "$@" "$arg" ;;',
+          '      esac',
+          '      i=$((i + 1))',
+          '    done',
+          '    out=$("$@") || exit $?',
+          `    if [ -n "$out" ]; then printf '%s\\n' "$out" | sed "s|^${app}||"; fi`,
+          '    ;;',
+          '  node)',
+          '    if [ "$2" = --run ]; then printf "%s" "$MIGRATION_LISTING"; fi',
+          '    ;;',
+          '  dpkg-query)',
+          '    printf "%s\\n" "$CHROMIUM_VERSION"',
+          '    ;;',
           'esac',
           '',
         ].join('\n'),
@@ -1014,6 +1152,8 @@ describe('both paths exercise the real engine libraries', () => {
         ...process.env,
         PATH: `${dir}:${process.env.PATH}`,
         OPENWA_SMOKE_IMAGE: 'img',
+        DOCKER_DAEMON_ARCH: options.daemonArch ?? 'amd64',
+        CHROMIUM_VERSION: options.chromium ?? `${pinnedArm64Major}.0.8078.149-1~deb12u1`,
         MIGRATION_LISTING: options.listing ?? `${esc}[4m[ ] AddMessageStatus1770108659848${esc}[24m\n`,
       };
       delete env.OPENWA_SMOKE_PLATFORM;
@@ -1038,26 +1178,59 @@ describe('both paths exercise the real engine libraries', () => {
   ])('the engine library smoke on %s launches the browser: %s', (platform, launches) => {
     const { status, runs } = smokeAgainstStubDocker({ platform });
     expect(status).toBe(0);
-    expect(runs).toHaveLength(4);
+    expect(runs).toHaveLength(platform === 'linux/arm64' ? 5 : 4);
     const browser = runs[1];
     expect(browser).toContain("require('whatsapp-web.js')");
     if (platform) expect(browser).toContain(`--platform ${platform}`);
     if (launches) {
       expect(browser).toContain('.launch(');
+      expect(browser).toContain('--enable-features=IdbSqliteOnDiskRollout:stage/UseLevelDbForNewStores');
+      expect(browser).toContain('.indexeddb.leveldb');
     } else {
       expect(browser).not.toContain('.launch(');
       expect(browser).toContain('--version');
     }
   });
 
+  it('the engine library smoke on linux/arm64 refuses a chromium major other than the Dockerfile pin', () => {
+    const nextMajor = String(Number(pinnedArm64Major) + 1);
+    const { status, stderr } = smokeAgainstStubDocker({
+      daemonArch: 'arm64',
+      platform: 'linux/arm64',
+      chromium: `${nextMajor}.0.1-1~deb12u1`,
+    });
+    expect(status).toBe(1);
+    expect(stderr).toContain(`chromium major is '${nextMajor}', the Dockerfile pins '${pinnedArm64Major}'`);
+  });
+
+  it('the engine library smoke on an arm64 host refuses a chromium major other than the Dockerfile pin without OPENWA_SMOKE_PLATFORM', () => {
+    const nextMajor = String(Number(pinnedArm64Major) + 1);
+    const { status, stderr } = smokeAgainstStubDocker({
+      daemonArch: 'arm64',
+      chromium: `${nextMajor}.0.1-1~deb12u1`,
+    });
+    expect(status).toBe(1);
+    expect(stderr).toContain(`chromium major is '${nextMajor}', the Dockerfile pins '${pinnedArm64Major}'`);
+  });
+
+  it('the engine library smoke on linux/arm64 passes when the chromium major matches the Dockerfile pin', () => {
+    const { status, runs } = smokeAgainstStubDocker({
+      daemonArch: 'arm64',
+      platform: 'linux/arm64',
+    });
+    expect(status).toBe(0);
+    expect(runs).toHaveLength(5);
+    expect(runs[4]).toContain('dpkg-query');
+  });
+
   // The image is built per platform, so the toolchain check and the migration CLI run on each, an
   // emulated one included.
   it.each([undefined, 'linux/amd64', 'linux/arm64'])(
-    'the engine library smoke on %s checks the toolchain and runs the migration CLI',
+    'the engine library smoke on %s checks the toolchain, global npm removal, and runs the migration CLI',
     platform => {
       const [toolchain, migrations] = smokeAgainstStubDocker({ platform }).runs.slice(2);
-      expect(toolchain).toContain('find node_modules node_modules/.bin');
-      expect(migrations).toContain('npm run --silent migration:show:prod');
+      expect(toolchain).toContain('find node_modules node_modules/.bin /usr/local/lib/node_modules /usr/local/bin');
+      expect(migrations).toContain('node --run migration:show:prod');
       if (platform) {
         expect(toolchain).toContain(`--platform ${platform}`);
         expect(migrations).toContain(`--platform ${platform}`);
@@ -1066,7 +1239,8 @@ describe('both paths exercise the real engine libraries', () => {
   );
 
   // npm ci --omit=dev keeps typescript and ts-node (devDependencies that valibot and typeorm list as optional
-  // peers), so the Dockerfile removes both with their bin links and the smoke proves it on the built image.
+  // peers), so the Dockerfile removes both with their bin links and strips global npm/npx/corepack,
+  // and the smoke proves it on the built image.
   // A bin link left behind by a removal that stopped halfway is dangling, which a plain existence test misses.
   const danglingBin = (app: string, name: string, target: string): void =>
     fs.symlinkSync(target, path.join(app, 'node_modules', '.bin', name));
@@ -1092,6 +1266,35 @@ describe('both paths exercise the real engine libraries', () => {
       'a dangling ts-node-esm link',
       'node_modules/.bin/ts-node-esm',
       app => danglingBin(app, 'ts-node-esm', '../ts-node/dist/bin-esm.js'),
+    ],
+    [
+      'the global npm package',
+      '/usr/local/lib/node_modules/npm',
+      app => fs.mkdirSync(path.join(app, 'usr', 'local', 'lib', 'node_modules', 'npm')),
+    ],
+    [
+      'the global npm binary link',
+      '/usr/local/bin/npm',
+      app => fs.symlinkSync('../lib/node_modules/npm/bin/npm-cli.js', path.join(app, 'usr', 'local', 'bin', 'npm')),
+    ],
+    [
+      'the global npx binary link',
+      '/usr/local/bin/npx',
+      app => fs.symlinkSync('../lib/node_modules/npm/bin/npx-cli.js', path.join(app, 'usr', 'local', 'bin', 'npx')),
+    ],
+    [
+      'the global corepack package',
+      '/usr/local/lib/node_modules/corepack',
+      app => fs.mkdirSync(path.join(app, 'usr', 'local', 'lib', 'node_modules', 'corepack')),
+    ],
+    [
+      'the global corepack binary link',
+      '/usr/local/bin/corepack',
+      app =>
+        fs.symlinkSync(
+          '../lib/node_modules/corepack/dist/corepack.js',
+          path.join(app, 'usr', 'local', 'bin', 'corepack'),
+        ),
     ],
   ];
 

@@ -11,6 +11,8 @@ import {
   type SendIdempotencyService,
 } from '../../../modules/message/idempotency/send-idempotency.service';
 import {
+  ALBUM_MAX_ITEMS,
+  ALBUM_MIN_ITEMS,
   CHAT_ID_MAX_LENGTH,
   CUSTOM_PREVIEW_DESCRIPTION_MAX_LENGTH,
   CUSTOM_PREVIEW_TITLE_MAX_LENGTH,
@@ -30,6 +32,7 @@ import {
 } from '../../../modules/message/dto/message-actions.dto';
 import { MessageDirection } from '../../../modules/message/entities/message.entity';
 import { MESSAGE_REFERENCE_MAX_LENGTH, MESSAGE_TYPE_MAX_LENGTH } from '../../../modules/message/message-window';
+import { NAME_MAX_LENGTH } from '../../../modules/template/dto/template.dto';
 import { chatIdSchema, chatJidSchema } from '../chat-id-schema';
 import { defineTool, refuseUnknownArguments, sessionIdSchema, type AnyToolDescriptor } from '../tool-descriptor';
 
@@ -42,6 +45,7 @@ const sessionId = sessionIdSchema;
 const quotedMessageIdSchema = z
   .string()
   .min(1)
+  .max(CHAT_ID_MAX_LENGTH)
   .optional()
   .describe(
     'Quote an earlier message, making this send a reply. Engine-specific: whatsapp-web.js takes ' +
@@ -49,6 +53,17 @@ const quotedMessageIdSchema = z
   );
 
 const mediaUrl = (label: string) => z.string().optional().describe(`${label} URL (http/https)`);
+
+/** One photo of an album, as the REST DTO bounds it: no quote and no mentions. */
+const albumItemSchema = z
+  .strictObject({
+    url: mediaUrl('Photo'),
+    base64: z.string().optional().describe('Base64-encoded photo data'),
+    mimetype: z.string().optional().describe('MIME type, an image type (required when using base64)'),
+    filename: z.string().max(MEDIA_FILENAME_MAX_LENGTH).optional(),
+    caption: z.string().max(MEDIA_CAPTION_MAX_LENGTH).optional(),
+  })
+  .refine(item => hasValidMediaUrl(item), { error: MEDIA_URL_MESSAGE, path: ['url'] });
 
 /** The filters of the REST message list. Its service validates them again, so these only bound the input. */
 const MESSAGE_CURSOR_MAX_LENGTH = 128;
@@ -137,7 +152,7 @@ const linkPreviewSchema = z
  * syntax. It is declared on each of those schemas, so an agent reads it in the published input, and acted on by
  * withSendIdempotency below.
  */
-const idempotencyKeySchema = z
+export const idempotencyKeySchema = z
   .string()
   .max(IDEMPOTENCY_KEY_MAX_LENGTH)
   .regex(IDEMPOTENCY_KEY_PATTERN, 'must be 1-255 visible ASCII characters')
@@ -153,6 +168,7 @@ const idempotencyKeySchema = z
 const SEND_IDEMPOTENT_TOOLS: ReadonlySet<string> = new Set([
   'MessageSendText',
   'MessageSendImage',
+  'MessageSendAlbum',
   'MessageSendVideo',
   'MessageSendAudio',
   'MessageSendDocument',
@@ -171,7 +187,10 @@ const SEND_IDEMPOTENT_TOOLS: ReadonlySet<string> = new Set([
  * a tool call and is refused as reused, not replayed. A call without a key runs untouched; with a key and no
  * store the call is refused, never sent unclaimed.
  */
-function withSendIdempotency(tool: AnyToolDescriptor, store: SendIdempotencyService | undefined): AnyToolDescriptor {
+export function withSendIdempotency(
+  tool: AnyToolDescriptor,
+  store: SendIdempotencyService | undefined,
+): AnyToolDescriptor {
   return {
     ...tool,
     handler: async (input, apiKey, chatScope, signal) => {
@@ -290,7 +309,7 @@ export function messageTools(message: MessageService, idempotency?: SendIdempote
       inputSchema: z.object({
         sessionId,
         chatId: chatIdSchema.describe('Chat JID containing the message'),
-        messageId: z.string().min(1).describe('Message ID to get reactions for'),
+        messageId: z.string().min(1).max(CHAT_ID_MAX_LENGTH).describe('Message ID to get reactions for'),
       }),
       handler: input => message.getMessageReactions(input.sessionId, input.chatId, input.messageId),
     }),
@@ -353,6 +372,27 @@ export function messageTools(message: MessageService, idempotency?: SendIdempote
           quotedMessageId: input.quotedMessageId,
           mentions: input.mentions,
         }),
+    }),
+    defineTool({
+      name: 'MessageSendAlbum',
+      chatScope: ['chatId'],
+      description:
+        `Send ${ALBUM_MIN_ITEMS} to ${ALBUM_MAX_ITEMS} photos as one album to a contact or group (Baileys only). If it fails with ` +
+        'ALBUM_PARTIALLY_SENT, do not send the whole album again: check the chat first. Requires OPERATOR role.',
+      tier: 'write',
+      requiredRole: ApiKeyRole.OPERATOR,
+      sessionScoped: true,
+      inputSchema: z.object({
+        sessionId,
+        chatId: chatJidSchema.describe('Chat JID'),
+        items: z
+          .array(albumItemSchema)
+          .min(ALBUM_MIN_ITEMS)
+          .max(ALBUM_MAX_ITEMS)
+          .describe('The photos, in the order they are sent'),
+        idempotencyKey: idempotencyKeySchema,
+      }),
+      handler: input => message.sendAlbum(input.sessionId, { chatId: input.chatId, items: input.items }),
     }),
     defineTool({
       name: 'MessageSendVideo',
@@ -553,8 +593,8 @@ export function messageTools(message: MessageService, idempotency?: SendIdempote
       inputSchema: z.object({
         sessionId,
         chatId: chatJidSchema.describe('Chat JID'),
-        templateId: z.string().optional().describe('Template UUID'),
-        templateName: z.string().optional().describe('Template name slug'),
+        templateId: z.string().max(CHAT_ID_MAX_LENGTH).optional().describe('Template UUID'),
+        templateName: z.string().max(NAME_MAX_LENGTH).optional().describe('Template name slug'),
         vars: z
           .record(z.string(), z.string())
           .optional()
@@ -584,7 +624,7 @@ export function messageTools(message: MessageService, idempotency?: SendIdempote
       inputSchema: z.object({
         sessionId,
         chatId: chatJidSchema.describe('Chat JID'),
-        quotedMessageId: z.string().min(1).describe('ID of the message to quote/reply to'),
+        quotedMessageId: z.string().min(1).max(CHAT_ID_MAX_LENGTH).describe('ID of the message to quote/reply to'),
         text: z.string().min(1).max(MESSAGE_TEXT_MAX_LENGTH).describe('Reply text content'),
         mentions: mentionsSchema,
         idempotencyKey: idempotencyKeySchema,
@@ -608,7 +648,7 @@ export function messageTools(message: MessageService, idempotency?: SendIdempote
         sessionId,
         fromChatId: chatJidSchema.describe('Source chat JID'),
         toChatId: chatJidSchema.describe('Destination chat JID'),
-        messageId: z.string().min(1).describe('ID of the message to forward'),
+        messageId: z.string().min(1).max(CHAT_ID_MAX_LENGTH).describe('ID of the message to forward'),
         idempotencyKey: idempotencyKeySchema,
       }),
       handler: input =>
@@ -629,7 +669,7 @@ export function messageTools(message: MessageService, idempotency?: SendIdempote
       inputSchema: z.object({
         sessionId,
         chatId: chatJidSchema.describe('Chat JID containing the message'),
-        messageId: z.string().min(1).describe('ID of the message to react to'),
+        messageId: z.string().min(1).max(CHAT_ID_MAX_LENGTH).describe('ID of the message to react to'),
         emoji: z
           .string()
           .max(REACTION_EMOJI_MAX_LENGTH)

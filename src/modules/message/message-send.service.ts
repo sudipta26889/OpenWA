@@ -5,11 +5,29 @@ import { markNothingSent } from '../../common/errors/engine-not-sent.error';
 import { handOverSend, isHandOverRefusal } from './idempotency/run-idempotent-send';
 import { mergeSentMetadata, updateMessageMetadata } from './message-metadata';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, LessThan, Not, Repository, QueryDeepPartialEntity, type FindOptionsSelect } from 'typeorm';
+import {
+  In,
+  IsNull,
+  LessThan,
+  Not,
+  Repository,
+  QueryDeepPartialEntity,
+  type FindManyOptions,
+  type FindOptionsSelect,
+} from 'typeorm';
+import { warmFind } from '../../database/off-thread-reads';
 import { SessionService, linkPreviewDefault } from '../session/session.service';
 import { MessageProjector } from '../session/message-projector.service';
 import { EngineRegistry } from '../../engine/engine-registry.service';
-import { SendTextMessageDto, SendMediaMessageDto, SendAudioMessageDto, MessageResponseDto } from './dto';
+import { AlbumPartialSendError } from './album-partial-send.error';
+import {
+  SendTextMessageDto,
+  SendMediaMessageDto,
+  SendAudioMessageDto,
+  SendAlbumMessageDto,
+  MessageResponseDto,
+  AlbumResponseDto,
+} from './dto';
 import { SendTemplateMessageDto } from './dto/send-template.dto';
 import { assertBase64WithinMediaCap, resolveMediaBody, stripBase64DataUri } from './media-cap.util';
 import { clientFacingSsrfError } from '../../common/media/client-facing-ssrf-error';
@@ -24,6 +42,7 @@ import {
 import { Message, MessageDirection, MessageEngineRef, MessageStatus } from './entities/message.entity';
 import { HookManager, applySendingGate } from '../../core/hooks';
 import { SendPacingService, SettleAdmission, countsTowardSendBreaker } from './send-pacing.service';
+import type { AlbumProgress } from '../../engine/interfaces/whatsapp-engine.interface';
 import { TemplateService } from '../template/template.service';
 import { renderedLength, renderTemplate, TemplateRenderError } from '../../common/utils/template-render';
 import { createLogger } from '../../common/services/logger.service';
@@ -33,6 +52,7 @@ import { isUniqueViolation } from '../../common/utils/db-errors';
 import { ChatMediaArchiveService } from '../chat-media/chat-media-archive.service';
 import { LidMappingStoreService } from '../../engine/identity/lid-mapping-store.service';
 import { resolveJidCandidates } from '../../engine/identity/jid-candidates';
+import { sendChatId } from '../../engine/identity/wa-id';
 import { captureSessionWrites, SessionWriteScope } from '../../common/utils/session-write-scope';
 import { MEDIA_MESSAGE_TYPES, OMITTED_MEDIA } from '../session/message-row.mapper';
 import { provablyDifferent } from '../session/message-mutation-guard';
@@ -77,6 +97,16 @@ function addressedRef(filed: string, engineChatId: string | undefined): MessageE
   return engineChatId && provablyDifferent(filed, engineChatId)
     ? { chatId: engineChatId, direction: MessageDirection.OUTGOING, addressed: true }
     : undefined;
+}
+
+/** `input` with the chat it sends to (`chatId`, or a forward's `toChatId`) in the form {@link sendChatId} files it. */
+function withSendChatId<T extends object>(input: T): T {
+  const target = input as { chatId?: unknown; toChatId?: unknown };
+  const field = typeof target.chatId === 'string' ? 'chatId' : 'toChatId';
+  const chatId = target[field];
+  return typeof chatId === 'string' && sendChatId(chatId) !== chatId
+    ? { ...input, [field]: sendChatId(chatId) }
+    : input;
 }
 
 /** Columns a sender changed in memory after its PENDING insert (see MessageSendService.persistSentState). */
@@ -218,6 +248,21 @@ export interface SaveOutgoingMessageData {
   createdAt?: Date;
 }
 
+/** One photo of an album as the gate left it, and the media the engine is handed. */
+interface AlbumPhoto {
+  input: SendMediaMessageDto;
+  media: MediaInput;
+}
+
+/** How far an album got: its header's id once a photo started, the row of the photo going out, and what went out. */
+interface AlbumDelivery {
+  albumId?: string;
+  row?: Message;
+  /** The photo never reached the engine: its row could not be written, or the session was retired meanwhile. */
+  rowRefused?: boolean;
+  sent: Array<{ index: number; messageId: string }>;
+}
+
 /**
  * Outbound sends are executed directly against the WhatsApp engine, not via a BullMQ queue.
  *
@@ -292,11 +337,11 @@ export class MessageSendService {
    * fire-and-forget handlers stay covered), holds an echo-origin barrier across the engine call and
    * records `result.id` BEFORE releasing it so early `message_create` echoes always see the mark.
    */
-  private async runEngineSend(
+  private async runEngineSend<T extends MessageResult | { albumId: string }>(
     sessionId: string,
     initiatedDuringMessageSent: boolean,
-    invoke: () => Promise<MessageResult>,
-  ): Promise<MessageResult> {
+    invoke: () => Promise<T>,
+  ): Promise<T> {
     // Every sender reaches the engine here, so a keyed send's claim records the hand-over at this one point.
     await handOverSend();
     if (!initiatedDuringMessageSent) {
@@ -305,7 +350,7 @@ export class MessageSendService {
     const release = this.hookManager?.beginEchoOriginSend?.(sessionId);
     try {
       const result = await invoke();
-      if (result.id) {
+      if ('id' in result && result.id) {
         this.hookManager?.markEchoOrigin?.(sessionId, result.id);
       }
       return result;
@@ -425,7 +470,11 @@ export class MessageSendService {
     // `toChatId` — without the fallback a forward skipped the cold-reachout gate entirely, while
     // its persisted row still drained the cold budget. Edit carries a chatId too; the edited
     // message's own row already makes that chat warm, so the gate is a no-op there.
-    const target = input as { chatId?: string; toChatId?: string };
+    const routed = withSendChatId(input);
+    const target = routed as { chatId?: string; toChatId?: string };
+    const written = input as { chatId?: string; toChatId?: string };
+    const chatId = target.chatId ?? target.toChatId;
+    const writtenAs = written.chatId ?? written.toChatId;
     const lifetime = captureSessionWrites(
       this.messageRepository.manager?.connection ?? this.messageRepository,
       sessionId,
@@ -436,12 +485,14 @@ export class MessageSendService {
     // row it never counts, and holding it would refuse the caller's next send near the cap.
     let persisted = false;
     try {
-      release = await this.pacing.assertSendAllowed(sessionId, target.chatId ?? target.toChatId, {
-        whilePreparing: true,
-      });
+      release = await this.pacing.assertSendAllowed(
+        sessionId,
+        chatId,
+        writtenAs === chatId ? { whilePreparing: true } : { whilePreparing: true, writtenAs },
+      );
       if (release) lifetime.onRetire(release);
       lifetime.assertCurrent();
-      const finalDto = await applySendingGate(this.hookManager, sessionId, type, input, 'MessageService');
+      const finalDto = await applySendingGate(this.hookManager, sessionId, type, routed, 'MessageService');
       lifetime.assertCurrent();
       const engine = this.getEngine(sessionId);
       const prepared = prepare?.(finalDto) as P;
@@ -488,46 +539,58 @@ export class MessageSendService {
       throw error;
     }
     try {
-      // Only failures that say something about the account's standing feed the breaker: adapters also
-      // raise client-fault and engine-state errors from inside this call (a blocked media URL, an
-      // unsupported capability, a disconnected socket), and counting those let a client sending bad
-      // requests trip the breaker on a healthy session.
-      if (countsTowardSendBreaker(error)) {
-        this.pacing.recordSendFailure(sessionId);
-        // The same classification picks the failures worth a log line. Otherwise an engine-side failure
-        // leaves only Nest's generic `[ExceptionsHandler]` line, with no session, chat or message type to
-        // correlate it with.
-        this.logger.warn(`Send failed in the engine (${type})`, {
-          sessionId,
-          chatId: message.chatId,
-          messageId: message.id,
-          error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
-          // An EnginePageError keeps the full in-page summary (stack, own properties) here only.
-          ...(error instanceof Error && error.cause instanceof Error ? { cause: error.cause.message } : {}),
-        });
-      }
-      await this.saveFailedMessage(message);
-      // Sanitize the hook payload: an SSRF block's raw .message names the resolved internal address
-      // (a recon/DNS-rebind oracle); the client-facing throw below already maps it to a generic
-      // message via clientFacingSsrfError, and the message:failed hook must not expose more than the
-      // client sees. Now that every media/extended sender routes here, this is the chokepoint that
-      // keeps SSRF detail out of plugin hands (bulk does the same via sanitizeBatchError).
-      const hookError =
-        error instanceof SsrfBlockedError
-          ? SSRF_BLOCKED_CLIENT_MESSAGE
-          : error instanceof Error
-            ? error.message
-            : String(error);
-      await this.hookManager.execute(
-        'message:failed',
-        { sessionId, error: hookError, input, type },
-        { sessionId, source: 'MessageService' },
-      );
+      await this.reportSendFailure(sessionId, type, error, input, message.chatId, message);
       throw clientFacingSsrfError(error);
     } catch (failure) {
       // HTTP status alone cannot prove whether an engine accepted the message before failing.
       throw markEngineSendFailure(failure);
     }
+  }
+
+  /** What every failed engine send records: the breaker and its log line, the FAILED row if one exists, the hook. */
+  private async reportSendFailure(
+    sessionId: string,
+    type: string,
+    error: unknown,
+    input: unknown,
+    chatId: string,
+    row?: Message,
+  ): Promise<void> {
+    // Only failures that say something about the account's standing feed the breaker: adapters also
+    // raise client-fault and engine-state errors from inside this call (a blocked media URL, an
+    // unsupported capability, a disconnected socket), and counting those let a client sending bad
+    // requests trip the breaker on a healthy session.
+    if (countsTowardSendBreaker(error)) {
+      this.pacing.recordSendFailure(sessionId);
+      // The same classification picks the failures worth a log line. Otherwise an engine-side failure
+      // leaves only Nest's generic `[ExceptionsHandler]` line, with no session, chat or message type to
+      // correlate it with.
+      this.logger.warn(`Send failed in the engine (${type})`, {
+        sessionId,
+        chatId,
+        messageId: row?.id,
+        error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+        // An EnginePageError keeps the full in-page summary (stack, own properties) here only.
+        ...(error instanceof Error && error.cause instanceof Error ? { cause: error.cause.message } : {}),
+      });
+    }
+    if (row) await this.saveFailedMessage(row);
+    // Sanitize the hook payload: an SSRF block's raw .message names the resolved internal address
+    // (a recon/DNS-rebind oracle); the client-facing answer already maps it to a generic
+    // message via clientFacingSsrfError, and the message:failed hook must not expose more than the
+    // client sees. Now that every media/extended sender routes here, this is the chokepoint that
+    // keeps SSRF detail out of plugin hands (bulk does the same via sanitizeBatchError).
+    const hookError =
+      error instanceof SsrfBlockedError
+        ? SSRF_BLOCKED_CLIENT_MESSAGE
+        : error instanceof Error
+          ? error.message
+          : String(error);
+    await this.hookManager.execute(
+      'message:failed',
+      { sessionId, error: hookError, input, type },
+      { sessionId, source: 'MessageService' },
+    );
   }
 
   /**
@@ -593,6 +656,165 @@ export class MessageSendService {
       },
       initiatedDuringMessageSent,
     );
+  }
+
+  /**
+   * One request, one message per photo. Each photo passes the pacing governor, then the `message:sending` gate, all
+   * before anything goes out, so a refusal of either sends nothing. A photo's row is written just before the photo
+   * goes out. A failure once the album's header is out is answered 409 ALBUM_PARTIALLY_SENT.
+   */
+  async sendAlbum(sessionId: string, request: SendAlbumMessageDto): Promise<AlbumResponseDto> {
+    const initiatedDuringMessageSent = this.isInitiatedDuringMessageSent();
+    const dto = withSendChatId(request);
+    const lifetime = captureSessionWrites(
+      this.messageRepository.manager?.connection ?? this.messageRepository,
+      sessionId,
+    );
+    // The pacing admissions still held, by photo: each is spent once its photo has a row, and given back otherwise.
+    const admissions: Array<SettleAdmission | undefined> = [];
+    const spend = (index: number): void => {
+      admissions[index]?.(true);
+      admissions[index] = undefined;
+    };
+    try {
+      // Nothing is handed to the engine while the album is gated, whatever fails: a keyed send frees its key.
+      const gated = await this.gateAlbum(sessionId, dto, request.chatId, lifetime, admissions).catch(
+        (error: unknown) => {
+          throw markNothingSent(error);
+        },
+      );
+      return await this.deliverAlbum(sessionId, dto.chatId, gated, lifetime, spend, initiatedDuringMessageSent);
+    } finally {
+      for (const release of admissions) release?.(false);
+      lifetime.close();
+    }
+  }
+
+  /** Every photo's admission, then every photo's gate and media, before anything goes out. */
+  private async gateAlbum(
+    sessionId: string,
+    dto: SendAlbumMessageDto,
+    writtenAs: string,
+    lifetime: SessionWriteScope,
+    admissions: Array<SettleAdmission | undefined>,
+  ): Promise<{ engine: IWhatsAppEngine; photos: AlbumPhoto[] }> {
+    const opts = writtenAs === dto.chatId ? { whilePreparing: true } : { whilePreparing: true, writtenAs };
+    for (const index of dto.items.keys()) {
+      const release = await this.pacing.assertSendAllowed(sessionId, dto.chatId, opts);
+      admissions[index] = release;
+      if (release) lifetime.onRetire(release);
+      lifetime.assertCurrent();
+    }
+    // Each photo is gated as a single image send would be; the gate keeps every one in the album's chat.
+    const inputs: SendMediaMessageDto[] = [];
+    for (const item of dto.items) {
+      const input: SendMediaMessageDto = { ...item, chatId: dto.chatId };
+      inputs.push(await applySendingGate(this.hookManager, sessionId, 'image', input, 'MessageService'));
+      lifetime.assertCurrent();
+    }
+    const engine = this.getEngine(sessionId);
+    return { engine, photos: inputs.map(input => ({ input, media: this.buildMediaInput(input) })) };
+  }
+
+  private async deliverAlbum(
+    sessionId: string,
+    chatId: string,
+    { engine, photos }: { engine: IWhatsAppEngine; photos: AlbumPhoto[] },
+    lifetime: SessionWriteScope,
+    spend: (index: number) => void,
+    initiatedDuringMessageSent: boolean,
+  ): Promise<AlbumResponseDto> {
+    const state: AlbumDelivery = { sent: [] };
+    const messages: MessageResponseDto[] = [];
+    // Held per photo, not for the whole album, so the echo of no other send waits behind these uploads.
+    let releaseEcho: (() => void) | undefined;
+    const progress: AlbumProgress = {
+      beforeTile: async (index, albumId) => {
+        state.albumId = albumId;
+        const { input, media } = photos[index];
+        releaseEcho = initiatedDuringMessageSent ? this.hookManager?.beginEchoOriginSend?.(sessionId) : undefined;
+        try {
+          state.row = await this.saveOutgoingMessage(
+            sessionId,
+            {
+              chatId,
+              body: input.caption || '',
+              type: 'image',
+              metadata: {
+                media: { mimetype: input.mimetype, filename: input.filename, data: media.data },
+                album: { id: albumId, index },
+              },
+            },
+            lifetime,
+          );
+          // As on a single send: a session retired while the row was written sends nothing more.
+          lifetime.assertCurrent();
+        } catch (error) {
+          state.rowRefused = true;
+          throw error;
+        }
+        spend(index);
+      },
+      tileSent: async (index, result) => {
+        if (releaseEcho) {
+          this.hookManager?.markEchoOrigin?.(sessionId, result.id);
+          releaseEcho();
+          releaseEcho = undefined;
+        }
+        const row = state.row!;
+        state.row = undefined;
+        state.sent.push({ index, messageId: result.id });
+        messages.push(await this.persistSentState(row, result));
+      },
+    };
+    try {
+      const media = photos.map(photo => photo.media);
+      const { albumId } = await this.runEngineSend(sessionId, false, () =>
+        engine.sendAlbumMessage(chatId, media, progress),
+      );
+      return { albumId, messages };
+    } catch (error) {
+      return await this.failAlbum(sessionId, chatId, photos, state, error);
+    } finally {
+      releaseEcho?.();
+    }
+  }
+
+  private async failAlbum(
+    sessionId: string,
+    chatId: string,
+    photos: AlbumPhoto[],
+    { albumId, row, rowRefused, sent }: AlbumDelivery,
+    error: unknown,
+  ): Promise<never> {
+    if (isHandOverRefusal(error)) throw error;
+    if (albumId === undefined) {
+      // No photo was started, so the engine's own answer stands, as for a single send.
+      try {
+        const input = { chatId, items: photos.map(photo => photo.input) };
+        await this.reportSendFailure(sessionId, 'album', error, input, chatId);
+        throw clientFacingSsrfError(error);
+      } catch (failure) {
+        throw markEngineSendFailure(failure);
+      }
+    }
+    this.logger.warn('An album failed after its header went out', {
+      sessionId,
+      chatId,
+      albumId,
+      sent: sent.length,
+      of: photos.length,
+      error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    });
+    // As on a single send, a row the database refused is no send failure: no breaker, no `message:failed`.
+    if (!rowRefused) {
+      // Recording the failure must not replace the answer that names what went out. A row left PENDING is reaped.
+      await this.reportSendFailure(sessionId, 'image', error, photos[sent.length]?.input, chatId, row).catch(
+        (reportError: unknown) =>
+          this.logger.warn('Could not record a failed album photo', { sessionId, error: String(reportError) }),
+      );
+    }
+    throw markEngineSendFailure(new AlbumPartialSendError(albumId, sent, photos.length));
   }
 
   async sendImage(sessionId: string, dto: SendMediaMessageDto): Promise<MessageResponseDto> {
@@ -893,7 +1115,9 @@ export class MessageSendService {
       'reply',
       dto,
       async finalDto => {
-        const quotedBody = await this.resolveQuotedBody(sessionId, finalDto.quotedMessageId, finalDto.chatId);
+        // Read under the chat as its caller wrote it, which the gate keeps: an earlier version filed a send to that
+        // spelling under it, and its candidates hold the chat a send files it under now.
+        const quotedBody = await this.resolveQuotedBody(sessionId, finalDto.quotedMessageId, dto.chatId);
         return {
           chatId: finalDto.chatId,
           body: finalDto.text,
@@ -906,8 +1130,9 @@ export class MessageSendService {
     );
 
     // The reply goes where a send to the caller's chat goes; only the check that the quoted message is in that chat
-    // takes the chat an API send it quotes was delivered to.
-    const quotedChatId = await this.engineChatOf(sessionId, finalDto.chatId, finalDto.quotedMessageId);
+    // takes the chat an API send it quotes was delivered to, read as the quoted body is.
+    const routedQuote = await this.engineChatOf(sessionId, dto.chatId, finalDto.quotedMessageId);
+    const quotedChatId = routedQuote === dto.chatId ? finalDto.chatId : routedQuote;
     let result: MessageResult;
     try {
       // Widened only as far as the caller asked, exactly like the send path: a reply with no tags
@@ -981,13 +1206,15 @@ export class MessageSendService {
   ): Promise<MessageResponseDto> {
     // The row carries what is forwarded: the own-send echo that also carries it loses the insert race to this
     // row whenever the send path writes the engine id first, so a placeholder stored here stayed for good.
+    // Plugins read the source chat as a send files it, as they read the destination; the gate pins it, and the
+    // forward still finds and forwards the message in the chat its caller named.
     const { message, finalDto, engine, initiatedDuringMessageSent } = await this.applySendingGate(
       sessionId,
       'forward',
-      dto,
+      { ...dto, fromChatId: sendChatId(dto.fromChatId) },
       async finalDto => ({
         chatId: finalDto.toChatId,
-        ...((await this.storedForwardContent(sessionId, finalDto.fromChatId, finalDto.messageId)) ?? {
+        ...((await this.storedForwardContent(sessionId, dto.fromChatId, finalDto.messageId)) ?? {
           body: '[Forwarded]',
           type: 'forward',
         }),
@@ -995,7 +1222,7 @@ export class MessageSendService {
     );
 
     // Only the engine's check of the forwarded message takes the chat an API send was delivered to.
-    const fromChatId = await this.engineChatOf(sessionId, finalDto.fromChatId, finalDto.messageId);
+    const fromChatId = await this.engineChatOf(sessionId, dto.fromChatId, finalDto.messageId);
     let result: MessageResult;
     try {
       result = await this.runEngineSend(sessionId, initiatedDuringMessageSent, () =>
@@ -1058,6 +1285,8 @@ export class MessageSendService {
         where: chatId
           ? { sessionId, chatId: In([...new Set([chatId, ...expanded])]), waMessageId: quotedMessageId }
           : { sessionId, waMessageId: quotedMessageId },
+        // Only what is stored ahead of the inline media, so the media is not read.
+        select: { id: true, body: true },
       });
       return quoted?.body || '';
     } catch (err) {
@@ -1087,9 +1316,9 @@ export class MessageSendService {
           lidsForPhone: phone => store.findLidsForPhone(phone),
         },
       );
-      const source = await this.messageRepository.findOne({
-        where: { sessionId, chatId: In([...new Set([fromChatId, ...expanded])]), waMessageId: messageId },
-      });
+      const where = { sessionId, chatId: In([...new Set([fromChatId, ...expanded])]), waMessageId: messageId };
+      await warmFind(this.messageRepository, { where });
+      const source = await this.messageRepository.findOne({ where });
       if (!source || source.type === 'revoked') return undefined;
       const { media, poll } = (source.metadata ?? {}) as { media?: Record<string, unknown>; poll?: unknown };
       let copied = typeof media?.data === 'string' && media.data ? media : undefined;
@@ -1155,7 +1384,7 @@ export class MessageSendService {
         ? { id: data.quotedMessageId, body: await this.resolveQuotedBody(sessionId, data.quotedMessageId) }
         : undefined;
       const chatId = data.resolvedChatId ?? data.chatId;
-      if (data.resolvedChatId) this.pacing.rememberResolvedNumber(sessionId, data.chatId, data.resolvedChatId);
+      if (data.resolvedChatId) this.pacing.noteResolvedNumber(sessionId, data.chatId, data.resolvedChatId);
       const engineRef = data.waMessageId ? addressedRef(chatId, data.engineChatId) : undefined;
       const message = this.messageRepository.create({
         sessionId,
@@ -1291,9 +1520,7 @@ export class MessageSendService {
     // else uses.
     const resolved = result.resolvedChatId ? { chatId: result.resolvedChatId, to: result.resolvedChatId } : {};
     // The id the caller wrote holds no row from here on: pacing has to know it is a contact the account knows.
-    if (result.resolvedChatId) {
-      this.pacing.rememberResolvedNumber(message.sessionId, message.chatId, result.resolvedChatId);
-    }
+    if (result.resolvedChatId) this.pacing.noteResolvedNumber(message.sessionId, message.chatId, result.resolvedChatId);
     Object.assign(message, resolved);
     changed = { ...changed, ...resolved };
     // Kept off `message`, which goes to `message:persisted`: written with the id, so the echo of the send, and any
@@ -1381,6 +1608,11 @@ export class MessageSendService {
     return this.rerunRows.has(rowId);
   }
 
+  /** Row ids whose SENT write is currently parked for retry, so the pending reaper can exclude them in SQL. */
+  pendingSentWriteIds(): string[] {
+    return [...this.rerunRows];
+  }
+
   /** A SENT write left the queue: written, forgotten with its session, or given up on (`loss`), which is logged. */
   sentWriteGone(write: SentWrite, loss?: RecoveryLoss): void {
     if (write.kind === 'update') this.rerunRows.delete(write.rowId);
@@ -1412,11 +1644,13 @@ export class MessageSendService {
     const { sessionId, rowId, result, changed, engineRef } = write;
     const sent = sentPatch(changed, result, engineRef);
     try {
+      // Kept for a while, as the database refused it: the row holds the media of the send, and is read whole first.
+      await warmFind(this.messageRepository, { where: { id: rowId } });
       let updated = await this.messageRepository.update({ id: rowId, sessionId, status: MessageStatus.PENDING }, sent);
       if (!updated.affected) {
         updated = await this.messageRepository.update({ id: rowId, sessionId, status: MessageStatus.FAILED }, sent);
       }
-      const row = await this.messageRepository.findOne({ where: { id: rowId } });
+      const row = await this.messageRepository.findOne({ where: { id: rowId }, select: this.allMessageColumns() });
       // The try that landed the write announced nothing, so the row is announced now; not an echo's twin, whose settle
       // announces what survives (keepAsEchoTwin, or the reaper's sweep in reconcileEchoTwins when that one failed).
       if (row && (updated.affected || !row.echoOf)) this.emitPersisted(sessionId, row);
@@ -1504,6 +1738,8 @@ export class MessageSendService {
     const { sessionId, echoOf } = twin;
     const where = { sessionId, waMessageId: echoOf };
     try {
+      // The echo row may hold the media the engine downloaded: every step below reads or rewrites it.
+      await warmFind(this.messageRepository, { where });
       const echo = await this.messageRepository.findOne({ where, select: { id: true, type: true } });
       if (!echo) {
         const claimed = await this.messageRepository.update(
@@ -1538,20 +1774,60 @@ export class MessageSendService {
     }
   }
 
+  /** Select every Message column, including `select: false` columns (`echoOf`, `engineRef`). */
+  private allMessageColumns(): FindOptionsSelect<Message> {
+    const columns = this.messageRepository.metadata?.columns;
+    if (columns?.length) {
+      return Object.fromEntries(columns.map(column => [column.propertyName, true]));
+    }
+    return {
+      id: true,
+      sessionId: true,
+      waMessageId: true,
+      chatId: true,
+      chatName: true,
+      author: true,
+      engineRef: true,
+      echoOf: true,
+      from: true,
+      to: true,
+      body: true,
+      type: true,
+      direction: true,
+      timestamp: true,
+      metadata: true,
+      mediaPath: true,
+      mediaMimetype: true,
+      status: true,
+      createdAt: true,
+    };
+  }
+
   /**
    * The pending reaper's pass over API sends whose merge onto the echo row was left (see settleEchoTwin): the rows
    * with `echoOf` stored before `before`, oldest first, at most `limit`, until `stopped`. Resolves how many settled.
    */
-  async reconcileEchoTwins(before: Date, limit: number, stopped: () => boolean = () => false): Promise<number> {
-    const columns = Object.fromEntries(
-      this.messageRepository.metadata.columns.map(column => [column.propertyName, true]),
-    ) as FindOptionsSelect<Message>;
-    const twins = await this.messageRepository.find({
-      where: { echoOf: Not(IsNull()), createdAt: LessThan(before) },
+  async reconcileEchoTwins(
+    before: Date,
+    limit: number,
+    stopped: () => boolean = () => false,
+    excludedSessionIds: readonly string[] = [],
+  ): Promise<number> {
+    const columns = this.allMessageColumns();
+    const excluded = excludedSessionIds.length > 0 ? [...new Set(excludedSessionIds)] : [];
+    const options: FindManyOptions<Message> = {
+      where: {
+        echoOf: Not(IsNull()),
+        createdAt: LessThan(before),
+        ...(excluded.length > 0 ? { sessionId: Not(In(excluded)) } : {}),
+      },
       select: columns,
       order: { createdAt: 'ASC' },
       take: limit,
-    });
+    };
+    await warmFind(this.messageRepository, options);
+    if (stopped()) return 0;
+    const twins = await this.messageRepository.find(options);
     let settled = 0;
     for (const twin of twins) {
       if (stopped()) break;

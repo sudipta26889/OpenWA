@@ -4,6 +4,7 @@ import {
   AlertCircle,
   Archive,
   ArrowLeft,
+  Bell,
   BellOff,
   Pin,
   CircleDashed,
@@ -44,6 +45,8 @@ interface ChatSidebarProps {
   formatChatTime: (timestamp?: number) => string;
   /** The full-text message search, or null when this key may not search. Shown behind a header toggle. */
   messageSearch?: ReactNode;
+  /** New-message alerts (a tone and a browser notification), turned on and off from the header. */
+  messageAlerts?: { enabled: boolean; onToggle: () => void };
   /** Opens the new-chat panel; absent for a key that cannot write. */
   onNewChat?: () => void;
   /** The new-chat panel, rendered in place of the lists while it is open. */
@@ -240,6 +243,7 @@ function ChatSidebar({
   onComposeStatus,
   formatChatTime,
   messageSearch,
+  messageAlerts,
   onNewChat,
   newChatPanel,
   chatsTab,
@@ -249,11 +253,14 @@ function ChatSidebar({
   const { t } = useTranslation();
   // Posting a status needs an operator key; a read-only key would only reach a 403.
   const { canWrite, scoped } = useRole();
-  // A tab whose list the key may not read (channels:read, status:read) is not offered, nor the Unknown filter, which the
-  // address book decides (contacts:read).
+  // A tab whose list the key may not read (channels:read, status:read) is not offered unless the key may still post
+  // statuses (status:send on Status), nor is the Unknown filter, which the address book decides (contacts:read).
   const deniedPermissions = useDeniedPermissions();
   const tabs = (['chats', 'channels', 'status'] as const).filter(
-    tab => tab === 'chats' || !deniedPermissions.includes(`${tab}:read`),
+    tab =>
+      tab === 'chats' ||
+      !deniedPermissions.includes(`${tab}:read`) ||
+      (tab === 'status' && canWrite && !deniedPermissions.includes('status:send')),
   );
   const filters = deniedPermissions.includes('contacts:read')
     ? CHAT_LIST_FILTERS.filter(filter => filter !== 'unknown')
@@ -297,6 +304,18 @@ function ChatSidebar({
               aria-pressed={showMessageSearch}
             >
               <TextSearch size={22} />
+            </button>
+          )}
+          {messageAlerts && (
+            <button
+              type="button"
+              className={`icon-btn ${messageAlerts.enabled ? 'active' : ''}`}
+              onClick={messageAlerts.onToggle}
+              title={t('chats.alerts.toggle')}
+              aria-label={t('chats.alerts.toggle')}
+              aria-pressed={messageAlerts.enabled}
+            >
+              {messageAlerts.enabled ? <Bell size={22} /> : <BellOff size={22} />}
             </button>
           )}
           {onNewChat && (
@@ -362,8 +381,8 @@ function ChatSidebar({
           )}
         </div>
 
-        {/* Compose a new status — only meaningful on the Status tab. */}
-        {activeTab === 'status' && canWrite && (
+        {/* Compose a new status - only meaningful on the Status tab when status:send is allowed. */}
+        {activeTab === 'status' && canWrite && !deniedPermissions.includes('status:send') && (
           <button type="button" className="btn-primary status-compose-trigger" onClick={onComposeStatus}>
             <Plus size={16} />
             {t('chats.status.compose')}
@@ -527,7 +546,11 @@ function ChatSidebar({
           both engines now have status content. */}
       {activeTab === 'status' && (
         <div className="chats-list">
-          {statusTab.loading ? (
+          {deniedPermissions.includes('status:read') ? (
+            <div className="chats-list-empty">
+              <span>{t('chats.status.readBlocked')}</span>
+            </div>
+          ) : statusTab.loading ? (
             <div className="chats-list-loading">
               <Loader2 className="animate-spin" size={24} />
             </div>

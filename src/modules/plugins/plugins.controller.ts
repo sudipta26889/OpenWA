@@ -202,6 +202,18 @@ export class PluginsController {
   @ApiResponse({ status: 400, description: 'Validation failed, or the body carries a field the DTO does not declare.' })
   @ApiResponse({ status: 404, description: 'Plugin not found' })
   @ApiResponse({ status: 409, description: UNINSTALLING_CONFLICT })
+  @ApiResponse({
+    status: 500,
+    description:
+      "A write that points a net.allowConfigHosts key at another origin first clears the secrets the plugin's " +
+      'instances inherit from it, and that step failed; nothing was changed',
+  })
+  @ApiResponse({
+    status: 503,
+    description:
+      'The database could not serve that step, or on SQLite another database transaction stayed open for 10 s; ' +
+      'nothing was changed, retry',
+  })
   async updateConfig(
     @Param('id') id: string,
     @Body() configDto: PluginConfigDto,
@@ -245,12 +257,12 @@ export class PluginsController {
   @ApiResponse({ status: 400, description: 'Plugin is global (not session-scoped), or the body failed validation' })
   @ApiResponse({ status: 404, description: 'Plugin not found' })
   @ApiResponse({ status: 409, description: UNINSTALLING_CONFLICT })
-  updateSessionConfig(
+  async updateSessionConfig(
     @Param('id') id: string,
     @Param('sessionId') sessionId: string,
     @Body() configDto: PluginConfigDto,
-  ): { success: boolean; message: string } {
-    const result = this.pluginsService.updateSessionConfig(id, sessionId, configDto.config);
+  ): Promise<{ success: boolean; message: string }> {
+    const result = await this.pluginsService.updateSessionConfig(id, sessionId, configDto.config);
     if (result.success) {
       this.record(AuditAction.PLUGIN_CONFIG_UPDATED, id, { fields: Object.keys(configDto.config ?? {}) }, sessionId);
     }
@@ -272,11 +284,11 @@ export class PluginsController {
   @ApiResponse({ status: 404, description: 'Plugin not found' })
   @ApiResponse({ status: 409, description: UNINSTALLING_CONFLICT })
   @ApiResponse({ status: 500, description: 'The plugin registry could not be written; nothing was changed' })
-  updateSessions(@Param('id') id: string, @Body() dto: PluginSessionsDto): PluginDto {
+  async updateSessions(@Param('id') id: string, @Body() dto: PluginSessionsDto): Promise<PluginDto> {
     // This is a full-replacement PUT (setPluginSessions overwrites the entire activeSessions array),
     // so a scoped key must never reach it: sending [] or its own session would delete every other
     // tenant's activation. The @RequireUnrestrictedKey fence above enforces that before the handler runs.
-    const plugin = this.pluginsService.updateSessions(id, dto.sessions);
+    const plugin = await this.pluginsService.updateSessions(id, dto.sessions);
     this.record(AuditAction.PLUGIN_SESSIONS_UPDATED, id, { sessions: dto.sessions });
     return plugin;
   }

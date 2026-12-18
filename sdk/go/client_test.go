@@ -61,8 +61,61 @@ func TestNewValidation(t *testing.T) {
 	if _, err := New("", "key"); err == nil {
 		t.Fatal("expected error for empty baseURL")
 	}
+	if _, err := New("   \n\t", "key"); err == nil {
+		t.Fatal("expected error for whitespace-only baseURL")
+	}
 	if _, err := New("https://x", ""); err == nil {
 		t.Fatal("expected error for empty apiKey")
+	}
+}
+
+func TestNewRefusesBaseURLWithoutHostOrUnparseableWithoutRepeatingIt(t *testing.T) {
+	badURLs := []string{
+		"//h.example",
+		"https:/h.invalid",
+		`https:\h`,
+		`https:\\u:SECRET@h.invalid`,
+		`https://u:SE\CRET@h.invalid`,
+		"https://u:SE/CRET@h.invalid",
+		"https://:8080",
+		"http://my host:2785",
+		"unix:/run/gw.sock",
+		"file:///etc/passwd",
+		"mailto:a@b.com",
+	}
+	for _, raw := range badURLs {
+		lg := &capturingLogger{}
+		_, err := New(raw, "owa_k1_test", WithLogger(lg))
+		if err == nil {
+			t.Fatalf("expected error for invalid baseURL %q", raw)
+		}
+		if !strings.Contains(err.Error(), "must be an absolute URL with a host") {
+			t.Fatalf("unexpected error message for %q: %v", raw, err)
+		}
+		for _, secret := range []string{"SECRET", "CRET", "u:", "h.invalid", "h.example", "8080", "my host", "gw.sock", "passwd", "a@b.com"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error for %q echoed %q: %v", raw, secret, err)
+			}
+		}
+		if len(lg.msgs) != 0 {
+			t.Fatalf("expected no logger output when refusing %q, got %v", raw, lg.msgs)
+		}
+	}
+
+	rt := &recordTransport{status: 200, body: `{"valid":true}`}
+	for _, good := range []string{
+		" https://gw.example \n",
+		"http://localhost:2785/openwa",
+		"https://u:p@gw.example",
+		"HTTP://openwa:2785",
+	} {
+		c, err := New(good, "owa_k1_test", WithTransport(rt), WithInsecureHTTP())
+		if err != nil {
+			t.Fatalf("expected valid baseURL %q to construct: %v", good, err)
+		}
+		if strings.HasPrefix(c.baseURL, " ") || strings.HasSuffix(c.baseURL, "\n") || strings.HasSuffix(c.baseURL, " ") {
+			t.Fatalf("expected trimmed baseURL for %q, got %q", good, c.baseURL)
+		}
 	}
 }
 
@@ -82,13 +135,25 @@ func TestNewTrimsTheKeyAndRefusesAControlCharacterWithoutRepeatingIt(t *testing.
 	if _, err := New("https://x", "correct horse battery"); err != nil {
 		t.Fatalf("a key with an inner space: %v", err)
 	}
-	for _, bad := range []string{"owa_k1_se\ncret", "owa_k1_se\x00cret", "owa_k1_se\x7fcret"} {
-		_, err := New("https://x", bad)
+	for _, tc := range []struct {
+		bad    string
+		leaked string
+	}{
+		{"owa_k1_se\ncret", "cret"},
+		{"owa_k1_se\x00cret", "cret"},
+		{"owa_k1_se\x7fcret", "cret"},
+		{"key\t1", "key"},
+		{"key\u00e9", "key"},
+	} {
+		_, err := New("https://x", tc.bad)
 		if err == nil {
-			t.Fatalf("expected an error for %q", bad)
+			t.Fatalf("expected an error for %q", tc.bad)
 		}
-		if strings.Contains(err.Error(), "cret") {
-			t.Fatalf("the error repeats the key: %v", err)
+		if !strings.Contains(err.Error(), "apiKey") {
+			t.Fatalf("expected error to name apiKey for %q, got: %v", tc.bad, err)
+		}
+		if strings.Contains(err.Error(), tc.leaked) || strings.Contains(err.Error(), tc.bad) {
+			t.Fatalf("the error repeats the key for %q: %v", tc.bad, err)
 		}
 	}
 }
@@ -516,10 +581,19 @@ func TestRetryReplaysPostOnBackpressure(t *testing.T) {
 		status     int
 		retryAfter string
 		key        string
+		do         func(ctx context.Context, c *Client) error
 	}{
-		{"429", 429, "", ""},
-		{"503 keyed send", 503, "", "order-1"},
-		{"503 with Retry-After", 503, "0", ""},
+		{"429", 429, "", "", nil},
+		{"503 keyed send", 503, "", "order-1", nil},
+		{"503 keyed status", 503, "", "order-1", func(ctx context.Context, c *Client) error {
+			_, err := c.Status.SendText(ctx, "s1", SendTextStatusRequest{Text: "y"})
+			return err
+		}},
+		{"503 keyed group create", 503, "", "order-1", func(ctx context.Context, c *Client) error {
+			_, err := c.Groups.Create(ctx, "s1", CreateGroupRequest{Name: "Ops", Participants: []string{"x"}})
+			return err
+		}},
+		{"503 with Retry-After", 503, "0", "", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rt := &statusTransport{status: tc.status, retryAfter: tc.retryAfter}
@@ -532,7 +606,12 @@ func TestRetryReplaysPostOnBackpressure(t *testing.T) {
 				ctx = WithIdempotencyKey(ctx, tc.key)
 			}
 
-			_, err := c.Messages.SendText(ctx, "s1", SendTextRequest{ChatID: "x", Text: "y"})
+			var err error
+			if tc.do != nil {
+				err = tc.do(ctx, c)
+			} else {
+				_, err = c.Messages.SendText(ctx, "s1", SendTextRequest{ChatID: "x", Text: "y"})
+			}
 			if err == nil {
 				t.Fatal("expected an error")
 			}
@@ -546,8 +625,8 @@ func TestRetryReplaysPostOnBackpressure(t *testing.T) {
 // A 503 can answer a write WhatsApp did not confirm (a Baileys send or status
 // post whose query timed out with code 408), so the message may have gone out.
 // Without an Idempotency-Key the gateway cannot tell a replay from a new send,
-// so the POST is issued once. A status post and a route outside the keyed sends
-// carry no header even when the context holds a key.
+// so the POST is issued once. A route outside the keyed sends/status/groups
+// carries no header even when the context holds a key.
 func TestRetryDoesNotReplayPostOn503WithoutIdempotencyKey(t *testing.T) {
 	keyed := WithIdempotencyKey(context.Background(), "order-1")
 	for _, tc := range []struct {
@@ -558,12 +637,16 @@ func TestRetryDoesNotReplayPostOn503WithoutIdempotencyKey(t *testing.T) {
 			_, err := c.Messages.SendText(context.Background(), "s1", SendTextRequest{ChatID: "x", Text: "y"})
 			return err
 		}},
-		{"status post", func(c *Client) error {
-			_, err := c.Status.SendText(keyed, "s1", SendTextStatusRequest{Text: "y"})
+		{"status post without a key", func(c *Client) error {
+			_, err := c.Status.SendText(context.Background(), "s1", SendTextStatusRequest{Text: "y"})
+			return err
+		}},
+		{"group create without a key", func(c *Client) error {
+			_, err := c.Groups.Create(context.Background(), "s1", CreateGroupRequest{Name: "Ops", Participants: []string{"x"}})
 			return err
 		}},
 		{"do on another route", func(c *Client) error {
-			return c.Do(keyed, "POST", "/api/sessions/s1/groups", nil, map[string]string{}, nil)
+			return c.Do(keyed, "POST", "/api/sessions/s1/groups/join", nil, map[string]string{}, nil)
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1382,6 +1465,7 @@ func TestWebhookEventWireValues(t *testing.T) {
 		EventPresenceUpdate:       "presence.update",
 		EventEventResponse:        "event.response",
 		EventPollVote:             "poll.vote",
+		EventChatUpdate:           "chat.update",
 		EventCallAccepted:         "call.accepted",
 		EventCallRejected:         "call.rejected",
 		EventCallMissed:           "call.missed",

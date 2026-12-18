@@ -1,5 +1,6 @@
 import { resolve } from 'path';
 import { normalizeS3KeyPrefix } from '../common/storage/s3-key-prefix';
+import { MAX_RETENTION_DAYS, MAX_RETENTION_HOURS, MAX_RETENTION_MS } from '../common/utils/env-int';
 import { webVersionPinConfigError } from '../engine/wa-web-version';
 import { MAX_BROWSER_SESSION_TTL_MS, MIN_BROWSER_SESSION_TTL_MS } from '../modules/auth/browser-session.util';
 import { namesBundledContainer } from '../modules/docker/bundled-host';
@@ -38,9 +39,12 @@ export function sqliteDataMainPathCollision(config: EnvConfig): string | null {
     const value = config[key];
     return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
   };
-  // Postgres uses a bare database NAME, never a file path — no collision is possible there.
+  // Postgres uses a bare database NAME, never a file path; no SQLite collision is possible when
+  // either connection targets PostgreSQL.
   const dbType = read('DATABASE_TYPE');
   if (dbType !== undefined && dbType !== 'sqlite') return null;
+  const mainDbType = read('MAIN_DATABASE_TYPE');
+  if (mainDbType !== undefined && mainDbType !== 'sqlite') return null;
   const dataDbName = read('DATABASE_NAME') || DATA_DB_DEFAULT_PATH;
   const mainDbPath = read('MAIN_DATABASE_NAME') || MAIN_DB_DEFAULT_PATH;
   if (resolve(dataDbName) === resolve(mainDbPath)) {
@@ -53,12 +57,12 @@ export function sqliteDataMainPathCollision(config: EnvConfig): string | null {
  * POSTGRES_SCHEMA rule shared by boot validation and the Infrastructure save path: a legal,
  * non-reserved, lower-case Postgres identifier. Returns the error message, or null when valid.
  */
-export function postgresSchemaError(schema: string): string | null {
+export function postgresSchemaError(schema: string, envName = 'POSTGRES_SCHEMA'): string | null {
   if (!/^[a-z_][a-z0-9_]{0,62}$/.test(schema)) {
-    return `POSTGRES_SCHEMA must be a valid lower-case Postgres identifier (a lower-case letter or underscore, then lower-case letters/digits/underscores, max 63 chars; got ${JSON.stringify(schema)})`;
+    return `${envName} must be a valid lower-case Postgres identifier (a lower-case letter or underscore, then lower-case letters/digits/underscores, max 63 chars; got ${JSON.stringify(schema)})`;
   }
   if (schema.startsWith('pg_')) {
-    return `POSTGRES_SCHEMA must not use the reserved "pg_" prefix (got ${JSON.stringify(schema)})`;
+    return `${envName} must not use the reserved "pg_" prefix (got ${JSON.stringify(schema)})`;
   }
   return null;
 }
@@ -150,6 +154,11 @@ export function validateEnv(config: EnvConfig): EnvConfig {
   const dbType = rawEnum('DATABASE_TYPE');
   if (dbType && dbType !== 'sqlite' && dbType !== 'postgres') {
     errors.push(`DATABASE_TYPE must be "sqlite" or "postgres" (got ${JSON.stringify(dbType)})`);
+  }
+
+  const mainDbType = rawEnum('MAIN_DATABASE_TYPE');
+  if (mainDbType && mainDbType !== 'sqlite' && mainDbType !== 'postgres') {
+    errors.push(`MAIN_DATABASE_TYPE must be "sqlite" or "postgres" (got ${JSON.stringify(mainDbType)})`);
   }
 
   // Whitelist the registered engine/storage ids so a typo fails fast at boot: an unknown ENGINE_TYPE
@@ -277,6 +286,46 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     }
   }
 
+  if (mainDbType === 'postgres') {
+    for (const [overrideKey, inheritedKey] of [
+      ['MAIN_DATABASE_HOST', 'DATABASE_HOST'],
+      ['MAIN_DATABASE_USERNAME', 'DATABASE_USERNAME'],
+      ['MAIN_DATABASE_PASSWORD', 'DATABASE_PASSWORD'],
+    ] as const) {
+      if (!str(overrideKey) && !str(inheritedKey)) {
+        errors.push(`${overrideKey} (or ${inheritedKey}) is required when MAIN_DATABASE_TYPE=postgres`);
+      }
+    }
+    if (config['MAIN_DATABASE_SYNCHRONIZE'] === 'true') {
+      errors.push(
+        'MAIN_DATABASE_SYNCHRONIZE=true is not allowed with MAIN_DATABASE_TYPE=postgres: the Postgres main connection always runs migrations. Set MAIN_DATABASE_SYNCHRONIZE=false and manage the schema via migrations-main.',
+      );
+    }
+    const rawMainSchema = config.MAIN_DATABASE_SCHEMA;
+    if (typeof rawMainSchema === 'string' && rawMainSchema !== '') {
+      const mainSchemaErr = postgresSchemaError(rawMainSchema, 'MAIN_DATABASE_SCHEMA');
+      if (mainSchemaErr) errors.push(mainSchemaErr);
+    } else if (dbType !== 'postgres') {
+      const inheritedSchema = config.POSTGRES_SCHEMA;
+      if (typeof inheritedSchema === 'string' && inheritedSchema !== '') {
+        const inheritedErr = postgresSchemaError(inheritedSchema);
+        if (inheritedErr) errors.push(inheritedErr);
+      }
+    }
+    const mainDbHost = str('MAIN_DATABASE_HOST') ?? str('DATABASE_HOST');
+    if (
+      !(dbType === 'postgres' && namesBundledContainer('postgres', str('DATABASE_HOST'))) &&
+      config.POSTGRES_BUILTIN === 'true' &&
+      config.DATABASE_SSL === 'true' &&
+      namesBundledContainer('postgres', mainDbHost)
+    ) {
+      errors.push(
+        `DATABASE_SSL=true cannot reach the built-in PostgreSQL container (POSTGRES_BUILTIN=true, MAIN_DATABASE_HOST=${mainDbHost}), ` +
+          'which runs without TLS: set DATABASE_SSL=false where it is set (data/.env.generated, the project .env or the environment)',
+      );
+    }
+  }
+
   const redisTlsError = builtinRedisTlsError(config);
   if (redisTlsError) errors.push(redisTlsError);
   const redisUsernameError = builtinRedisUsernameError(config);
@@ -304,6 +353,7 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     return typeof value === 'string' && value !== '' ? value : undefined;
   });
   checkPort('DATABASE_PORT');
+  checkPort('MAIN_DATABASE_PORT');
   checkPort('REDIS_PORT');
 
   // Other numeric knobs: a non-integer (e.g. `RATE_LIMIT_SHORT_LIMIT=abc`) parses to NaN downstream,
@@ -312,7 +362,7 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     const raw = str(key);
     if (raw === undefined) return;
     const n = DECIMAL_INTEGER.test(raw) ? Number(raw) : NaN;
-    if (!Number.isInteger(n) || n < 0) {
+    if (!Number.isSafeInteger(n) || n < 0) {
       errors.push(`${key} must be a non-negative integer (got "${raw}")`);
     }
   };
@@ -362,7 +412,7 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     const raw = str(key);
     if (raw === undefined) return;
     const n = SIGNED_DECIMAL_INTEGER.test(raw) ? Number(raw) : NaN;
-    if (!Number.isInteger(n)) {
+    if (!Number.isSafeInteger(n)) {
       errors.push(`${key} must be an integer (got "${raw}")`);
     }
   };
@@ -395,22 +445,31 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     'INGRESS_DEDUP_RETENTION_DAYS',
   ]) {
     const days = str(key);
-    if (days !== undefined && Number(days) > 36500) {
-      errors.push(`${key} must be at most 36500 (got "${days}")`);
+    const n = days !== undefined && SIGNED_DECIMAL_INTEGER.test(days) ? Number(days) : NaN;
+    if (Number.isSafeInteger(n) && n > MAX_RETENTION_DAYS) {
+      errors.push(`${key} must be at most ${MAX_RETENTION_DAYS} (got "${days}")`);
     }
   }
   // The same cutoff bound, expressed in hours.
   {
     const hours = str('WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS');
-    if (hours !== undefined && Number(hours) > 36500 * 24) {
-      errors.push(`WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS must be at most ${36500 * 24} (got "${hours}")`);
+    const n = hours !== undefined && DECIMAL_INTEGER.test(hours) ? Number(hours) : NaN;
+    if (Number.isSafeInteger(n) && n > MAX_RETENTION_HOURS) {
+      errors.push(`WEBHOOK_FAILURE_PAYLOAD_RETENTION_HOURS must be at most ${MAX_RETENTION_HOURS} (got "${hours}")`);
     }
   }
-  // The grace windows build the same kind of cutoff (now minus the grace), so they share the cap.
-  for (const key of ['MESSAGE_REAPER_GRACE_MS', 'WEBHOOK_RECONCILE_GRACE_MS', 'INGRESS_RECONCILE_GRACE_MS']) {
+  // Grace windows and lease TTLs build Date cutoffs (now +- duration), so they share the same cap:
+  // past 36500 days SQLite 4-digit year serialization and JS Date bounds break comparisons or throw.
+  for (const key of [
+    'MESSAGE_REAPER_GRACE_MS',
+    'WEBHOOK_RECONCILE_GRACE_MS',
+    'INGRESS_RECONCILE_GRACE_MS',
+    'SESSION_LEASE_TTL_MS',
+  ]) {
     const raw = str(key);
-    if (raw !== undefined && DECIMAL_INTEGER.test(raw) && Number(raw) > 36500 * 86_400_000) {
-      errors.push(`${key} must be at most ${36500 * 86_400_000} ms, 36500 days (got "${raw}")`);
+    const n = raw !== undefined && DECIMAL_INTEGER.test(raw) ? Number(raw) : NaN;
+    if (Number.isSafeInteger(n) && n > MAX_RETENTION_MS) {
+      errors.push(`${key} must be at most ${MAX_RETENTION_MS} ms, ${MAX_RETENTION_DAYS} days (got "${raw}")`);
     }
   }
 
@@ -424,10 +483,10 @@ export function validateEnv(config: EnvConfig): EnvConfig {
           `${key} must be a valid WhatsApp Web version (e.g. "2.3000.1045340097"; got ${JSON.stringify(raw)})`,
         );
       } else {
-        const major = parseInt(match[1], 10);
-        const minor = parseInt(match[2], 10);
-        const patch = parseInt(match[3], 10);
-        if (major !== 2 || minor < 2000 || patch < 0) {
+        const major = Number(match[1]);
+        const minor = Number(match[2]);
+        const patch = Number(match[3]);
+        if (major !== 2 || !Number.isSafeInteger(minor) || minor < 2000 || !Number.isSafeInteger(patch) || patch < 0) {
           errors.push(
             `${key} must be a valid WhatsApp Web version (e.g. "2.3000.1045340097"; got ${JSON.stringify(raw)})`,
           );
@@ -443,7 +502,7 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     const raw = str(key);
     if (raw === undefined) return;
     const n = DECIMAL_INTEGER.test(raw) ? Number(raw) : NaN;
-    if (!Number.isInteger(n) || n < 1) {
+    if (!Number.isSafeInteger(n) || n < 1) {
       errors.push(`${key} must be a positive integer (got "${raw}")`);
     }
   };
@@ -517,6 +576,7 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     'PLUGIN_DOWNLOAD_MAX_BYTES',
     'PLUGIN_STORAGE_MAX_BYTES',
     'PLUGIN_CAP_TIMEOUT_MS',
+    'PLUGIN_REGISTRY_RESYNC_INTERVAL_MS',
     'TEMPLATE_RENDER_MAX_CHARS',
     'STORAGE_IMPORT_MAX_BYTES',
     'STORAGE_IMPORT_MAX_ENTRIES',
@@ -538,7 +598,7 @@ export function validateEnv(config: EnvConfig): EnvConfig {
   const dashboardSessionTtlRaw = str('DASHBOARD_SESSION_TTL_MS');
   if (dashboardSessionTtlRaw !== undefined && DECIMAL_INTEGER.test(dashboardSessionTtlRaw)) {
     const n = Number(dashboardSessionTtlRaw);
-    if (n >= 1 && (n < MIN_BROWSER_SESSION_TTL_MS || n > MAX_BROWSER_SESSION_TTL_MS)) {
+    if (Number.isSafeInteger(n) && n >= 1 && (n < MIN_BROWSER_SESSION_TTL_MS || n > MAX_BROWSER_SESSION_TTL_MS)) {
       errors.push(
         `DASHBOARD_SESSION_TTL_MS must be between ${MIN_BROWSER_SESSION_TTL_MS} and ${MAX_BROWSER_SESSION_TTL_MS} ms (got "${dashboardSessionTtlRaw}")`,
       );
@@ -576,6 +636,7 @@ export function validateEnv(config: EnvConfig): EnvConfig {
     ['RATE_LIMIT_LONG_TTL', 'each hit expires after 1 ms and that rate-limit tier never blocks'],
     ['INGRESS_INSTANCE_TTL', 'each hit expires after 1 ms and the ingress rate limits never block'],
     ['SSRF_DNS_TIMEOUT_MS', 'every guarded DNS lookup times out, failing webhook deliveries and URL downloads'],
+    ['PLUGIN_REGISTRY_RESYNC_INTERVAL_MS', 'the plugin registry resync timer reruns every millisecond'],
     // 0 still disables these three, so they carry only the ceiling, not the positive-only check.
     ['MESSAGE_REAPER_INTERVAL_MS', 'the pending message reaper reruns every millisecond'],
     ['WEBHOOK_RECONCILE_INTERVAL_MS', 'the webhook reconciler reruns every millisecond'],
@@ -586,7 +647,7 @@ export function validateEnv(config: EnvConfig): EnvConfig {
   ]) {
     const raw = str(key);
     const n = raw !== undefined && DECIMAL_INTEGER.test(raw) ? Number(raw) : NaN;
-    if (Number.isInteger(n) && n > MAX_TIMER_MS) {
+    if (Number.isSafeInteger(n) && n > MAX_TIMER_MS) {
       errors.push(
         `${key} must not exceed ${MAX_TIMER_MS} ms (got "${raw}"): Node's ` +
           `timers overflow above that and fire after 1 ms, so ${consequence}`,
@@ -596,11 +657,9 @@ export function validateEnv(config: EnvConfig): EnvConfig {
   // Not a Node timer, but the same ceiling: PostgreSQL's statement_timeout is an int capped at
   // 2147483647, and a larger startup value is refused on every runtime connection. 0 still disables.
   const statementTimeout = str('DATABASE_STATEMENT_TIMEOUT_MS');
-  if (
-    statementTimeout !== undefined &&
-    DECIMAL_INTEGER.test(statementTimeout) &&
-    Number(statementTimeout) > MAX_TIMER_MS
-  ) {
+  const statementTimeoutNum =
+    statementTimeout !== undefined && DECIMAL_INTEGER.test(statementTimeout) ? Number(statementTimeout) : NaN;
+  if (Number.isSafeInteger(statementTimeoutNum) && statementTimeoutNum > MAX_TIMER_MS) {
     errors.push(
       `DATABASE_STATEMENT_TIMEOUT_MS must not exceed ${MAX_TIMER_MS} ms (got "${statementTimeout}"): ` +
         'PostgreSQL refuses a larger statement_timeout, so every runtime connection fails',
@@ -621,7 +680,8 @@ export function validateEnv(config: EnvConfig): EnvConfig {
   ] as const) {
     const raw = str(key);
     const max = Math.floor(MAX_TIMER_MS / factor);
-    if (raw !== undefined && DECIMAL_INTEGER.test(raw) && Number(raw) > max) {
+    const n = raw !== undefined && DECIMAL_INTEGER.test(raw) ? Number(raw) : NaN;
+    if (Number.isSafeInteger(n) && n > max) {
       errors.push(
         `${key} must not exceed ${max} ms (got "${raw}"): ${multiple}, ` +
           `and Node's timers overflow above that and fire after 1 ms, so ${consequence}`,
@@ -631,14 +691,16 @@ export function validateEnv(config: EnvConfig): EnvConfig {
 
   // A heartbeat that does not fit inside the lease renews too late to matter: the claim lapses
   // between ticks, peers adopt sessions from a perfectly healthy node, and nothing in the logs says
-  // why. The defaults must be substituted for whatever is unset — validating only the key the
+  // why. The defaults must be substituted for whatever is unset, as validating only the key the
   // operator happened to set would let a lone oversized heartbeat through.
-  const leaseTtlMs = Number(str('SESSION_LEASE_TTL_MS') ?? '60000');
-  const heartbeatMs = Number(str('SESSION_LEASE_HEARTBEAT_MS') ?? '20000');
+  const leaseTtlRaw = str('SESSION_LEASE_TTL_MS') ?? '60000';
+  const heartbeatRaw = str('SESSION_LEASE_HEARTBEAT_MS') ?? '20000';
+  const leaseTtlMs = DECIMAL_INTEGER.test(leaseTtlRaw) ? Number(leaseTtlRaw) : NaN;
+  const heartbeatMs = DECIMAL_INTEGER.test(heartbeatRaw) ? Number(heartbeatRaw) : NaN;
   // Strictly LESS than half: at exactly half, two renewals span the whole TTL, so a single missed
-  // renewal lands on the expiry instant — a tie that any scheduling jitter turns into a lapse. A
+  // renewal lands on the expiry instant, a tie that any scheduling jitter turns into a lapse. A
   // margin below half is what lets one late or failed renewal still land inside the lease.
-  if (Number.isInteger(leaseTtlMs) && Number.isInteger(heartbeatMs) && heartbeatMs * 2 >= leaseTtlMs) {
+  if (Number.isSafeInteger(leaseTtlMs) && Number.isSafeInteger(heartbeatMs) && heartbeatMs * 2 >= leaseTtlMs) {
     errors.push(
       `SESSION_LEASE_HEARTBEAT_MS (${heartbeatMs}) must be less than half of SESSION_LEASE_TTL_MS (${leaseTtlMs}) ` +
         'so a renewal that is late or fails once still lands inside the lease',

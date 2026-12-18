@@ -4,6 +4,28 @@ import { ConfigService } from '@nestjs/config';
 import { InjectDataSource } from '@nestjs/typeorm';
 import type { DataSource } from 'typeorm';
 import { createLogger } from '../common/services/logger.service';
+import { SQLITE_READER_CLOSE_WAIT_MS } from '../common/services/shutdown-budget';
+import { ShutdownService } from '../common/services/shutdown.service';
+import { closeOffThreadReads, stopReadingAhead } from './off-thread-reads';
+
+/** Whether `work` settles within `ms`; the timer holds no process open. */
+async function settlesWithin(work: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      work.then(
+        () => true,
+        () => true,
+      ),
+      new Promise<boolean>(resolve => {
+        timer = setTimeout(resolve, ms, false);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 // better-sqlite3 creates its database files with 0666 & umask (0644 under the usual 022), so the
 // SQLite files end up group/world-readable while every sibling secret in data/ was tightened to
@@ -38,12 +60,12 @@ export function tightenSqliteFilePermissions(paths: string[], warn: (message: st
 }
 
 /**
- * Applies the tightening to the two bundled SQLite databases once every DataSource has initialized.
- * The DataSources initialize eagerly inside their provider factories (before any lifecycle hook
- * runs), and Nest runs every onModuleInit before any onApplicationBootstrap, so both files exist by
- * the time this hook fires. The main connection is always SQLite; the data connection mirrors the
- * app.module factory's own branch (everything except postgres is the sqlite path; env.validation
- * confines DATABASE_TYPE to those two).
+ * Applies the tightening to whichever bundled SQLite databases are active once every DataSource
+ * has initialized. The DataSources initialize eagerly inside their provider factories (before any
+ * lifecycle hook runs), and Nest runs every onModuleInit before any onApplicationBootstrap, so any
+ * SQLite files exist by the time this hook fires. Both the main and data connections mirror their
+ * app.module factory branches (skipping PostgreSQL when MAIN_DATABASE_TYPE=postgres or
+ * DATABASE_TYPE=postgres; env.validation confines each to sqlite or postgres).
  */
 @Injectable()
 export class SqlitePermissionsBoot implements OnApplicationBootstrap, BeforeApplicationShutdown {
@@ -53,10 +75,18 @@ export class SqlitePermissionsBoot implements OnApplicationBootstrap, BeforeAppl
     private readonly config: ConfigService,
     @Optional() @InjectDataSource('main') private readonly mainDataSource?: DataSource,
     @Optional() @InjectDataSource('data') private readonly dataDataSource?: DataSource,
-  ) {}
+    @Optional() shutdown?: ShutdownService,
+  ) {
+    shutdown?.onShutdown(() => {
+      for (const ds of [mainDataSource, dataDataSource]) if (ds) stopReadingAhead(ds);
+    });
+  }
 
   onApplicationBootstrap(): void {
-    const paths: string[] = [this.config.get<string>('database.database', './data/main.sqlite')];
+    const paths: string[] = [];
+    if (this.config.get<string>('database.type', 'sqlite') !== 'postgres') {
+      paths.push(this.config.get<string>('database.database', './data/main.sqlite'));
+    }
     if (this.config.get<string>('dataDatabase.type', 'sqlite') !== 'postgres') {
       paths.push(this.config.get<string>('dataDatabase.database', './data/openwa.sqlite'));
     }
@@ -69,6 +99,14 @@ export class SqlitePermissionsBoot implements OnApplicationBootstrap, BeforeAppl
    * closes the DataSources, leaving a self-contained database file for offline copies and backups.
    */
   async beforeApplicationShutdown(): Promise<void> {
+    // A reader thread in the middle of a read would hold the truncation back, and keeps the sidecars of its file. It
+    // ends only once its statement has, which nothing cuts short: one still reading past the cap is left to the exit.
+    const reading = new Set<DataSource>();
+    await Promise.all(
+      [this.mainDataSource, this.dataDataSource].map(async ds => {
+        if (ds && !(await settlesWithin(closeOffThreadReads(ds), SQLITE_READER_CLOSE_WAIT_MS))) reading.add(ds);
+      }),
+    );
     if (this.config.get<string>('database.journalMode', 'WAL') !== 'WAL') return;
 
     const connections: Array<[string, DataSource | undefined]> = [
@@ -79,6 +117,13 @@ export class SqlitePermissionsBoot implements OnApplicationBootstrap, BeforeAppl
       if (!ds || !ds.isInitialized) continue;
       if (ds.options.type !== 'better-sqlite3') continue;
       if (String(ds.options.database ?? '').trim() === ':memory:') continue;
+      if (reading.has(ds)) {
+        this.logger.warn(
+          `SQLite WAL checkpoint on shutdown skipped for ${label} connection: a read on a reader thread is still ` +
+            'running, and SQLite copies the WAL into the database file at its next open',
+        );
+        continue;
+      }
       try {
         const result = await ds.query<Array<{ busy?: number; log?: number; checkpointed?: number }> | undefined>(
           'PRAGMA wal_checkpoint(TRUNCATE)',

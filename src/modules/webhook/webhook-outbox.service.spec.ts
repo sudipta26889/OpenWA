@@ -3,10 +3,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DataSource, In } from 'typeorm';
 import { RecoveryJournal } from '../../common/utils/recovery-journal';
-import { type MessageCopyChange, WebhookOutboxService } from './webhook-outbox.service';
+import { type MessageCopyChange, redactedMessagePayload, WebhookOutboxService } from './webhook-outbox.service';
 import { WebhookOutboxEvent } from './entities/webhook-outbox-event.entity';
 import { WebhookDeliveryFailure } from './entities/webhook-delivery-failure.entity';
 import { LoggerService } from '../../common/services/logger.service';
+import * as offThreadReads from '../../database/off-thread-reads';
 import { MessageDirection } from '../message/entities/message.entity';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -62,29 +63,40 @@ describe('WebhookOutboxService', () => {
     await service.close('wh-1', 'key_wh-1', 'dispatched', 'message.received');
 
     expect(repo.update).toHaveBeenCalledWith(
-      { webhookId: 'wh-1', idempotencyKey: 'key_wh-1' },
+      { webhookId: 'wh-1', idempotencyKey: 'key_wh-1', event: 'message.received' },
       expect.objectContaining({ state: 'dispatched', payload: null }),
     );
   });
 
   it('keeps payload when marking queued and excludes already settled rows', async () => {
-    await service.markQueued('wh-1', 'key_wh-1', 'job-1');
+    await service.markQueued('wh-1', 'key_wh-1', 'job-1', 'message.received');
     expect(repo.update).toHaveBeenCalledWith(
-      expect.objectContaining({ state: In(['pending', 'queued']) }),
+      expect.objectContaining({
+        webhookId: 'wh-1',
+        idempotencyKey: 'key_wh-1',
+        event: 'message.received',
+        state: In(['pending', 'queued']),
+      }),
       expect.objectContaining({ state: 'queued', deliveryId: 'job-1' }),
     );
     expect((repo.update.mock.calls as unknown[][])[0][1]).not.toHaveProperty('payload');
   });
 
   it('reverts a matching queued delivery back to pending without reopening settled rows', async () => {
-    await service.markPending('wh-1', 'key_wh-1', 'job-1');
+    await service.markPending('wh-1', 'key_wh-1', 'job-1', 'message.received');
     expect(repo.update).toHaveBeenCalledWith(
-      expect.objectContaining({ webhookId: 'wh-1', idempotencyKey: 'key_wh-1', state: 'queued', deliveryId: 'job-1' }),
+      expect.objectContaining({
+        webhookId: 'wh-1',
+        idempotencyKey: 'key_wh-1',
+        event: 'message.received',
+        state: 'queued',
+        deliveryId: 'job-1',
+      }),
       { state: 'pending' },
     );
 
     repo.update.mockRejectedValueOnce(new Error('disk full'));
-    await expect(service.markPending('wh-1', 'key_wh-1', 'job-1')).resolves.toBeUndefined();
+    await expect(service.markPending('wh-1', 'key_wh-1', 'job-1', 'message.received')).resolves.toBeUndefined();
   });
 
   it('returns only rows that still carry a payload: a retired row is not replayable', async () => {
@@ -104,13 +116,29 @@ describe('WebhookOutboxService', () => {
     expect(stale.map(r => r.id)).toEqual(['keep']);
   });
 
+  // As when the pass that reads the page is stopped while a reader thread reads the page ahead.
+  it('reads no stranded rows once its caller stopped during their read ahead', async () => {
+    let stopped = false;
+    const warm = jest.spyOn(offThreadReads, 'warmFind').mockImplementation(() => {
+      stopped = true;
+      return Promise.resolve();
+    });
+    try {
+      await expect(service.findStale(new Date(), 50, undefined, undefined, () => stopped)).resolves.toEqual([]);
+      expect(warm).toHaveBeenCalledTimes(1);
+      expect(repo.find).not.toHaveBeenCalled();
+    } finally {
+      warm.mockRestore();
+    }
+  });
+
   it('counts an attempt by incrementing the stored number, not by recomputing it', async () => {
     repo.update.mockResolvedValue({ affected: 1 });
 
     await expect(service.countAttempt('row-1', 2)).resolves.toBe(true);
 
     expect(repo.update).toHaveBeenCalledWith(
-      { id: 'row-1', state: In(['pending', 'queued']) },
+      { id: 'row-1', state: In(['pending', 'queued']), attempts: 2 },
       expect.objectContaining({ attempts: 3 }),
     );
   });
@@ -123,15 +151,19 @@ describe('WebhookOutboxService', () => {
 });
 
 describe('WebhookOutboxService retention', () => {
-  let repo: { find: jest.Mock; delete: jest.Mock; manager: unknown };
+  let repo: { find: jest.Mock; delete: jest.Mock; manager: unknown; createQueryBuilder: () => unknown };
   let service: WebhookOutboxService;
 
   beforeEach(() => {
     repo = {
       find: jest.fn().mockResolvedValue([{ id: 'a' }, { id: 'b' }, { id: 'c' }]),
       delete: jest.fn().mockResolvedValue({ affected: 3 }),
-      // The dialect the batched prune asks for.
+      // The dialect the batched prune asks for, and the size read that cuts its statements by payload bytes.
       manager: { connection: { options: { type: 'better-sqlite3' } } },
+      createQueryBuilder: () => {
+        const sizes = { select: () => sizes, addSelect: () => sizes, whereInIds: () => sizes, getRawMany: () => [] };
+        return sizes;
+      },
     };
     service = new WebhookOutboxService(repo as never);
   });
@@ -270,6 +302,9 @@ describe('WebhookOutboxService retention', () => {
       repo.find.mockImplementationOnce(() => new Promise(() => undefined));
 
       void service.pruneSettled(7);
+      // The read is out, and hangs, before the shutdown begins.
+      await jest.advanceTimersByTimeAsync(0);
+      expect(repo.find).toHaveBeenCalledTimes(1);
       let destroyed = false;
       const destroyP = service.onModuleDestroy().then(() => {
         destroyed = true;
@@ -375,16 +410,26 @@ describe('WebhookOutboxService retention', () => {
     await first;
   });
 
-  it('refuses a retention window that would let the table grow without bound', async () => {
+  it('refuses a retention window that would let the table grow without bound and rejects malformed values', async () => {
     const prev = process.env.WEBHOOK_OUTBOX_RETENTION_DAYS;
-    process.env.WEBHOOK_OUTBOX_RETENTION_DAYS = '0';
+    const pruneSpy = jest.spyOn(service, 'pruneSettled');
     try {
+      for (const raw of ['0', '-5', '7d', '1e2', '0x10', '9007199254740992', '   ']) {
+        pruneSpy.mockClear();
+        process.env.WEBHOOK_OUTBOX_RETENTION_DAYS = raw;
+        service.onModuleInit();
+        await new Promise(resolve => setImmediate(resolve));
+        expect(pruneSpy).toHaveBeenCalledWith(7);
+        await service.onModuleDestroy();
+      }
+      pruneSpy.mockClear();
+      process.env.WEBHOOK_OUTBOX_RETENTION_DAYS = '200000000';
       service.onModuleInit();
       await new Promise(resolve => setImmediate(resolve));
-      // A settled row carries no payload and no audit value, so opting into unbounded growth buys
-      // nothing: the value falls back rather than disabling the prune.
-      expect(repo.delete).toHaveBeenCalled();
+      expect(pruneSpy).toHaveBeenCalledWith(36500);
+      await service.onModuleDestroy();
     } finally {
+      pruneSpy.mockRestore();
       await service.onModuleDestroy();
       if (prev === undefined) delete process.env.WEBHOOK_OUTBOX_RETENTION_DAYS;
       else process.env.WEBHOOK_OUTBOX_RETENTION_DAYS = prev;
@@ -909,5 +954,142 @@ describe('WebhookOutboxService copies of queued deliveries, by message', () => {
     expect(service.messageHold('s', 'M')).toBe('revoke');
     expect(service.messageHold('s', 'other')).toBeUndefined();
     expect(service.queuedCopies()).toEqual([expect.objectContaining({ deliveryId: 'd0', change: null })]);
+  });
+});
+
+describe('redactedMessagePayload', () => {
+  it('drops the ad attribution with the rest of the content of a message deleted through the API', () => {
+    const redacted = redactedMessagePayload({
+      id: 'M',
+      chatId: '628111@c.us',
+      type: 'text',
+      body: "Hi, I'd like more information",
+      adReferral: { sourceType: 'ad', sourceId: '120000000000000001', ctwaClid: 'ExampleClickId' },
+    });
+
+    expect(redacted).toEqual({ id: 'M', chatId: '628111@c.us', type: 'revoked', body: '' });
+  });
+});
+
+describe('WebhookOutboxService Note-to-Self event isolation (SQLite)', () => {
+  let ds: DataSource;
+  let outbox: WebhookOutboxService;
+
+  beforeEach(async () => {
+    ds = await new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [WebhookOutboxEvent],
+      synchronize: true,
+    }).initialize();
+    outbox = new WebhookOutboxService(ds.getRepository(WebhookOutboxEvent));
+  });
+
+  afterEach(async () => {
+    await outbox.onModuleDestroy();
+    await ds.destroy();
+  });
+
+  it('scopes markQueued, markPending, updatePendingPayload, and close by event so message.sent never mutates message.received', async () => {
+    const key = 'msg_sess-1_NOTE-1_wh-1';
+    const recvRow = {
+      webhookId: 'wh-1',
+      sessionId: 'sess-1',
+      event: 'message.received',
+      idempotencyKey: key,
+      deliveryId: 'del-recv',
+      payload: { id: 'NOTE-1', body: 'hello self', fromMe: true },
+    };
+    const sentRow = {
+      ...recvRow,
+      event: 'message.sent',
+      deliveryId: 'del-sent',
+    };
+
+    expect(await outbox.openBatch([recvRow])).toEqual([recvRow]);
+    expect(await outbox.openBatch([sentRow])).toEqual([]);
+
+    // message.sent marking queued, reverting pending, updating payload, or closing must leave message.received untouched.
+    await outbox.markQueued('wh-1', key, 'del-sent', 'message.sent');
+    let stored = await ds.getRepository(WebhookOutboxEvent).findOneByOrFail({ webhookId: 'wh-1', idempotencyKey: key });
+    expect(stored.state).toBe('pending');
+    expect(stored.deliveryId).toBe('del-recv');
+
+    await outbox.markQueued('wh-1', key, 'del-recv', 'message.received');
+    await outbox.markPending('wh-1', key, 'del-recv', 'message.sent');
+    stored = await ds.getRepository(WebhookOutboxEvent).findOneByOrFail({ webhookId: 'wh-1', idempotencyKey: key });
+    expect(stored.state).toBe('queued');
+
+    expect(await outbox.updatePendingPayload('wh-1', key, { id: 'NOTE-1', body: 'wrong' }, 'message.sent')).toBe(false);
+    await outbox.close('wh-1', key, 'dispatched', 'message.sent');
+    stored = await ds.getRepository(WebhookOutboxEvent).findOneByOrFail({ webhookId: 'wh-1', idempotencyKey: key });
+    expect(stored.state).toBe('queued');
+    expect(stored.payload).toMatchObject({ body: 'hello self' });
+
+    // Closing with the owning event retires the DB row.
+    await outbox.close('wh-1', key, 'dispatched', 'message.received');
+    stored = await ds.getRepository(WebhookOutboxEvent).findOneByOrFail({ webhookId: 'wh-1', idempotencyKey: key });
+    expect(stored.state).toBe('dispatched');
+    expect(stored.payload).toBeNull();
+  });
+
+  it('findCrossEventConflicts returns only message-delivery rows owned in DB by a different event', async () => {
+    const key1 = 'msg_sess-1_NOTE-2_wh-1';
+    const key2 = 'msg_sess-1_DUP-1_wh-1';
+    const qrKey = 'qr_sess-1_wh-1';
+    await outbox.openBatch([
+      {
+        webhookId: 'wh-1',
+        sessionId: 'sess-1',
+        event: 'message.received',
+        idempotencyKey: key1,
+        deliveryId: 'd1',
+        payload: { id: 'NOTE-2', body: 'hi' },
+      },
+      {
+        webhookId: 'wh-1',
+        sessionId: 'sess-1',
+        event: 'message.received',
+        idempotencyKey: key2,
+        deliveryId: 'd2',
+        payload: { id: 'DUP-1', body: 'hi' },
+      },
+      {
+        webhookId: 'wh-1',
+        sessionId: 'sess-1',
+        event: 'session.qr',
+        idempotencyKey: qrKey,
+        deliveryId: 'd3',
+        payload: { qr: 'abc' },
+      },
+    ]);
+
+    const sentConflict = {
+      webhookId: 'wh-1',
+      sessionId: 'sess-1',
+      event: 'message.sent',
+      idempotencyKey: key1,
+      deliveryId: 'd1-sent',
+      payload: { id: 'NOTE-2', body: 'hi' },
+    };
+    const sameEventDup = {
+      webhookId: 'wh-1',
+      sessionId: 'sess-1',
+      event: 'message.received',
+      idempotencyKey: key2,
+      deliveryId: 'd2-dup',
+      payload: { id: 'DUP-1', body: 'hi' },
+    };
+    const nonMessageEvent = {
+      webhookId: 'wh-1',
+      sessionId: 'sess-1',
+      event: 'session.status',
+      idempotencyKey: qrKey,
+      deliveryId: 'd3-other',
+      payload: { status: 'ready' },
+    };
+
+    const conflicts = await outbox.findCrossEventConflicts([sentConflict, sameEventDup, nonMessageEvent]);
+    expect(conflicts).toEqual([sentConflict]);
   });
 });

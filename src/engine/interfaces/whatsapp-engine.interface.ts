@@ -55,6 +55,17 @@ export interface MessageResult {
 }
 
 /**
+ * Callbacks around each photo of an album send, so the caller can keep its own record of each one. Declared as
+ * properties: the parity gate reads call-shaped members of this file as engine methods (see {@link Quotable}).
+ */
+export interface AlbumProgress {
+  /** Before photo `index` goes out; the album's header already has. A throw stops the album there. */
+  beforeTile: (index: number, albumId: string) => Promise<void>;
+  /** Photo `index` went out. */
+  tileSent: (index: number, result: MessageResult) => Promise<void>;
+}
+
+/**
  * A send payload that can quote an earlier message, turning the send into a reply.
  *
  * Deliberately a PROPERTY on the payload rather than a parameter on the engine methods: the parity
@@ -223,6 +234,26 @@ export interface IncomingMessage {
   /** Styling of a text status/story: the WhatsApp font index. Only set by engines that expose it. */
   font?: number;
   poll?: PollDetails;
+  /**
+   * The WhatsApp album a photo or video belongs to. `id` is the id of the album's header message, which carries no
+   * content and is neither stored nor announced. Only a photo of an album this gateway sent also has `index`, its
+   * place in the request. whatsapp-web.js does not set it.
+   */
+  album?: { id: string; index?: number };
+  /**
+   * Set on an HD copy of a photo or video: the id of the standard-quality message it copies, which arrives as a
+   * message of its own. A consumer that wants each picture once skips a message that carries it. Baileys only.
+   */
+  hdCopyOf?: string;
+  /**
+   * Set on the message a contact sends by tapping a Meta Click-to-WhatsApp ad (Facebook or Instagram), or the
+   * Send-message button of a promoted Facebook post: which ad or post brought them, read from the message's
+   * `contextInfo`. Present only when the message carries an ad signal, and `sourceType` tells an ad from a post. The
+   * sender's client supplies it and nothing verifies it, so a modified client can invent it: the sender's report, not
+   * proof of an ad click. A message the account itself wrote from an ad carries it too, so read it with `fromMe`.
+   * Usually only the first message of the conversation carries it. Baileys only.
+   */
+  adReferral?: AdReferral;
   media?: {
     mimetype: string;
     filename?: string;
@@ -434,6 +465,44 @@ export interface LocationInput extends Quotable {
   longitude: number;
   description?: string;
   address?: string;
+}
+
+/**
+ * The Click-to-WhatsApp ad attribution WhatsApp attaches to a message, as {@link IncomingMessage.adReferral} carries it.
+ * Every member is optional, present only when the message carried it, and holds what the sender's client wrote,
+ * unverified. Nothing binary is kept: the thumbnail bytes and the opaque `ctwaPayload` / `conversionData` blobs are
+ * left out.
+ */
+export interface AdReferral {
+  /** What the referral points at: `ad` for an ad, `post` for a promoted Facebook post. */
+  sourceType?: string;
+  /** The ad's id in Meta's ads tooling. */
+  sourceId?: string;
+  /** The ad's public link. */
+  sourceUrl?: string;
+  /** The app the ad ran in, such as `facebook` or `instagram`. */
+  sourceApp?: string;
+  /** The ad's headline and text as the contact saw them. */
+  title?: string;
+  body?: string;
+  /** The kind of creative the ad shows. Absent when it shows none. */
+  mediaType?: 'image' | 'video';
+  /** URL of the ad's preview image on Meta's CDN; it expires. */
+  thumbnailUrl?: string;
+  /** Meta's click id for this tap, used to report the conversion back to Meta. */
+  ctwaClid?: string;
+  /** The greeting the ad offered the contact before they wrote, and whether WhatsApp showed it automatically. */
+  greetingMessageBody?: string;
+  automatedGreetingMessageShown?: boolean;
+  /** Whether WhatsApp shows the "from an ad" attribution on the message. */
+  showAdAttribution?: boolean;
+  /** Where WhatsApp counts the conversation as coming from, such as `FB_Ads`. */
+  conversionSource?: string;
+  /** How the contact entered the chat (`ctwa_ad` for an ad), from which app, and from which external source and medium. */
+  entryPointConversionSource?: string;
+  entryPointConversionApp?: string;
+  entryPointConversionExternalSource?: string;
+  entryPointConversionExternalMedium?: string;
 }
 
 /** Poll choices as received from the engine, without vote counts. */
@@ -796,6 +865,20 @@ export interface PollVoteEvent {
 }
 
 /**
+ * A chat's mute and archive state after one of them changed, from the phone, another client or this API.
+ * Always both flags in full, with the same meaning as on {@link ChatSummary}, so a consumer replaces what it
+ * holds for the chat rather than merging a partial update.
+ */
+export interface ChatUpdateEvent {
+  /** Neutral id of the chat. */
+  chatId: string;
+  muted: boolean;
+  /** Epoch MILLISECONDS the mute ends, `0` for a mute with no end; absent when not muted. */
+  muteExpiration?: number;
+  archived: boolean;
+}
+
+/**
  * A group membership or metadata change, mapped at the adapter boundary to this neutral
  * shape so consumers never see engine-specific payloads:
  *  - whatsapp-web.js: `group_join` / `group_leave` / `group_update` /
@@ -804,7 +887,7 @@ export interface PollVoteEvent {
  *    surfaced), `groups.update` (subject/desc/announce/restrict), `groups.upsert` (this
  *    session added to or joining a group; participantIds is the session's own id) and `group.join-request`
  *    (action 'created' only — the wwebjs event has no revoke/reject counterpart, so only
- *    the shared signal is surfaced; rc14 itself emits the event only for non-admin-add
+ *    the shared signal is surfaced; 7.1.1 itself emits the event only for non-admin-add
  *    requests — the direct self-request stub 144 is unhandled upstream, marked TODO at
  *    Utils/process-message.js — so an invite-link self-request may not fire on Baileys).
  * All ids are in the neutral dialect (`@g.us` / `@c.us`; a lid stays `<id>@lid` when the
@@ -1096,12 +1179,20 @@ export interface EngineEventCallbacks {
   onMessageEdited?: (message: EditedMessage) => void;
   /**
    * Fired for a message the engine could not read because the stored message it needs (the secret an encrypted edit,
-   * reaction, poll vote or RSVP is read with) could not be read: the store failed, not answered that it holds none.
-   * `raw` is the message as the engine keeps it, for the session to keep and hand back once the store answers, through
-   * the engine's InboundRedelivery (inbound-redelivery.ts). Fired after a stop, a replaced connection or a destroy
-   * overtook the read too, as they leave the account linked; not for one an unlink overtook. Baileys only.
+   * reaction, poll vote or RSVP is read with) could not be read: the store failed, not answered that it holds none, or
+   * because a teardown (stop, shutdown, terminal close, or unacknowledged logout) cut processing short while the account
+   * remained linked. `raw` is the message as the engine keeps it, for the session to keep and hand back once ready,
+   * through the engine's InboundRedelivery (inbound-redelivery.ts). `account` carries the user part of the linked
+   * number when known, and `teardown` is set when a teardown cut the message short. Not fired after an unlink.
+   * Baileys only.
    */
-  onInboundUnreadable?: (kept: { messageId: string; raw: string; targetId?: string }) => void;
+  onInboundUnreadable?: (kept: {
+    messageId: string;
+    raw: string;
+    targetId?: string;
+    account?: string;
+    teardown?: true;
+  }) => void;
   /**
    * Whether the session keeps a message that changes `targetId` (see onInboundUnreadable): a later edit, reaction,
    * poll vote or RSVP of that message is kept behind it, so the older one, handed back later, does not undo it.
@@ -1118,17 +1209,24 @@ export interface EngineEventCallbacks {
   /** Whether the session keeps the copy of `messageId` to be written (see onStoredCopyRefused). Baileys only. */
   isStoredCopyKept?: (messageId: string) => boolean;
   /**
+   * Fired when the engine learns more of a message than it knew when the session kept its copy (see onStoredCopyRefused):
+   * `revise` takes the kept `raw` and returns it with that added, for the session to keep in its place and hand back.
+   * Nothing changes when no copy of `messageId` is kept. Baileys only.
+   */
+  reviseStoredCopy?: (messageId: string, revise: (raw: string) => string) => void;
+  /**
    * Fired when a change of the engine's copy of `messageId` could not be written because the database could not answer
-   * (`changeId` names the message that made it; `kind` a delete, `blank`, an edit, `text`, or the removal of a copy a
-   * conflicting delivery stored, `remove`): `raw` is the change, for the session to keep and hand back once it answers,
-   * through the engine's InboundRedelivery. Fired too for a delete or edit a stop, a replaced connection or a destroy
-   * kept from reaching the copy, as they leave the account linked; not for one an unlink overtook. Baileys only.
+   * (`changeId` names the message that made it; `kind` a delete, `blank`, an edit, `text`, the removal of a copy a
+   * conflicting delivery stored, `remove`, or the server id a channel post was given, `server-id`): `raw` is the
+   * change, for the session to keep and hand back once it answers, through the engine's InboundRedelivery. Fired too
+   * for a delete or edit a stop, a replaced connection or a destroy kept from reaching the copy, as they leave the
+   * account linked; not for one an unlink overtook. Baileys only.
    */
   onStoredChangeRefused?: (kept: {
     messageId: string;
     changeId: string;
     raw: string;
-    kind: 'blank' | 'text' | 'remove';
+    kind: 'blank' | 'text' | 'remove' | 'server-id';
   }) => void;
   /**
    * Fired when the engine starts clearing the stored messages of an account it unlinked: what the session keeps to hand
@@ -1153,6 +1251,11 @@ export interface EngineEventCallbacks {
    * Baileys requires the poll creation message (and its secret) to remain in the session message store.
    */
   onPollVote?: (event: PollVoteEvent) => void;
+  /**
+   * Fired when a chat's mute or archive state changes (consumers emit `chat.update`). Not fired for the
+   * state a history sync or a pairing brings in. Baileys does not fire it when a timed mute runs out.
+   */
+  onChatUpdate?: (event: ChatUpdateEvent) => void;
   /**
    * Fired on group membership changes (join/leave), group metadata updates
    * (subject/description/announce/locked), and pending join requests. The `kind` selects the
@@ -1375,6 +1478,14 @@ export interface MessagingCapability {
   sendContactMessage(chatId: string, contact: ContactCard): Promise<MessageResult>;
 
   sendStickerMessage(chatId: string, media: MediaInput): Promise<MessageResult>;
+
+  /**
+   * Send photos as one WhatsApp album to a contact or group (a channel, status or broadcast list is refused): a
+   * header announcing them, then each photo tied to it, in order. Every photo is fetched and checked before the
+   * header goes out, so a bad one sends nothing. Each stays within MEDIA_DOWNLOAD_MAX_BYTES and all together
+   * within twice that. `albumId` is the header's message id.
+   */
+  sendAlbumMessage(chatId: string, media: MediaInput[], progress: AlbumProgress): Promise<{ albumId: string }>;
 
   sendPollMessage(chatId: string, poll: PollInput): Promise<MessageResult>;
 

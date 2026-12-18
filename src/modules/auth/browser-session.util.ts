@@ -2,7 +2,8 @@ import { ForbiddenException } from '@nestjs/common';
 import type { IncomingHttpHeaders } from 'http';
 import { hashApiKey } from './api-key-hash';
 import { resolveCorsPolicy } from '../../config/bootstrap-security';
-import { ipMatches, normalizeIp } from '../../common/utils/ip';
+import { matchAnyIp, normalizeIp } from '../../common/utils/ip';
+import { resolvePositiveIntEnv } from '../../common/utils/env-int';
 
 export const BROWSER_SESSION_COOKIE_NAME = 'openwa_session';
 export const DASHBOARD_CSRF_HEADER = 'x-requested-with';
@@ -13,10 +14,8 @@ export const MIN_BROWSER_SESSION_TTL_MS = 5 * 60 * 1000; // 5 minutes
 export const MAX_BROWSER_SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
 
 export function resolveBrowserSessionTtlMs(rawEnv?: string): number {
-  const trimmed = rawEnv?.trim();
-  if (!trimmed || !/^\d+$/.test(trimmed)) return DEFAULT_BROWSER_SESSION_TTL_MS;
-  const parsed = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) return DEFAULT_BROWSER_SESSION_TTL_MS;
+  const parsed = resolvePositiveIntEnv(rawEnv, 0);
+  if (parsed <= 0) return DEFAULT_BROWSER_SESSION_TTL_MS;
   return Math.min(MAX_BROWSER_SESSION_TTL_MS, Math.max(MIN_BROWSER_SESSION_TTL_MS, parsed));
 }
 
@@ -89,7 +88,7 @@ export interface CookieRequestLike {
 function isTrustedProxyPeer(req: CookieRequestLike, trustedProxies: string[]): boolean {
   if (!trustedProxies.length) return false;
   const socketIp = normalizeIp(req.socket?.remoteAddress || req.ip || '');
-  return trustedProxies.some(proxy => ipMatches(socketIp, proxy));
+  return matchAnyIp(socketIp, trustedProxies);
 }
 
 /**

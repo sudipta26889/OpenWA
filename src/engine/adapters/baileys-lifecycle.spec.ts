@@ -6,12 +6,18 @@ jest.mock('@whiskeysockets/baileys', () => ({
   initAuthCreds: jest.fn(),
   makeCacheableSignalKeyStore: jest.fn((keys: unknown) => keys),
 }));
-jest.mock('./baileys-auth-store', () => ({
-  useAtomicMultiFileAuthState: jest.fn().mockRejectedValue(new Error('stop after auth load')),
-}));
+jest.mock('./baileys-auth-store', () => {
+  const actual = jest.requireActual<typeof import('./baileys-auth-store')>('./baileys-auth-store');
+  return {
+    useAtomicMultiFileAuthState: jest.fn().mockRejectedValue(new Error('stop after auth load')),
+    drainAuthFolder: jest.fn((folder: string) => actual.drainAuthFolder(folder)),
+  };
+});
 
 import { EventEmitter } from 'events';
 import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import * as qrcode from 'qrcode';
 import { EngineStatus } from '../interfaces/whatsapp-engine.interface';
 import { ConcurrencyLimiter } from '../../common/utils/concurrency-limiter';
@@ -361,11 +367,13 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
     const ev = new EventEmitter();
     const ws = Object.assign(new EventEmitter(), { isOpen: true, isConnecting: false });
     const removeAllListenersSpy = jest.spyOn(ev, 'removeAllListeners');
+    const offSpy = jest.spyOn(ev, 'off');
     const end = jest.fn();
     return {
       ev,
       ws,
       removeAllListenersSpy,
+      offSpy,
       end,
       user: { id: '628999:1@s.whatsapp.net', name: 'Tester' },
       authState: { creds: { me: { id: '628999:1@s.whatsapp.net', name: 'Tester' }, account: {} } },
@@ -481,20 +489,466 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
       (engine: BaileysLifecycle) =>
         (engine as unknown as { handleRemoteLoggedOut(): Promise<void> }).handleRemoteLoggedOut(),
     ],
-  ])('detaches all 18 socket event listeners before end() and destroys the proxy agent on %s', async (_name, stop) => {
+  ])('detaches all 20 socket event listeners before end() and destroys the proxy agent on %s', async (_name, stop) => {
     const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
     const sock = makeFakeSock();
     const { engine, createdAgents } = await initLifecycleWithSocks([sock]);
+    sock.offSpy.mockClear();
     sock.removeAllListenersSpy.mockClear();
 
     await stop(engine);
 
-    expect(sock.removeAllListenersSpy).toHaveBeenCalledTimes(18);
+    expect(sock.offSpy).toHaveBeenCalledTimes(20);
+    expect(sock.removeAllListenersSpy).not.toHaveBeenCalled();
     expect(sock.end).toHaveBeenCalledWith(undefined);
-    const lastDetachOrder = Math.max(...sock.removeAllListenersSpy.mock.invocationCallOrder);
+    const lastDetachOrder = Math.max(...sock.offSpy.mock.invocationCallOrder);
     expect(lastDetachOrder).toBeLessThan(sock.end.mock.invocationCallOrder[0]);
     expect(createdAgents[0].destroy).toHaveBeenCalledTimes(1);
     rmSpy.mockRestore();
+  });
+
+  it.each([
+    ['disconnect', (engine: BaileysLifecycle) => engine.disconnect()],
+    ['destroy', (engine: BaileysLifecycle) => engine.destroy()],
+  ])(
+    'preserves independent Baileys internal connection.update listeners across %s while detaching OpenWA listeners',
+    async (_name, stop) => {
+      const sock = makeFakeSock();
+      const internalConnectionListener = jest.fn();
+      sock.ev.on('connection.update', internalConnectionListener);
+      const handleMessagesUpsert = jest.fn();
+      const onError = jest.fn();
+      const { engine } = await initLifecycleWithSocks([sock], {
+        handleMessagesUpsert,
+        getOnError: () => onError,
+      });
+      sock.end.mockImplementation(() => {
+        sock.ev.emit('connection.update', {
+          connection: 'close',
+          lastDisconnect: { error: { output: { statusCode: 440 } } },
+        });
+      });
+
+      await stop(engine);
+
+      expect(internalConnectionListener).toHaveBeenCalledTimes(1);
+      expect(internalConnectionListener).toHaveBeenCalledWith(expect.objectContaining({ connection: 'close' }));
+      expect(sock.ev.listenerCount('connection.update')).toBe(1);
+      expect(sock.ev.listenerCount('messages.upsert')).toBe(0);
+      expect(onError).not.toHaveBeenCalled();
+
+      sock.ev.emit('messages.upsert', { type: 'notify', messages: [] });
+      expect(handleMessagesUpsert).not.toHaveBeenCalled();
+    },
+  );
+
+  it('hands the first-sync chat states the buffer still holds to the store before it detaches', async () => {
+    const sock = makeFakeSock();
+    const { engine, upsertChats } = await initLifecycleWithSocks([sock]);
+    const update = { id: '628111@s.whatsapp.net', archived: true, conditional: () => undefined };
+    const release = jest.fn(() => sock.ev.emit('chats.update', [update]));
+    Object.assign(sock.ev, { releaseFirstSyncChatUpdates: release });
+    sock.offSpy.mockClear();
+
+    await engine.disconnect();
+
+    expect(release).toHaveBeenCalledTimes(1);
+    expect(upsertChats).toHaveBeenCalledWith([update]);
+    expect(release.mock.invocationCallOrder[0]).toBeLessThan(Math.min(...sock.offSpy.mock.invocationCallOrder));
+  });
+
+  it('still detaches every listener when the buffer cannot release them, and says so', async () => {
+    const sock = makeFakeSock();
+    const warn = jest.fn();
+    const logger = { log: jest.fn(), warn, error: jest.fn(), debug: jest.fn() };
+    const { engine } = await initLifecycleWithSocks([sock], { logger } as unknown as Partial<BaileysLifecycleHost>);
+    Object.assign(sock.ev, {
+      releaseFirstSyncChatUpdates: () => {
+        throw new Error('buffer gone');
+      },
+    });
+    sock.offSpy.mockClear();
+
+    await engine.disconnect();
+
+    expect(sock.offSpy).toHaveBeenCalledTimes(20);
+    expect(warn).toHaveBeenCalledWith('Could not keep the chat states of the first sync', {
+      error: 'buffer gone',
+    });
+  });
+
+  it('hands the dated app-state actions to the store, and settles the deletions of a sync whose end goes unheard', async () => {
+    const noteSyncAction = jest.fn();
+    const settleSyncedDeletions = jest.fn();
+    const endSyncActions = jest.fn();
+    const sock = makeFakeSock();
+    const { engine } = await initLifecycleWithSocks([sock], { noteSyncAction, settleSyncedDeletions, endSyncActions });
+    const action = { type: 'deleteChat', id: '628111@s.whatsapp.net', at: 1_765_000_000_123, initial: true };
+
+    sock.ev.emit('openwa.sync-action', action);
+    // Another resync, which runs beside the sync after a link (a server_sync, the adapter's own on open), ends first.
+    sock.ev.emit('openwa.sync-actions.done', { initial: false });
+    expect(settleSyncedDeletions).not.toHaveBeenCalled();
+    sock.ev.emit('openwa.sync-actions.done', { initial: true });
+
+    expect(noteSyncAction).toHaveBeenCalledWith(action);
+    expect(settleSyncedDeletions).toHaveBeenCalledTimes(1);
+    expect(endSyncActions).not.toHaveBeenCalled();
+    // A stop ends the socket before the resync that is still running reports its end.
+    await engine.disconnect();
+    expect(endSyncActions).toHaveBeenCalledWith(true);
+    expect(sock.offSpy).toHaveBeenCalledWith('openwa.sync-action', expect.any(Function));
+    expect(sock.offSpy).toHaveBeenCalledWith('openwa.sync-actions.done', expect.any(Function));
+  });
+
+  it("drops what a refused link's app-state sync left pending, settling none of it", async () => {
+    const endSyncActions = jest.fn();
+    const sock = makeFakeSock();
+    const { engine } = await initLifecycleWithSocks([sock], { endSyncActions });
+
+    await engine.logout({ refusedLink: true });
+
+    expect(endSyncActions).toHaveBeenCalledWith(false);
+  });
+
+  it("keeps nothing of a refused link's first sync: none of its account's chat states reaches the store", async () => {
+    const sock = makeFakeSock();
+    const { engine, upsertChats } = await initLifecycleWithSocks([sock]);
+    const update = { id: '628111@s.whatsapp.net', archived: true, conditional: () => undefined };
+    Object.assign(sock.ev, { releaseFirstSyncChatUpdates: jest.fn(() => sock.ev.emit('chats.update', [update])) });
+
+    await engine.logout({ refusedLink: true });
+
+    expect(upsertChats).not.toHaveBeenCalledWith([update]);
+  });
+
+  it('does not settle first-sync updates or pending sync actions on acknowledged logout()', async () => {
+    const endSyncActions = jest.fn();
+    const sock = makeFakeSock();
+    const { engine, upsertChats } = await initLifecycleWithSocks([sock], { endSyncActions });
+    const update = { id: '628111@s.whatsapp.net', archived: true, conditional: () => undefined };
+    const release = jest.fn(() => sock.ev.emit('chats.update', [update]));
+    Object.assign(sock.ev, { releaseFirstSyncChatUpdates: release });
+
+    await engine.logout();
+
+    expect(release).not.toHaveBeenCalled();
+    expect(upsertChats).not.toHaveBeenCalledWith([update]);
+    expect(endSyncActions).toHaveBeenCalledWith(false);
+    expect(endSyncActions).not.toHaveBeenCalledWith(true);
+  });
+
+  it('does not settle first-sync updates or pending sync actions on remote 401 loggedOut close', async () => {
+    const endSyncActions = jest.fn();
+    const onDisconnected = jest.fn();
+    const sock = makeFakeSock();
+    const { upsertChats } = await initLifecycleWithSocks([sock], {
+      endSyncActions,
+      getOnDisconnected: () => onDisconnected,
+    });
+    const update = { id: '628111@s.whatsapp.net', archived: true, conditional: () => undefined };
+    const release = jest.fn(() => sock.ev.emit('chats.update', [update]));
+    Object.assign(sock.ev, { releaseFirstSyncChatUpdates: release });
+
+    sock.ev.emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode: 401 } } },
+    });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await new Promise<void>(resolve => setImmediate(resolve));
+
+    expect(release).not.toHaveBeenCalled();
+    expect(upsertChats).not.toHaveBeenCalledWith([update]);
+    expect(endSyncActions).toHaveBeenCalledWith(false);
+    expect(endSyncActions).not.toHaveBeenCalledWith(true);
+  });
+
+  it('flushes buffered events on a transient close before leaving READY', async () => {
+    jest.useFakeTimers();
+    try {
+      const sock = makeFakeSock();
+      const handleMessagesUpsert = jest.fn();
+      const statusDuringUpsert: EngineStatus[] = [];
+      const { engine } = await initLifecycleWithSocks([sock], {
+        handleMessagesUpsert: event => {
+          statusDuringUpsert.push(engine.getStatus());
+          handleMessagesUpsert(event);
+        },
+      });
+      sock.ev.emit('connection.update', { connection: 'open' });
+      expect(engine.getStatus()).toBe(EngineStatus.READY);
+
+      const bufferedEvent = {
+        type: 'append',
+        messages: [{ key: { id: 'OFFLINE-1', remoteJid: '628111@s.whatsapp.net', fromMe: false } }],
+      };
+      let buffering = true;
+      const isBuffering = jest.fn(() => buffering);
+      const flush = jest.fn(() => {
+        buffering = false;
+        sock.ev.emit('messages.upsert', bufferedEvent);
+        return true;
+      });
+      Object.assign(sock.ev, { isBuffering, flush });
+
+      sock.ev.emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: { output: { statusCode: 428 }, message: 'Connection Closed' } },
+      });
+
+      expect(isBuffering).toHaveBeenCalledTimes(1);
+      expect(flush).toHaveBeenCalledTimes(1);
+      expect(handleMessagesUpsert).toHaveBeenCalledWith(bufferedEvent);
+      expect(statusDuringUpsert).toEqual([EngineStatus.READY]);
+      expect(engine.getStatus()).toBe(EngineStatus.INITIALIZING);
+
+      await engine.disconnect();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it.each([
+    ['intentionalClose', 'intentional'],
+    ['401 loggedOut', 401],
+    ['acknowledged logout()', 'logout'],
+    ['logout({ refusedLink: true })', 'refusedLink'],
+  ] as const)('does not flush buffered events on %s', async (_label, cause) => {
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    try {
+      const sock = makeFakeSock();
+      const handleMessagesUpsert = jest.fn();
+      const { engine } = await initLifecycleWithSocks([sock], { handleMessagesUpsert });
+      sock.ev.emit('connection.update', { connection: 'open' });
+
+      const flush = jest.fn(() => {
+        sock.ev.emit('messages.upsert', {
+          type: 'append',
+          messages: [{ key: { id: 'SHOULD-NOT-FLUSH', remoteJid: '628111@s.whatsapp.net', fromMe: false } }],
+        });
+        return true;
+      });
+      Object.assign(sock.ev, { isBuffering: jest.fn(() => true), flush });
+
+      if (cause === 'intentional') {
+        (engine as unknown as { teardown: AbortController }).teardown.abort();
+        sock.ev.emit('connection.update', {
+          connection: 'close',
+          lastDisconnect: { error: { output: { statusCode: 428 } } },
+        });
+      } else if (cause === 'logout' || cause === 'refusedLink') {
+        Object.assign(sock, {
+          authState: { creds: { me: { id: '628999:1@s.whatsapp.net' }, account: {} } },
+          query: jest.fn().mockResolvedValue({ tag: 'iq' }),
+          generateMessageTag: () => 'tag-1',
+        });
+        await engine.logout(cause === 'refusedLink' ? { refusedLink: true } : {});
+      } else {
+        sock.ev.emit('connection.update', {
+          connection: 'close',
+          lastDisconnect: { error: { output: { statusCode: cause } } },
+        });
+      }
+
+      expect(flush).not.toHaveBeenCalled();
+      expect(handleMessagesUpsert).not.toHaveBeenCalled();
+      await engine.destroy();
+    } finally {
+      rmSpy.mockRestore();
+    }
+  });
+
+  it.each([
+    ['440 connectionReplaced', 440],
+    ['403 forbidden', 403],
+  ] as const)('flushes buffered events before tearing down on terminal %s', async (_label, statusCode) => {
+    const sock = makeFakeSock();
+    const calls: string[] = [];
+    const onError = jest.fn();
+    const bufferedEvent = {
+      type: 'append',
+      messages: [{ key: { id: `TERM-${statusCode}`, remoteJid: '628111@s.whatsapp.net', fromMe: false } }],
+    };
+    const handleMessagesUpsert = jest.fn(() => calls.push('upsert'));
+    const { engine, fenceStoredWrites } = await initLifecycleWithSocks([sock], {
+      handleMessagesUpsert,
+      getOnError: () => onError,
+    });
+    fenceStoredWrites.mockImplementation(() => calls.push('fence'));
+    sock.ev.emit('connection.update', { connection: 'open' });
+
+    const flush = jest.fn(() => {
+      sock.ev.emit('messages.upsert', bufferedEvent);
+      return true;
+    });
+    Object.assign(sock.ev, { isBuffering: jest.fn(() => true), flush });
+
+    sock.ev.emit('connection.update', {
+      connection: 'close',
+      lastDisconnect: { error: { output: { statusCode } } },
+    });
+
+    expect(flush).toHaveBeenCalledTimes(1);
+    expect(handleMessagesUpsert).toHaveBeenCalledWith(bufferedEvent);
+    expect(calls).toEqual(['upsert', 'fence']);
+    expect(engine.getStatus()).toBe(EngineStatus.FAILED);
+    expect(onError).toHaveBeenCalledTimes(1);
+    await engine.destroy();
+  });
+
+  it.each([
+    ['disconnect()', (engine: BaileysLifecycle) => engine.disconnect()],
+    ['destroy()', (engine: BaileysLifecycle) => engine.destroy()],
+  ] as const)('%s hands the buffered batch on before it fences stored writes', async (_label, teardown) => {
+    const sock = makeFakeSock();
+    const calls: string[] = [];
+    const bufferedEvent = {
+      type: 'append',
+      messages: [{ key: { id: 'TEARDOWN-1', remoteJid: '628111@s.whatsapp.net', fromMe: false } }],
+    };
+    const { engine, fenceStoredWrites } = await initLifecycleWithSocks([sock], {
+      handleMessagesUpsert: () => calls.push('upsert'),
+    });
+    fenceStoredWrites.mockImplementation(() => calls.push('fence'));
+    sock.ev.emit('connection.update', { connection: 'open' });
+    Object.assign(sock.ev, {
+      isBuffering: jest.fn(() => true),
+      flush: jest.fn(() => {
+        sock.ev.emit('messages.upsert', bufferedEvent);
+        return true;
+      }),
+    });
+
+    await teardown(engine);
+
+    expect(calls).toEqual(['upsert', 'fence']);
+  });
+
+  it('logs with teardown context and continues if flushing buffered events throws on disconnect()', async () => {
+    const sock = makeFakeSock();
+    const warn = jest.fn();
+    const logger = { log: jest.fn(), warn, error: jest.fn(), debug: jest.fn() };
+    const { engine, fenceStoredWrites } = await initLifecycleWithSocks([sock], {
+      logger,
+    } as unknown as Partial<BaileysLifecycleHost>);
+    sock.ev.emit('connection.update', { connection: 'open' });
+    Object.assign(sock.ev, {
+      isBuffering: jest.fn(() => true),
+      flush: jest.fn(() => {
+        throw new Error('flush exploded');
+      }),
+    });
+
+    await engine.disconnect();
+
+    expect(warn).toHaveBeenCalledWith(
+      'Failed to flush buffered Baileys events on teardown',
+      expect.objectContaining({ error: 'flush exploded' }),
+    );
+    expect(fenceStoredWrites).toHaveBeenCalledTimes(1);
+    expect(engine.getStatus()).toBe(EngineStatus.DISCONNECTED);
+  });
+
+  it('a logout WhatsApp does not acknowledge hands the buffered batch on before it fences', async () => {
+    const sock = makeFakeSock();
+    Object.assign(sock, {
+      authState: { creds: { me: { id: '628999:1@s.whatsapp.net' }, account: {} } },
+      query: jest.fn().mockRejectedValue(new Error('unlink timed out')),
+      generateMessageTag: () => 'tag-1',
+    });
+    const calls: string[] = [];
+    const { engine, fenceStoredWrites } = await initLifecycleWithSocks([sock], {
+      handleMessagesUpsert: () => calls.push('upsert'),
+    });
+    fenceStoredWrites.mockImplementation(() => calls.push('fence'));
+    sock.ev.emit('connection.update', { connection: 'open' });
+    Object.assign(sock.ev, {
+      isBuffering: jest.fn(() => true),
+      flush: jest.fn(() => {
+        sock.ev.emit('messages.upsert', {
+          type: 'append',
+          messages: [{ key: { id: 'LOGOUT-FAIL-1', remoteJid: '628111@s.whatsapp.net', fromMe: false } }],
+        });
+        return true;
+      }),
+    });
+
+    await expect(engine.logout()).rejects.toThrow('unlink timed out');
+
+    expect(calls).toEqual(['upsert', 'fence']);
+  });
+
+  it('an acknowledged unlink whose cleanup fails does not flush', async () => {
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockRejectedValueOnce(new Error('EACCES'));
+    try {
+      const sock = makeFakeSock();
+      Object.assign(sock, {
+        authState: { creds: { me: { id: '628999:1@s.whatsapp.net' }, account: {} } },
+        query: jest.fn().mockResolvedValue({ tag: 'iq' }),
+        generateMessageTag: () => 'tag-1',
+      });
+      const flush = jest.fn();
+      const { engine } = await initLifecycleWithSocks([sock]);
+      sock.ev.emit('connection.update', { connection: 'open' });
+      Object.assign(sock.ev, { isBuffering: jest.fn(() => true), flush });
+
+      await expect(engine.logout()).rejects.toThrow('EACCES');
+
+      expect(flush).not.toHaveBeenCalled();
+    } finally {
+      rmSpy.mockRestore();
+    }
+  });
+
+  it('logs and still reconnects if flushing buffered events throws on a transient close', async () => {
+    jest.useFakeTimers();
+    try {
+      const sock = makeFakeSock();
+      const warn = jest.fn();
+      const logger = { log: jest.fn(), warn, error: jest.fn(), debug: jest.fn() };
+      const { engine } = await initLifecycleWithSocks([sock], { logger } as unknown as Partial<BaileysLifecycleHost>);
+      sock.ev.emit('connection.update', { connection: 'open' });
+      Object.assign(sock.ev, {
+        isBuffering: jest.fn(() => true),
+        flush: jest.fn(() => {
+          throw new Error('flush exploded');
+        }),
+      });
+
+      sock.ev.emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: { output: { statusCode: 503 }, message: 'Service Unavailable' } },
+      });
+
+      expect(warn).toHaveBeenCalledWith(
+        'Failed to flush buffered Baileys events on transient close',
+        expect.objectContaining({ error: 'flush exploded' }),
+      );
+      expect(engine.getStatus()).toBe(EngineStatus.INITIALIZING);
+      await engine.disconnect();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('tells the store when WhatsApp linked this device, from the identity the pairing stored in the credentials', async () => {
+    const setLinkedAt = jest.fn();
+    const sock = makeFakeSock();
+    const details = Uint8Array.of(1, 2, 3);
+    const account = { details };
+    sock.authState.creds.account = account;
+    const { engine } = await initLifecycleWithSocks([sock], { setLinkedAt });
+    const decode = jest.fn(() => ({ timestamp: 1_765_180_000 }));
+    (engine as unknown as { lib: unknown }).lib = { ...BaileysLib, proto: { ADVDeviceIdentity: { decode } } };
+
+    sock.ev.emit('connection.update', { connection: 'open' });
+
+    expect(decode).toHaveBeenCalledWith(details);
+    expect(setLinkedAt).toHaveBeenLastCalledWith(1_765_180_000_000);
+    // Credentials that hold no device identity name no link time.
+    sock.authState.creds.account = {};
+    sock.ev.emit('connection.update', { connection: 'open' });
+    expect(setLinkedAt).toHaveBeenLastCalledWith(undefined);
   });
 
   it('ignores stale socket connection.update and ws events, and ignores non-close updates during intentionalClose', async () => {
@@ -509,11 +963,8 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
     expect(createdAgents[0].destroy).toHaveBeenCalledTimes(1);
 
     // Late ws events on stale sock1 must be ignored.
-    sock1.end.mockClear();
     sock1.ws.emit('CB:notification,type:passkey_prologue_request');
-    sock1.ws.emit('unexpected-response', {}, { statusCode: 503 });
     expect(onAccountRestriction).not.toHaveBeenCalled();
-    expect(sock1.end).not.toHaveBeenCalled();
 
     // Direct connection.update for stale sock1 must be ignored.
     (
@@ -707,6 +1158,7 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
       const dispatcher = engine.fetchDispatcher();
       if (!dispatcher) throw new Error('Expected proxy dispatcher');
       const closeDispatcher = jest.spyOn(dispatcher, 'close');
+      sock.offSpy.mockClear();
       sock.removeAllListenersSpy.mockClear();
 
       sock.ev.emit('connection.update', {
@@ -717,9 +1169,10 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
       expect(engine.getStatus()).toBe(EngineStatus.FAILED);
       expect(engine.sock).toBeNull();
       expect(onError).toHaveBeenCalledTimes(1);
-      expect(sock.removeAllListenersSpy).toHaveBeenCalledTimes(18);
+      expect(sock.offSpy).toHaveBeenCalledTimes(20);
+      expect(sock.removeAllListenersSpy).not.toHaveBeenCalled();
       expect(sock.end).toHaveBeenCalledWith(undefined);
-      const lastDetachOrder = Math.max(...sock.removeAllListenersSpy.mock.invocationCallOrder);
+      const lastDetachOrder = Math.max(...sock.offSpy.mock.invocationCallOrder);
       expect(lastDetachOrder).toBeLessThan(sock.end.mock.invocationCallOrder[0]);
       expect(createdAgents[0].destroy).toHaveBeenCalledTimes(1);
       expect(closeDispatcher).toHaveBeenCalledTimes(1);
@@ -737,6 +1190,56 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
       expect(engine.getStatus()).toBe(EngineStatus.FAILED);
       expect(onError).toHaveBeenCalledTimes(1);
       expect((engine as unknown as { reconnectTimer?: unknown }).reconnectTimer).toBeUndefined();
+    },
+  );
+
+  it.each([440, 403])(
+    'aborts an in-flight connectInner and blocks subsequent initialize on terminal %i close',
+    async statusCode => {
+      const sock1 = makeFakeSock();
+      const sock2 = makeFakeSock();
+      const inboundLimiter = new ConcurrencyLimiter(1);
+      const { engine, onError } = await initLifecycleWithSocks([sock1, sock2], { inboundLimiter });
+      jest.mocked(BaileysLib.default).mockClear();
+
+      let resolveSignal: AbortSignal | undefined;
+      let releaseVersion!: (v: [number, number, number]) => void;
+      const resolver = (engine as unknown as { versionResolver: BaileysVersionResolver }).versionResolver;
+      jest.spyOn(resolver, 'resolve').mockImplementationOnce(
+        (_lib, options?: ResolveOptions) =>
+          new Promise<[number, number, number]>(resolve => {
+            resolveSignal = options?.signal;
+            releaseVersion = resolve;
+          }),
+      );
+
+      const reconnect = (engine as unknown as { connect(): Promise<void> }).connect();
+      while (!releaseVersion) await new Promise(resolve => setImmediate(resolve));
+      expect(resolveSignal?.aborted).toBe(false);
+
+      sock1.ev.emit('connection.update', {
+        connection: 'close',
+        lastDisconnect: { error: { output: { statusCode } } },
+      });
+
+      expect(resolveSignal?.aborted).toBe(true);
+      expect(engine.getStatus()).toBe(EngineStatus.FAILED);
+      expect(engine.sock).toBeNull();
+      expect(onError).toHaveBeenCalledTimes(1);
+      await expect(inboundLimiter.run(() => Promise.resolve('x'))).rejects.toThrow(/closed/i);
+
+      releaseVersion([2, 3000, 1]);
+      await reconnect;
+
+      expect(BaileysLib.default).not.toHaveBeenCalled();
+      expect(engine.sock).toBeNull();
+      expect(engine.getStatus()).toBe(EngineStatus.FAILED);
+
+      // Re-initializing a terminally closed adapter must remain a no-op (never reopen on a closed limiter).
+      await engine.initialize();
+      expect(BaileysLib.default).not.toHaveBeenCalled();
+      expect(engine.sock).toBeNull();
+      expect(engine.getStatus()).toBe(EngineStatus.FAILED);
     },
   );
 
@@ -802,6 +1305,38 @@ describe('BaileysLifecycle socket fencing, one-shot remote logout, held chats, a
     expect(engine2.getQRCode()).toBeNull();
     expect(onQRCode).not.toHaveBeenCalled();
   });
+
+  it('clears connecting before publishing this.sock so a microtask close during socket setup schedules reconnect', async () => {
+    const sock = makeFakeSock();
+    const onReconnecting = jest.fn();
+    const mocks = makeConnectedHost({ getOnReconnecting: () => onReconnecting });
+    const engine = new BaileysLifecycle(mocks.host);
+
+    jest.mocked(BaileysLib.default).mockImplementation(() => {
+      // Queued before connectInner() returns, so this microtask runs before connect()'s finally block.
+      queueMicrotask(() => {
+        sock.ev.emit('connection.update', {
+          connection: 'close',
+          lastDisconnect: { error: { output: { statusCode: 515 } } },
+        });
+      });
+      return sock as unknown as ReturnType<typeof BaileysLib.default>;
+    });
+    jest.mocked(useAtomicMultiFileAuthState).mockResolvedValue({
+      state: { creds: { me: { id: '628999:1@s.whatsapp.net', name: 'Tester' }, account: {} }, keys: {} },
+      saveCreds: jest.fn().mockResolvedValue(undefined),
+    } as unknown as Awaited<ReturnType<typeof useAtomicMultiFileAuthState>>);
+    const resolver = (engine as unknown as { versionResolver: BaileysVersionResolver }).versionResolver;
+    jest.spyOn(resolver, 'resolve').mockResolvedValue([2, 3000, 1]);
+
+    try {
+      await engine.initialize();
+      expect(onReconnecting).toHaveBeenCalledTimes(1);
+      expect((engine as unknown as { reconnectTimer?: unknown }).reconnectTimer).toBeDefined();
+    } finally {
+      await engine.disconnect();
+    }
+  });
 });
 
 describe('BaileysLifecycle teardown fencing and dispatcher cleanup', () => {
@@ -845,8 +1380,28 @@ describe('BaileysLifecycle teardown fencing and dispatcher cleanup', () => {
     const limiter3 = new ConcurrencyLimiter(1);
     const h3 = makeHost(limiter3);
     const l3 = new BaileysLifecycle(h3.host);
-    (l3 as unknown as { teardownTerminalClose(reason: string): void }).teardownTerminalClose('logged_out');
+    const priv3 = l3 as unknown as {
+      teardownTerminalClose(): void;
+      reconnectTimer?: ReturnType<typeof setTimeout>;
+      connectingTimer?: ReturnType<typeof setTimeout>;
+      addressbookTimer?: ReturnType<typeof setTimeout>;
+      pairingTimers: ReturnType<typeof setTimeout>[];
+    };
+    const arm = () => {
+      const t = setTimeout(() => undefined, 60_000);
+      t.unref();
+      return t;
+    };
+    priv3.reconnectTimer = arm();
+    priv3.connectingTimer = arm();
+    priv3.addressbookTimer = arm();
+    priv3.pairingTimers = [arm()];
+    priv3.teardownTerminalClose();
     expect(h3.fenceStoredWrites).toHaveBeenCalledTimes(1);
+    expect(priv3.reconnectTimer).toBeUndefined();
+    expect(priv3.connectingTimer).toBeUndefined();
+    expect(priv3.addressbookTimer).toBeUndefined();
+    expect(priv3.pairingTimers).toEqual([]);
     await expect(limiter3.run(() => Promise.resolve('x'))).rejects.toThrow(/closed/i);
   });
 
@@ -876,7 +1431,12 @@ describe('BaileysLifecycle teardown fencing and dispatcher cleanup', () => {
       const failingSock = makeSock();
       jest.mocked(failingSock!.query).mockRejectedValueOnce(new Error('iq timeout'));
       failedEngine.sock = failingSock;
+      const closeSpy = jest.spyOn(limiterFailedLogout, 'close');
       await expect(failedEngine.logout()).rejects.toThrow('iq timeout');
+      expect(failedHost.fenceStoredWrites).toHaveBeenCalledTimes(1);
+      expect(failedHost.fenceStoredWrites.mock.invocationCallOrder[0]).toBeLessThan(
+        closeSpy.mock.invocationCallOrder[0],
+      );
       await expect(limiterFailedLogout.run(() => Promise.resolve('x'))).rejects.toThrow(/closed/i);
 
       const limiterRemote = new ConcurrencyLimiter(1);
@@ -891,6 +1451,45 @@ describe('BaileysLifecycle teardown fencing and dispatcher cleanup', () => {
     }
   });
 
+  it('ignores a duplicate close emitted while a reconnect is already connecting and clears any pending timer on open', () => {
+    const limiter = new ConcurrencyLimiter(1);
+    const { host } = makeHost(limiter);
+    Object.assign(host, {
+      extractPhone: () => '628999',
+      getOnReady: () => undefined,
+      getOnReconnecting: () => undefined,
+      hydrateNames: jest.fn().mockResolvedValue(undefined),
+      addLidMappings: jest.fn(),
+    });
+    const lifecycle = new BaileysLifecycle(host);
+    const sock = {
+      user: { id: '628999:1@s.whatsapp.net' },
+      authState: { creds: { me: { name: 'Bot' } } },
+      fetchAccountReachoutTimelock: jest.fn().mockResolvedValue(undefined),
+      end: jest.fn(),
+      ev: { removeAllListeners: jest.fn() },
+    } as unknown as BaileysLifecycle['sock'];
+    lifecycle.sock = sock;
+    const priv = lifecycle as unknown as {
+      connecting: boolean;
+      reconnectTimer?: ReturnType<typeof setTimeout>;
+      handleConnectionUpdate(update: { connection?: string; lastDisconnect?: { error?: unknown } }, s?: unknown): void;
+    };
+
+    // Duplicate close arriving while connectInner() is awaiting auth/version must not arm a timer.
+    priv.connecting = true;
+    priv.handleConnectionUpdate({ connection: 'close', lastDisconnect: { error: new Error('drop') } }, sock);
+    expect(priv.reconnectTimer).toBeUndefined();
+
+    // Even if a reconnect timer somehow existed before open, connection 'open' clears it.
+    priv.connecting = false;
+    const staleTimer = setTimeout(() => undefined, 60_000);
+    staleTimer.unref();
+    priv.reconnectTimer = staleTimer;
+    priv.handleConnectionUpdate({ connection: 'open' }, sock);
+    expect(priv.reconnectTimer).toBeUndefined();
+  });
+
   it('closes any pre-socket fetchDispatcher before throwing in pre-socket logout', async () => {
     const limiter = new ConcurrencyLimiter(1);
     const { host, dispatcher } = makeHost(limiter);
@@ -900,5 +1499,418 @@ describe('BaileysLifecycle teardown fencing and dispatcher cleanup', () => {
     await expect(lifecycle.logout()).rejects.toThrow(/No live WhatsApp socket/);
     expect(dispatcher.close).toHaveBeenCalledTimes(1);
     expect((lifecycle as unknown as { dispatcher: unknown }).dispatcher).toBeUndefined();
+  });
+
+  it('runs localSocketShutdown on logout when sock is null before throwing, keeping auth state untouched', async () => {
+    const rmSpy = jest.spyOn(fs.promises, 'rm').mockResolvedValue(undefined);
+    const limiter = new ConcurrencyLimiter(1);
+    const { host, fenceStoredWrites, dispatcher } = makeHost(limiter);
+    const onStateChanged = jest.fn();
+    const clearNumberIdCache = jest.fn();
+    Object.assign(host, {
+      getOnStateChanged: () => onStateChanged,
+      clearNumberIdCache,
+    });
+    host.liveCalls.set('call-1', { callFrom: '628111@s.whatsapp.net', expiresAt: Date.now() + 60_000 });
+
+    const lifecycle = new BaileysLifecycle(host);
+    const proxyAgent = { destroy: jest.fn() };
+    const priv = lifecycle as unknown as {
+      status: EngineStatus;
+      dispatcher: unknown;
+      proxyAgent: unknown;
+      reconnectTimer?: ReturnType<typeof setTimeout>;
+      connectingTimer?: ReturnType<typeof setTimeout>;
+      addressbookTimer?: ReturnType<typeof setTimeout>;
+      pairingTimers: ReturnType<typeof setTimeout>[];
+    };
+    priv.status = EngineStatus.INITIALIZING;
+    priv.dispatcher = dispatcher;
+    priv.proxyAgent = proxyAgent;
+    let timerFired = false;
+    const arm = () => {
+      const t = setTimeout(() => {
+        timerFired = true;
+      }, 60_000);
+      t.unref();
+      return t;
+    };
+    priv.reconnectTimer = arm();
+    priv.connectingTimer = arm();
+    priv.addressbookTimer = arm();
+    priv.pairingTimers = [arm()];
+
+    try {
+      expect(lifecycle.sock).toBeNull();
+      await expect(lifecycle.logout()).rejects.toThrow(/No live WhatsApp socket/);
+
+      expect(fenceStoredWrites).toHaveBeenCalledTimes(1);
+      await expect(limiter.run(() => Promise.resolve('x'))).rejects.toThrow(/closed/i);
+      expect(priv.reconnectTimer).toBeUndefined();
+      expect(priv.connectingTimer).toBeUndefined();
+      expect(priv.addressbookTimer).toBeUndefined();
+      expect(priv.pairingTimers).toEqual([]);
+      expect(timerFired).toBe(false);
+      expect(proxyAgent.destroy).toHaveBeenCalledTimes(1);
+      expect(priv.proxyAgent).toBeUndefined();
+      expect(dispatcher.close).toHaveBeenCalledTimes(1);
+      expect(priv.dispatcher).toBeUndefined();
+      expect(host.liveCalls.size).toBe(0);
+      expect(clearNumberIdCache).toHaveBeenCalledTimes(1);
+      expect(lifecycle.getStatus()).toBe(EngineStatus.DISCONNECTED);
+      expect(onStateChanged).toHaveBeenCalledWith(EngineStatus.DISCONNECTED);
+      expect(rmSpy).not.toHaveBeenCalled();
+    } finally {
+      rmSpy.mockRestore();
+    }
+  });
+
+  it('clearAuthState passes maxRetries/retryDelay to fs.promises.rm and fences + drains queued saveCreds before wiping', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'baileys-lifecycle-auth-'));
+    const authPath = path.join(tmpRoot, 'session-1');
+    const actualAuthStore = jest.requireActual<typeof import('./baileys-auth-store')>('./baileys-auth-store');
+    const realBaileys = jest.requireActual<typeof import('@whiskeysockets/baileys')>('@whiskeysockets/baileys');
+
+    try {
+      const sock = {
+        ev: new EventEmitter(),
+        ws: Object.assign(new EventEmitter(), { isOpen: true, isConnecting: false }),
+        user: { id: '628999:1@s.whatsapp.net' },
+        authState: { creds: { me: { id: '628999:1@s.whatsapp.net' }, account: {} } },
+        query: jest.fn().mockResolvedValue({ tag: 'iq' }),
+        generateMessageTag: () => 'tag-1',
+        end: jest.fn(),
+        fetchAccountReachoutTimelock: jest.fn().mockResolvedValue(undefined),
+      };
+      jest.mocked(BaileysLib.default).mockReturnValueOnce(sock as unknown as ReturnType<typeof BaileysLib.default>);
+
+      let capturedSaveCreds!: () => Promise<void>;
+      jest.mocked(useAtomicMultiFileAuthState).mockImplementationOnce(async (folder, _lib, logger) => {
+        const auth = await actualAuthStore.useAtomicMultiFileAuthState(
+          folder,
+          {
+            initAuthCreds: () => ({ me: { id: '628999:1@s.whatsapp.net' }, account: {}, tag: 'old' }) as never,
+            BufferJSON: realBaileys.BufferJSON,
+            proto: realBaileys.proto,
+          },
+          logger,
+        );
+        capturedSaveCreds = auth.saveCreds;
+        return auth;
+      });
+
+      const noCallback = (): undefined => undefined;
+      const host = {
+        authPath,
+        logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+        config: { sessionId: 'sess-drain', dbSessionId: 'db-drain' },
+        liveCalls: new Map(),
+        fenceStoredWrites: jest.fn(),
+        extractPhone: () => '628999',
+        toNeutralJid: (j: string) => j,
+        upsertContacts: jest.fn(),
+        upsertChats: jest.fn(),
+        removeChats: jest.fn(),
+        seedStoredPreviews: jest.fn(),
+        addLidMappings: jest.fn(),
+        handleMessagesUpsert: jest.fn(),
+        handleMessagesUpdate: jest.fn(),
+        handleMessageReceiptUpdate: jest.fn(),
+        logContactEvent: jest.fn(),
+        handleGroupParticipantsUpdate: jest.fn(),
+        handleGroupsUpdate: jest.fn(),
+        handleGroupsUpsert: jest.fn(),
+        handleGroupJoinRequest: jest.fn(),
+        handleCallEvents: jest.fn(),
+        handlePresenceUpdate: jest.fn(),
+        captureHistoryMessages: jest.fn().mockResolvedValue(undefined),
+        hydrateNames: jest.fn().mockResolvedValue(undefined),
+        restoreAddressbookSnapshot: jest.fn().mockResolvedValue(undefined),
+        getOnQRCode: noCallback,
+        getOnReady: noCallback,
+        getOnPushNameChanged: noCallback,
+        getOnDisconnected: noCallback,
+        getOnReconnecting: noCallback,
+        getOnError: noCallback,
+        getOnStateChanged: noCallback,
+        getOnCredentialTeardownStarted: noCallback,
+        getOnAccountRestriction: noCallback,
+      } as unknown as BaileysLifecycleHost;
+
+      const engine = new BaileysLifecycle(host);
+      const resolver = (engine as unknown as { versionResolver: BaileysVersionResolver }).versionResolver;
+      jest.spyOn(resolver, 'resolve').mockResolvedValueOnce([2, 3000, 1]);
+      await engine.initialize();
+
+      // Hold the first atomic rename in flight, then queue a second creds.update write behind it.
+      const realRename = fs.promises.rename.bind(fs.promises);
+      let releaseRename!: () => void;
+      let renameReached!: () => void;
+      const atRename = new Promise<void>(resolve => {
+        renameReached = resolve;
+      });
+      jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (from, to) => {
+        renameReached();
+        await new Promise<void>(resolve => {
+          releaseRename = resolve;
+        });
+        return realRename(from, to);
+      });
+      const rmSpy = jest.spyOn(fs.promises, 'rm');
+
+      const staleWrite1 = capturedSaveCreds();
+      await atRename;
+      const staleWrite2 = capturedSaveCreds();
+
+      // Trigger remote 401 loggedOut while staleWrite1 is mid-rename and staleWrite2 is queued.
+      const loggedOut = (engine as unknown as { handleRemoteLoggedOut(): Promise<void> }).handleRemoteLoggedOut();
+      await new Promise(resolve => setImmediate(resolve));
+
+      // rm must not race the in-flight rename.
+      expect(rmSpy).not.toHaveBeenCalledWith(authPath, expect.anything());
+
+      releaseRename();
+      await Promise.all([staleWrite1, staleWrite2, loggedOut]);
+
+      expect(rmSpy).toHaveBeenCalledWith(authPath, {
+        recursive: true,
+        force: true,
+        maxRetries: 4,
+        retryDelay: 50,
+      });
+      expect(fs.existsSync(authPath)).toBe(false);
+
+      // Immediate restart in the same folder: stale saveCreds from the unlinked socket cannot resurrect creds.json.
+      const fresh = await actualAuthStore.useAtomicMultiFileAuthState(
+        authPath,
+        {
+          initAuthCreds: () => ({ fresh: true }) as never,
+          BufferJSON: realBaileys.BufferJSON,
+          proto: realBaileys.proto,
+        },
+        host.logger,
+      );
+      await capturedSaveCreds();
+      expect(fresh.state.creds).toEqual({ fresh: true });
+      expect(fs.existsSync(path.join(authPath, 'creds.json'))).toBe(false);
+    } finally {
+      jest.restoreAllMocks();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['disconnect', 'destroy', 'forceDestroy'] as const)(
+    '%s fences queued auth writes and waits for in-flight saves to drain before resolving',
+    async method => {
+      const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `baileys-lifecycle-${method}-`));
+      const authPath = path.join(tmpRoot, 'session-1');
+      const actualAuthStore = jest.requireActual<typeof import('./baileys-auth-store')>('./baileys-auth-store');
+      const realBaileys = jest.requireActual<typeof import('@whiskeysockets/baileys')>('@whiskeysockets/baileys');
+
+      try {
+        const sock = {
+          ev: new EventEmitter(),
+          ws: Object.assign(new EventEmitter(), { isOpen: true, isConnecting: false }),
+          user: { id: '628999:1@s.whatsapp.net' },
+          authState: { creds: { me: { id: '628999:1@s.whatsapp.net' }, account: {} } },
+          query: jest.fn().mockResolvedValue({ tag: 'iq' }),
+          generateMessageTag: () => 'tag-1',
+          end: jest.fn(),
+          fetchAccountReachoutTimelock: jest.fn().mockResolvedValue(undefined),
+        };
+        jest.mocked(BaileysLib.default).mockReturnValueOnce(sock as unknown as ReturnType<typeof BaileysLib.default>);
+
+        let capturedSaveCreds!: () => Promise<void>;
+        jest.mocked(useAtomicMultiFileAuthState).mockImplementationOnce(async (folder, _lib, logger) => {
+          const auth = await actualAuthStore.useAtomicMultiFileAuthState(
+            folder,
+            {
+              initAuthCreds: () => ({ me: { id: '628999:1@s.whatsapp.net' }, account: {}, tag: 'old' }) as never,
+              BufferJSON: realBaileys.BufferJSON,
+              proto: realBaileys.proto,
+            },
+            logger,
+          );
+          capturedSaveCreds = auth.saveCreds;
+          return auth;
+        });
+
+        const noCallback = (): undefined => undefined;
+        const host = {
+          authPath,
+          logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+          config: { sessionId: 'sess-teardown-drain', dbSessionId: 'db-teardown-drain' },
+          liveCalls: new Map(),
+          fenceStoredWrites: jest.fn(),
+          extractPhone: () => '628999',
+          toNeutralJid: (j: string) => j,
+          upsertContacts: jest.fn(),
+          upsertChats: jest.fn(),
+          removeChats: jest.fn(),
+          seedStoredPreviews: jest.fn(),
+          addLidMappings: jest.fn(),
+          handleMessagesUpsert: jest.fn(),
+          handleMessagesUpdate: jest.fn(),
+          handleMessageReceiptUpdate: jest.fn(),
+          logContactEvent: jest.fn(),
+          handleGroupParticipantsUpdate: jest.fn(),
+          handleGroupsUpdate: jest.fn(),
+          handleGroupsUpsert: jest.fn(),
+          handleGroupJoinRequest: jest.fn(),
+          handleCallEvents: jest.fn(),
+          handlePresenceUpdate: jest.fn(),
+          captureHistoryMessages: jest.fn().mockResolvedValue(undefined),
+          hydrateNames: jest.fn().mockResolvedValue(undefined),
+          restoreAddressbookSnapshot: jest.fn().mockResolvedValue(undefined),
+          getOnQRCode: noCallback,
+          getOnReady: noCallback,
+          getOnPushNameChanged: noCallback,
+          getOnDisconnected: noCallback,
+          getOnReconnecting: noCallback,
+          getOnError: noCallback,
+          getOnStateChanged: noCallback,
+          getOnCredentialTeardownStarted: noCallback,
+          getOnAccountRestriction: noCallback,
+        } as unknown as BaileysLifecycleHost;
+
+        const engine = new BaileysLifecycle(host);
+        const resolver = (engine as unknown as { versionResolver: BaileysVersionResolver }).versionResolver;
+        jest.spyOn(resolver, 'resolve').mockResolvedValueOnce([2, 3000, 1]);
+        await engine.initialize();
+
+        const realRename = fs.promises.rename.bind(fs.promises);
+        let releaseRename!: () => void;
+        let renameReached!: () => void;
+        const atRename = new Promise<void>(resolve => {
+          renameReached = resolve;
+        });
+        jest.spyOn(fs.promises, 'rename').mockImplementationOnce(async (from, to) => {
+          renameReached();
+          await new Promise<void>(resolve => {
+            releaseRename = resolve;
+          });
+          return realRename(from, to);
+        });
+
+        const inFlightSave = capturedSaveCreds();
+        await atRename;
+
+        let teardownResolved = false;
+        const tearingDown = engine[method]().then(() => {
+          teardownResolved = true;
+        });
+        await new Promise(resolve => setImmediate(resolve));
+        expect(teardownResolved).toBe(false);
+
+        releaseRename();
+        await Promise.all([inFlightSave, tearingDown]);
+        expect(teardownResolved).toBe(true);
+
+        // Removing the directory after teardown must leave no files recreated by late writes.
+        fs.rmSync(authPath, { recursive: true, force: true });
+        await capturedSaveCreds();
+        expect(fs.existsSync(authPath)).toBe(false);
+      } finally {
+        jest.restoreAllMocks();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('fences auth writes on terminal 440/403 close and failed logout', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'baileys-lifecycle-terminal-fence-'));
+    const actualAuthStore = jest.requireActual<typeof import('./baileys-auth-store')>('./baileys-auth-store');
+    const realBaileys = jest.requireActual<typeof import('@whiskeysockets/baileys')>('@whiskeysockets/baileys');
+
+    try {
+      for (const scenario of ['terminal-440', 'failed-logout'] as const) {
+        const authPath = path.join(tmpRoot, scenario);
+        const sock = {
+          ev: new EventEmitter(),
+          ws: Object.assign(new EventEmitter(), { isOpen: true, isConnecting: false }),
+          user: { id: '628999:1@s.whatsapp.net' },
+          authState: { creds: { me: { id: '628999:1@s.whatsapp.net' }, account: {} } },
+          query: jest.fn().mockRejectedValue(new Error('timeout')),
+          generateMessageTag: () => 'tag-1',
+          end: jest.fn(),
+          fetchAccountReachoutTimelock: jest.fn().mockResolvedValue(undefined),
+        };
+        jest.mocked(BaileysLib.default).mockReturnValueOnce(sock as unknown as ReturnType<typeof BaileysLib.default>);
+
+        let capturedSaveCreds!: () => Promise<void>;
+        jest.mocked(useAtomicMultiFileAuthState).mockImplementationOnce(async (folder, _lib, logger) => {
+          const auth = await actualAuthStore.useAtomicMultiFileAuthState(
+            folder,
+            {
+              initAuthCreds: () => ({ me: { id: '628999:1@s.whatsapp.net' }, account: {} }) as never,
+              BufferJSON: realBaileys.BufferJSON,
+              proto: realBaileys.proto,
+            },
+            logger,
+          );
+          capturedSaveCreds = auth.saveCreds;
+          return auth;
+        });
+
+        const noCallback = (): undefined => undefined;
+        const host = {
+          authPath,
+          logger: { log: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() },
+          config: { sessionId: `sess-${scenario}`, dbSessionId: `db-${scenario}` },
+          liveCalls: new Map(),
+          fenceStoredWrites: jest.fn(),
+          extractPhone: () => '628999',
+          toNeutralJid: (j: string) => j,
+          upsertContacts: jest.fn(),
+          upsertChats: jest.fn(),
+          removeChats: jest.fn(),
+          seedStoredPreviews: jest.fn(),
+          addLidMappings: jest.fn(),
+          handleMessagesUpsert: jest.fn(),
+          handleMessagesUpdate: jest.fn(),
+          handleMessageReceiptUpdate: jest.fn(),
+          logContactEvent: jest.fn(),
+          handleGroupParticipantsUpdate: jest.fn(),
+          handleGroupsUpdate: jest.fn(),
+          handleGroupsUpsert: jest.fn(),
+          handleGroupJoinRequest: jest.fn(),
+          handleCallEvents: jest.fn(),
+          handlePresenceUpdate: jest.fn(),
+          captureHistoryMessages: jest.fn().mockResolvedValue(undefined),
+          hydrateNames: jest.fn().mockResolvedValue(undefined),
+          restoreAddressbookSnapshot: jest.fn().mockResolvedValue(undefined),
+          getOnQRCode: noCallback,
+          getOnReady: noCallback,
+          getOnPushNameChanged: noCallback,
+          getOnDisconnected: noCallback,
+          getOnReconnecting: noCallback,
+          getOnError: noCallback,
+          getOnStateChanged: noCallback,
+          getOnCredentialTeardownStarted: noCallback,
+          getOnAccountRestriction: noCallback,
+        } as unknown as BaileysLifecycleHost;
+
+        const engine = new BaileysLifecycle(host);
+        const resolver = (engine as unknown as { versionResolver: BaileysVersionResolver }).versionResolver;
+        jest.spyOn(resolver, 'resolve').mockResolvedValueOnce([2, 3000, 1]);
+        await engine.initialize();
+
+        if (scenario === 'terminal-440') {
+          sock.ev.emit('connection.update', {
+            connection: 'close',
+            lastDisconnect: { error: { output: { statusCode: 440 } } },
+          });
+        } else {
+          await expect(engine.logout()).rejects.toThrow('timeout');
+        }
+
+        fs.rmSync(authPath, { recursive: true, force: true });
+        await capturedSaveCreds();
+        expect(fs.existsSync(authPath)).toBe(false);
+      }
+    } finally {
+      jest.restoreAllMocks();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });

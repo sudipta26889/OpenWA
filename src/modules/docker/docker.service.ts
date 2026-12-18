@@ -2,6 +2,7 @@ import { Injectable, OnModuleInit } from '@nestjs/common';
 import { createLogger } from '../../common/services/logger.service';
 import Docker from 'dockerode';
 import { isEnvPinned, isOsProvidedEnv } from '../../config/env-precedence';
+import { resolvePositiveIntEnv } from '../../common/utils/env-int';
 import { readGeneratedEnv } from '../infra/generated-env';
 import { BUNDLED_SERVICE_ENV, namesBundledContainer } from './bundled-host';
 
@@ -16,9 +17,27 @@ export const MANAGED_DOCKER_PROFILES: readonly string[] = ['postgres', 'redis', 
  * queue and the cache as well as by REDIS_ENABLED, each of which connects on its own.
  */
 export function datastoreInUse(profile: string, read: (key: string) => string | undefined): boolean {
-  if (profile === 'postgres') return read('DATABASE_TYPE') === 'postgres';
+  if (profile === 'postgres') return read('DATABASE_TYPE') === 'postgres' || read('MAIN_DATABASE_TYPE') === 'postgres';
   if (profile === 'minio') return read('STORAGE_TYPE') === 's3';
   return ['REDIS_ENABLED', 'QUEUE_ENABLED', 'CACHE_ENABLED'].some(key => read(key) === 'true');
+}
+
+/**
+ * Whether the configuration `read` describes dials the bundled container for `profile`.
+ * For PostgreSQL this covers both the data connection (`DATABASE_TYPE=postgres`) and the
+ * opt-in PostgreSQL main connection (`MAIN_DATABASE_TYPE=postgres`, which inherits `DATABASE_HOST`
+ * when `MAIN_DATABASE_HOST` is blank).
+ */
+export function dialsBundledService(profile: string, read: (key: string) => string | undefined): boolean {
+  if (profile === 'postgres') {
+    const dataDials = read('DATABASE_TYPE') === 'postgres' && namesBundledContainer('postgres', read('DATABASE_HOST'));
+    const mainDials =
+      read('MAIN_DATABASE_TYPE') === 'postgres' &&
+      namesBundledContainer('postgres', read('MAIN_DATABASE_HOST')?.trim() || read('DATABASE_HOST'));
+    return dataDials || mainDials;
+  }
+  const [key] = BUNDLED_SERVICE_ENV[profile] ?? [];
+  return key !== undefined && datastoreInUse(profile, read) && namesBundledContainer(profile, read(key));
 }
 
 /**
@@ -29,6 +48,35 @@ export function datastoreInUse(profile: string, read: (key: string) => string | 
 export function hostPinnedElsewhere(profile: string, env: NodeJS.ProcessEnv = process.env): boolean {
   const [key] = BUNDLED_SERVICE_ENV[profile] ?? [];
   return key !== undefined && isEnvPinned(key) && !namesBundledContainer(profile, env[key]);
+}
+
+const nonBlank = (value?: string): string | undefined => (value?.trim() ? value : undefined);
+
+function dataTargetsBuiltinPostgres(read: (key: string) => string | undefined): boolean {
+  if (read('DATABASE_TYPE') !== 'postgres') return false;
+  const dbHost = read('DATABASE_HOST')?.trim();
+  if (!dbHost) return !isEnvPinned('DATABASE_HOST');
+  return namesBundledContainer('postgres', dbHost);
+}
+
+function mainTargetsBuiltinPostgres(read: (key: string) => string | undefined): boolean {
+  if (read('MAIN_DATABASE_TYPE') !== 'postgres') return false;
+  const mainHost = read('MAIN_DATABASE_HOST')?.trim() || read('DATABASE_HOST')?.trim();
+  if (!mainHost) return !isEnvPinned('MAIN_DATABASE_HOST') && !isEnvPinned('DATABASE_HOST');
+  return namesBundledContainer('postgres', mainHost);
+}
+
+/**
+ * Whether `env` needs the bundled PostgreSQL container at boot (`POSTGRES_BUILTIN=true` plus either
+ * the data connection or the main connection targeting the bundled host, or leaving its host unset
+ * without an external pin). Shared by `prestartBuiltinDatabase` and `bootstrapOrchestration`.
+ */
+export function builtinPostgresNeeded(
+  env: NodeJS.ProcessEnv | Record<string, string | undefined> = process.env,
+): boolean {
+  if (env.POSTGRES_BUILTIN !== 'true') return false;
+  const read = (key: string): string | undefined => env[key];
+  return dataTargetsBuiltinPostgres(read) || mainTargetsBuiltinPostgres(read);
 }
 
 interface ContainerInfo {
@@ -132,11 +180,11 @@ export class DockerService implements OnModuleInit {
 
   /**
    * Bootstrap orchestration: start built-in containers based on saved config.
-   * Runs from onModuleInit, which Nest calls only after the data connection is up. When that
-   * connection is the built-in database (DATABASE_TYPE=postgres), the postgres profile is a no-op
-   * here: a stopped container was already started by prestartBuiltinDatabase in main.ts. A flag set
-   * for a datastore this boot does not use (see datastoreInUse), or whose host the environment pins
-   * elsewhere, starts nothing.
+   * Runs from onModuleInit, which Nest calls only after the database connections are up. When either
+   * the data or main connection targets the built-in database (see builtinPostgresNeeded), the postgres
+   * profile is a no-op here: a stopped container was already started by prestartBuiltinDatabase in
+   * main.ts. A flag set for a datastore this boot does not use (see datastoreInUse), or whose host the
+   * environment pins elsewhere, starts nothing.
    */
   private async bootstrapOrchestration(): Promise<void> {
     if (!this.isAvailable) {
@@ -151,7 +199,7 @@ export class DockerService implements OnModuleInit {
     // Check for built-in services from environment variables
     const profiles = [
       wanted('redis', process.env.REDIS_BUILTIN) && 'redis',
-      wanted('postgres', process.env.POSTGRES_BUILTIN) && 'postgres',
+      builtinPostgresNeeded(process.env) && 'postgres',
       wanted('minio', process.env.MINIO_BUILTIN) && 'minio',
     ].filter((p): p is string => typeof p === 'string');
 
@@ -209,7 +257,9 @@ export class DockerService implements OnModuleInit {
     if (dockerHost) {
       const match = /^tcp:\/\/([^:]+):(\d+)$/.exec(dockerHost);
       if (match) {
-        return { host: match[1], port: parseInt(match[2], 10), protocol: 'http' };
+        const port = resolvePositiveIntEnv(match[2], 0, 65535);
+        if (!port) return null;
+        return { host: match[1], port, protocol: 'http' };
       }
       if (dockerHost.startsWith('unix://')) {
         if (!allowLocalSocket) return null;
@@ -438,9 +488,14 @@ export class DockerService implements OnModuleInit {
     const nextBoot = (key: string): string | undefined =>
       isEnvPinned(key) || isOsProvidedEnv(key) ? process.env[key] : (saved ??= readGeneratedEnv())[key];
     const redisPassword = nextBoot('REDIS_PASSWORD');
+    const mainOnlyBundledPostgres = mainTargetsBuiltinPostgres(nextBoot) && !dataTargetsBuiltinPostgres(nextBoot);
+    const rawMainPassword = nextBoot('MAIN_DATABASE_PASSWORD');
+    const postgresPassword = mainOnlyBundledPostgres
+      ? (rawMainPassword?.trim() ? rawMainPassword : nextBoot('DATABASE_PASSWORD')) || 'openwa'
+      : nextBoot('DATABASE_PASSWORD') || 'openwa';
     const specs: Record<string, ReturnType<typeof this.getContainerSpec>> = {
       redis: {
-        image: 'redis:7-alpine',
+        image: 'redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe',
         name: 'openwa-redis',
         alias: 'redis', // DNS alias for resolution
         // noeviction mirrors docker-compose.yml: BullMQ requires it, or Redis may evict queue keys
@@ -475,7 +530,7 @@ export class DockerService implements OnModuleInit {
         pidsLimit: 256,
       },
       postgres: {
-        image: 'postgres:16-alpine',
+        image: 'postgres:16-alpine@sha256:38fc304aa5b136f221507ef048367b45c83eb46f171b72bb944de128966a79d6',
         name: 'openwa-postgres',
         alias: 'postgres',
         // The built-in credentials: the dashboard saves them to data/.env.generated
@@ -484,11 +539,7 @@ export class DockerService implements OnModuleInit {
         // one the next boot dials with, like the MinIO keys below: a custom one saved with the built-in
         // database would otherwise never match the role this container initializes, and the app would
         // exit on its first connection.
-        env: [
-          'POSTGRES_USER=openwa',
-          `POSTGRES_PASSWORD=${nextBoot('DATABASE_PASSWORD') || 'openwa'}`,
-          'POSTGRES_DB=openwa',
-        ],
+        env: ['POSTGRES_USER=openwa', `POSTGRES_PASSWORD=${postgresPassword}`, 'POSTGRES_DB=openwa'],
         volumes: [{ name: 'openwa_postgres-data', path: '/var/lib/postgresql/data' }],
         healthcheck: {
           test: ['CMD-SHELL', 'pg_isready -U openwa'],
@@ -516,12 +567,12 @@ export class DockerService implements OnModuleInit {
         env: [
           // Prefer the canonical names the app/dashboard use; fall back to the legacy ones, then the
           // built-in default, so the bundled MinIO and the app share credentials.
-          `MINIO_ROOT_USER=${nextBoot('S3_ACCESS_KEY_ID') || nextBoot('S3_ACCESS_KEY') || 'minioadmin'}`,
-          `MINIO_ROOT_PASSWORD=${nextBoot('S3_SECRET_ACCESS_KEY') || nextBoot('S3_SECRET_KEY') || 'minioadmin'}`,
+          `MINIO_ROOT_USER=${nonBlank(nextBoot('S3_ACCESS_KEY_ID')) || nonBlank(nextBoot('S3_ACCESS_KEY')) || 'minioadmin'}`,
+          `MINIO_ROOT_PASSWORD=${nonBlank(nextBoot('S3_SECRET_ACCESS_KEY')) || nonBlank(nextBoot('S3_SECRET_KEY')) || 'minioadmin'}`,
         ],
         volumes: [{ name: 'openwa_minio-data', path: '/data' }],
         healthcheck: {
-          test: ['CMD', 'curl', '-f', 'http://localhost:9000/minio/health/live'],
+          test: ['CMD', 'curl', '-f', 'http://127.0.0.1:9000/minio/health/live'],
           interval: 10000000000,
           timeout: 5000000000,
           retries: 3,
@@ -770,8 +821,8 @@ export class DockerService implements OnModuleInit {
   /**
    * Stop a managed profile's container and RETAIN it for a later re-enable.
    *
-   * Deliberately stop-only — no `container.remove()`. The bundled docker-socket-proxy
-   * (tecnativa/docker-socket-proxy, pinned v0.5.0) never reads its `DELETE` env flag: its
+   * Deliberately stop-only, with no `container.remove()`. The bundled docker-socket-proxy
+   * (tecnativa/docker-socket-proxy, pinned 3.4) never reads its `DELETE` env flag: its
    * haproxy.cfg method gate is `deny unless METH_GET || env(POST)`, so container deletion is
    * admitted only as an undocumented side effect of POST being enabled — a contract any proxy
    * upgrade may withdraw. Stopping needs nothing beyond POST /containers/{id}/stop, which the
@@ -913,8 +964,7 @@ export async function prestartBuiltinDatabase(
   service: Pick<DockerService, 'startBuiltinDatabase'> = new DockerService(),
   timeoutMs = 15_000,
 ): Promise<void> {
-  if (env.DATABASE_TYPE !== 'postgres' || env.POSTGRES_BUILTIN !== 'true' || hostPinnedElsewhere('postgres', env))
-    return;
+  if (!builtinPostgresNeeded(env)) return;
   const logger = createLogger('DockerService');
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<void>(resolve => {

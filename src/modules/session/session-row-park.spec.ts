@@ -17,6 +17,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DataSource, type DataSourceOptions, Repository } from 'typeorm';
+import { waitUntil } from '../../../test/helpers/wait-until';
 import { Session, SessionStatus } from './entities/session.entity';
 import { Message } from '../message/entities/message.entity';
 import { SessionEngineLifecycle } from './session-engine-lifecycle.service';
@@ -160,7 +161,11 @@ describe(`Session row writes the database refused, kept until it answers (${pg ?
    * One process over the shared database: its journal (opened at start), queue, lifecycle and session service. With
    * `nodeId` it holds claims as that node does in a cluster.
    */
-  function boot({ nodeId, journalFile = 'recovery-journal.jsonl' }: { nodeId?: string; journalFile?: string } = {}) {
+  function boot({
+    nodeId,
+    nodeUrl,
+    journalFile = 'recovery-journal.jsonl',
+  }: { nodeId?: string; nodeUrl?: string; journalFile?: string } = {}) {
     const journal = new RecoveryJournal(join(dir, journalFile));
     // Only the test's own flush runs a pass.
     const queue = new RecoveryQueue({
@@ -171,18 +176,34 @@ describe(`Session row writes the database refused, kept until it answers (${pg ?
     });
     const registry = new EngineRegistry();
     let callbacks: EngineEventCallbacks | undefined;
+    let engineStatus = EngineStatus.INITIALIZING;
     const engine = {
       initialize: jest.fn((cb: EngineEventCallbacks) => {
-        callbacks = cb;
+        engineStatus = EngineStatus.INITIALIZING;
+        callbacks = {
+          ...cb,
+          onReady: (phone, pushName) => {
+            engineStatus = EngineStatus.READY;
+            cb.onReady?.(phone, pushName);
+          },
+          onDisconnected: reason => {
+            engineStatus = EngineStatus.DISCONNECTED;
+            cb.onDisconnected?.(reason);
+          },
+        };
         return Promise.resolve();
       }),
-      getStatus: () => EngineStatus.READY,
+      getStatus: jest.fn(() => engineStatus),
       destroy: jest.fn().mockResolvedValue(undefined),
       forceDestroy: jest.fn().mockResolvedValue(undefined),
       disconnect: jest.fn().mockResolvedValue(undefined),
       logout: jest.fn().mockResolvedValue(undefined),
     };
-    const factory = { create: jest.fn(() => engine), purgeSessionData: jest.fn().mockResolvedValue(undefined) };
+    const factory = {
+      create: jest.fn(() => engine),
+      purgeSessionData: jest.fn().mockResolvedValue(undefined),
+      hasAuthCredentials: jest.fn().mockReturnValue(true),
+    };
     const events = {
       emitSessionStatus: jest.fn(),
       emitSessionDisconnected: jest.fn(),
@@ -190,7 +211,11 @@ describe(`Session row writes the database refused, kept until it answers (${pg ?
       emitQRCode: jest.fn(),
     };
     const hooks = { execute: jest.fn().mockResolvedValue({ continue: true }) };
-    const settings: Record<string, unknown> = { features: { autoStartSessions: true }, 'session.nodeId': nodeId };
+    const settings: Record<string, unknown> = {
+      features: { autoStartSessions: true },
+      'session.nodeId': nodeId,
+      ...(nodeUrl !== undefined ? { 'session.nodeUrl': nodeUrl } : {}),
+    };
     const config = { get: (key: string, fallback?: unknown) => settings[key] ?? fallback };
     const ownership = nodeId ? new SessionOwnershipService(sessions, config as never) : undefined;
     const shutdown = { draining: false, isShuttingDown: () => shutdown.draining };
@@ -275,9 +300,9 @@ describe(`Session row writes the database refused, kept until it answers (${pg ?
   const settle = async (): Promise<void> => {
     for (let turn = 0; turn < 20; turn++) await new Promise(resolve => setImmediate(resolve));
   };
-  /** Turns of the event loop, its I/O included, until `ready` holds: PostgreSQL answers over the network. */
+  /** Until `ready` holds. By time, not event loop turns: how many turns a PostgreSQL round trip takes varies. */
   const until = async (ready: () => boolean | Promise<boolean>): Promise<void> => {
-    for (let turn = 0; turn < 5_000 && !(await ready()); turn++) await new Promise(resolve => setImmediate(resolve));
+    await waitUntil(ready, 4_000);
     expect(await ready()).toBe(true);
   };
   /** Resolves once a write that `match` picks, answered from now on, has landed and its caller has the answer. */
@@ -305,6 +330,41 @@ describe(`Session row writes the database refused, kept until it answers (${pg ?
 
       expect((await rowOf()).status).toBe(SessionStatus.FAILED);
       expect(node.events.emitSessionStatus).toHaveBeenLastCalledWith(id, SessionStatus.FAILED);
+    });
+
+    // Landed before a claim is handed back: a refusal throws, so the release tries again further apart.
+    it('is landed for a claim once the database answers, and a refusal of it throws', async () => {
+      const node = await keptFailed();
+      refuse = patch => ('status' in patch ? unavailable() : undefined);
+      await expect(node.lifecycle.rows.landKept(id)).rejects.toThrow('disk I/O error');
+
+      refuse = undefined;
+      await expect(node.lifecycle.rows.landKept(id)).resolves.toBe(true);
+      expect((await rowOf()).status).toBe(SessionStatus.FAILED);
+    });
+
+    // A live write of the column issued while a kept write of it lands waits for that try (see begin), then is refused in
+    // turn and kept under the same key: landing the first one for a claim settles that one only.
+    it('keeps a write refused right after a kept write of its column landed for a claim', async () => {
+      const node = await keptFailed();
+      let newer: Promise<unknown> | undefined;
+      afterWrite = patch => {
+        if (!newer && patch.status === SessionStatus.FAILED) {
+          refuse = next => (next.status === SessionStatus.DISCONNECTED ? unavailable() : undefined);
+          newer = node.lifecycle.updateStatus(id, SessionStatus.DISCONNECTED).catch((error: unknown) => error);
+        }
+        return Promise.resolve();
+      };
+
+      await expect(node.lifecycle.rows.landKept(id)).resolves.toBe(false);
+      expect(await newer).toMatchObject({ message: 'disk I/O error' });
+      refuse = undefined;
+      afterWrite = undefined;
+      expect((await rowOf()).status).toBe(SessionStatus.FAILED);
+
+      await node.queue.flush();
+      expect((await rowOf()).status).toBe(SessionStatus.DISCONNECTED);
+      expect([...node.queue.records('session')]).toHaveLength(0);
     });
 
     it('lands at the next boot before the reset, so auto-start leaves the failed session down', async () => {
@@ -1321,6 +1381,781 @@ describe(`Session row writes the database refused, kept until it answers (${pg ?
         undefined,
         expect.objectContaining({ sessionId: id, reason: 'failures', action: 'session_stop_write_lost' }),
       );
+    });
+
+    it('pushNameWritten strips only pushName and preserves pairedNodeId and pairedNodeUrl clears or values', async () => {
+      const node = boot();
+      await sessions.update(id, {
+        phone: '628111',
+        pushName: 'Old',
+        pairedNodeId: 'pod-a',
+        pairedNodeUrl: 'http://pod-a:2785',
+      });
+      node.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: '628111' }, node.lifecycle.rows.mark(id));
+
+      expect(
+        node.lifecycle.rows.keepSet(id, 'phone', null, unavailable(), {
+          owners: node.lifecycle.rows.owners(),
+          with: { pushName: 'Stale', pairedNodeId: null, pairedNodeUrl: null },
+        }),
+      ).toBe(true);
+      node.lifecycle.rows.pushNameWritten(id);
+
+      const kept = node.lifecycle.rows.kept(id, 'phone');
+      expect(kept?.write.with).toEqual({ pairedNodeId: null, pairedNodeUrl: null });
+
+      await node.queue.flush();
+      const updated = await rowOf();
+      expect(updated.phone).toBeNull();
+      expect(updated.pushName).toBe('Old');
+      expect(updated.pairedNodeId).toBeNull();
+      expect(updated.pairedNodeUrl).toBeNull();
+
+      // When pushName is the only field in `with`, stripping it collapses `with` to undefined.
+      expect(
+        node.lifecycle.rows.keepSet(id, 'phone', '628222', unavailable(), {
+          owners: node.lifecycle.rows.owners(),
+          with: { pushName: 'OnlyPush' },
+        }),
+      ).toBe(true);
+      node.lifecycle.rows.pushNameWritten(id);
+      expect(node.lifecycle.rows.kept(id, 'phone')?.write.with).toBeUndefined();
+    });
+
+    it('downgrades allowUnowned ([node, null]) keepSet writes to [null] when unowned, landing only on an unowned row', async () => {
+      const node = boot({ nodeId: 'node-a' });
+      await sessions.update(id, { status: SessionStatus.READY, nodeId: null, leaseExpiresAt: null });
+      node.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: null }, node.lifecycle.rows.mark(id));
+      expect(node.ownership!.owns(id)).toBe(false);
+
+      // A strict owner-only write ([node-a]) is still dropped when this node does not own the session.
+      expect(
+        node.lifecycle.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, unavailable(), {
+          owners: ['node-a'],
+        }),
+      ).toBe(false);
+      expect(node.lifecycle.rows.kept(id, 'status')).toBeUndefined();
+
+      // An allowUnowned write ([node-a, null]) is preserved as [null] with no claim fence.
+      expect(
+        node.lifecycle.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, unavailable(), {
+          owners: ['node-a', null],
+        }),
+      ).toBe(true);
+      const kept = node.lifecycle.rows.kept(id, 'status');
+      expect(kept?.write.owners).toEqual([null]);
+      expect(kept?.claim).toBeUndefined();
+
+      // When the DB recovers while the row is unowned, the write lands cleanly.
+      await node.queue.flush();
+      expect((await rowOf()).status).toBe(SessionStatus.DISCONNECTED);
+
+      // If another node claims the row before the DB recovers, the downgraded [null] write does not overwrite it.
+      await sessions.update(id, {
+        status: SessionStatus.READY,
+        nodeId: 'node-b',
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      });
+      node.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: null }, node.lifecycle.rows.mark(id));
+      expect(
+        node.lifecycle.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, unavailable(), {
+          owners: ['node-a', null],
+        }),
+      ).toBe(true);
+      await node.queue.flush();
+      expect(await rowOf()).toMatchObject({ status: SessionStatus.READY, nodeId: 'node-b' });
+    });
+
+    it('owners(true) returns [nodeId, null] when ownership is active and undefined without ownership', () => {
+      const haNode = boot({ nodeId: 'node-a' });
+      expect(haNode.lifecycle.rows.owners()).toEqual(['node-a']);
+      expect(haNode.lifecycle.rows.owners(true)).toEqual(['node-a', null]);
+
+      const singleNode = boot();
+      expect(singleNode.lifecycle.rows.owners()).toBeUndefined();
+      expect(singleNode.lifecycle.rows.owners(true)).toBeUndefined();
+    });
+
+    it('apply() narrows claim-lost allowUnowned ([node, null]) writes to [null] instead of discarding them', async () => {
+      const node = boot({ nodeId: 'node-a' });
+      await expect(node.ownership!.claim(id)).resolves.toBe(true);
+      await sessions.update(id, { status: SessionStatus.READY, nodeId: 'node-a' });
+      node.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: null }, node.lifecycle.rows.mark(id));
+
+      // Park an allowUnowned write while the claim is active: claim() is captured and initially true.
+      expect(
+        node.lifecycle.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, unavailable(), {
+          owners: node.lifecycle.rows.owners(true),
+        }),
+      ).toBe(true);
+      const kept = node.lifecycle.rows.kept(id, 'status');
+      expect(kept?.write.owners).toEqual(['node-a', null]);
+      expect(kept?.claim?.()).toBe(true);
+
+      // Claim ends and row becomes unowned before DB recovery flush.
+      await node.ownership!.release(id);
+      expect(kept?.claim?.()).toBe(false);
+      expect((await rowOf()).nodeId).toBeNull();
+
+      await node.queue.flush();
+      expect(await rowOf()).toMatchObject({ status: SessionStatus.DISCONNECTED, nodeId: null });
+
+      // If a peer claimed the row after claim loss, the narrowed [null] write leaves the peer row intact.
+      await expect(node.ownership!.claim(id)).resolves.toBe(true);
+      await sessions.update(id, { status: SessionStatus.READY, nodeId: 'node-a' });
+      node.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: null }, node.lifecycle.rows.mark(id));
+      expect(
+        node.lifecycle.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, unavailable(), {
+          owners: node.lifecycle.rows.owners(true),
+        }),
+      ).toBe(true);
+      await node.ownership!.release(id);
+      await sessions.update(id, {
+        status: SessionStatus.READY,
+        nodeId: 'node-b',
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      });
+      await node.queue.flush();
+      expect(await rowOf()).toMatchObject({ status: SessionStatus.READY, nodeId: 'node-b' });
+
+      // If this same node re-claimed the row under a fresh claim, the earlier claim's narrowed [null] write does not clobber it.
+      await sessions.update(id, { status: SessionStatus.READY, nodeId: null, leaseExpiresAt: null });
+      await expect(node.ownership!.claim(id)).resolves.toBe(true);
+      node.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: null }, node.lifecycle.rows.mark(id));
+      expect(
+        node.lifecycle.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, unavailable(), {
+          owners: node.lifecycle.rows.owners(true),
+        }),
+      ).toBe(true);
+      await node.ownership!.release(id);
+      await expect(node.ownership!.claim(id)).resolves.toBe(true);
+      await sessions.update(id, { status: SessionStatus.READY, nodeId: 'node-a' });
+      await node.queue.flush();
+      expect(await rowOf()).toMatchObject({ status: SessionStatus.READY, nodeId: 'node-a' });
+
+      // An owner-only write ([node-a]) is still discarded after claim loss even if the row is unowned.
+      node.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: null }, node.lifecycle.rows.mark(id));
+      expect(
+        node.lifecycle.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, unavailable(), {
+          owners: node.lifecycle.rows.owners(),
+        }),
+      ).toBe(true);
+      await node.ownership!.release(id);
+      await node.queue.flush();
+      expect(await rowOf()).toMatchObject({ status: SessionStatus.READY, nodeId: null });
+    });
+
+    it('parks and lands logout clearPhone on an unowned row after claim release when DB temporarily refuses', async () => {
+      const node = boot({ nodeId: 'node-a' });
+      await sessions.update(id, {
+        status: SessionStatus.READY,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+      await node.service.start(id, { explicit: true });
+      node.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: '628111' }, node.lifecycle.rows.mark(id));
+
+      refuse = patch => ('phone' in patch ? unavailable() : undefined);
+      await expect(node.service.logout(id)).rejects.toThrow('disk I/O error');
+      refuse = undefined;
+
+      // Even if the claim was released leaving the row unowned, the parked clearPhone write narrows to [null] and lands.
+      await node.ownership!.release(id);
+      expect((await rowOf()).nodeId).toBeNull();
+      expect((await rowOf()).phone).toBe('628111');
+
+      await node.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        phone: null,
+        pairedNodeId: null,
+        pairedNodeUrl: null,
+      });
+    });
+
+    it('discards a pre-loss allowUnowned ([node, null]) write after lease loss even if the peer later releases the row', async () => {
+      const nodeA = boot({ nodeId: 'node-a' });
+      await expect(nodeA.ownership!.claim(id)).resolves.toBe(true);
+      await sessions.update(id, { status: SessionStatus.READY, nodeId: 'node-a' });
+      nodeA.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: null }, nodeA.lifecycle.rows.mark(id));
+
+      expect(
+        nodeA.lifecycle.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, unavailable(), {
+          owners: nodeA.lifecycle.rows.owners(true),
+        }),
+      ).toBe(true);
+
+      // Lease lapses and node-b claims then releases the row; node-a's heartbeat records lease loss.
+      await sessions.update(id, { nodeId: 'node-b', leaseExpiresAt: new Date(Date.now() + 60_000) });
+      await nodeA.ownership!.renew();
+      expect(nodeA.ownership!.hasLostLease(id)).toBe(true);
+      await sessions.update(id, { status: SessionStatus.READY, nodeId: null, leaseExpiresAt: null });
+
+      await nodeA.queue.flush();
+      expect(await rowOf()).toMatchObject({ status: SessionStatus.READY, nodeId: null });
+    });
+
+    it('parks and replays post-init relink pairedNodeId clear when DB refuses after initializeEngine', async () => {
+      const nodeB = boot({ nodeId: 'node-b', journalFile: 'node-b-relink.jsonl' });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+
+      refuse = patch => ('pairedNodeId' in patch ? unavailable() : undefined);
+      await expect(nodeB.service.start(id, { explicit: true, relink: true })).resolves.toMatchObject({ id });
+      refuse = undefined;
+
+      expect(nodeB.registry.has(id)).toBe(true);
+      expect(await rowOf()).toMatchObject({
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+
+      await nodeB.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        phone: '628111',
+        pairedNodeId: null,
+        pairedNodeUrl: null,
+      });
+    });
+
+    it('skips parking a relink pairedNodeId clear when onReady already parked pairedNodeId for this node', async () => {
+      const nodeB = boot({
+        nodeId: 'node-b',
+        nodeUrl: 'http://node-b:2785',
+        journalFile: 'node-b-relink-ready-parked.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+
+      nodeB.engine.initialize.mockImplementationOnce(cb => {
+        refuse = patch => ('phone' in patch || 'pairedNodeId' in patch ? unavailable() : undefined);
+        nodeB.engine.getStatus.mockReturnValue(EngineStatus.READY);
+        cb.onReady?.('628111', 'Alice');
+        return Promise.resolve();
+      });
+
+      await expect(nodeB.service.start(id, { explicit: true, relink: true })).resolves.toMatchObject({ id });
+      refuse = undefined;
+
+      const kept = nodeB.lifecycle.rows.kept(id, 'phone');
+      expect(kept?.write.with).toMatchObject({
+        pairedNodeId: 'node-b',
+        pairedNodeUrl: 'http://node-b:2785/',
+      });
+
+      await nodeB.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        phone: '628111',
+        pairedNodeId: 'node-b',
+        pairedNodeUrl: 'http://node-b:2785/',
+      });
+    });
+
+    it('skips parking a relink pairedNodeId clear when its DB update fails after onReady arrived in flight', async () => {
+      const nodeB = boot({
+        nodeId: 'node-b',
+        nodeUrl: 'http://node-b:2785',
+        journalFile: 'node-b-relink-inflight-ready.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+
+      let triggered = false;
+      beforeWrite = patch => {
+        if (!triggered && patch.pairedNodeId === null) {
+          triggered = true;
+          nodeB.callbacks().onReady!('628111', 'Alice');
+        }
+        return Promise.resolve();
+      };
+      refuse = patch => (patch.pairedNodeId === null ? unavailable() : undefined);
+
+      await expect(nodeB.service.start(id, { explicit: true, relink: true })).resolves.toMatchObject({ id });
+      beforeWrite = undefined;
+      refuse = undefined;
+
+      await until(async () => (await rowOf()).pairedNodeId === 'node-b');
+      expect(nodeB.lifecycle.rows.kept(id, 'phone')).toBeUndefined();
+      await nodeB.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        phone: '628111',
+        pairedNodeId: 'node-b',
+        pairedNodeUrl: 'http://node-b:2785/',
+      });
+    });
+
+    it('settles a parked relink pairedNodeId clear when a LID-only onReady writes paired affinity', async () => {
+      const nodeB = boot({
+        nodeId: 'node-b',
+        nodeUrl: 'http://node-b:2785',
+        journalFile: 'node-b-relink-lid-ready.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+
+      refuse = patch => ('pairedNodeId' in patch ? unavailable() : undefined);
+      await expect(nodeB.service.start(id, { explicit: true, relink: true })).resolves.toMatchObject({ id });
+      refuse = undefined;
+      expect(nodeB.lifecycle.rows.kept(id, 'phone')?.write.with).toEqual({
+        pairedNodeId: null,
+        pairedNodeUrl: null,
+        pairedCredential: null,
+        pairedCredentialAt: null,
+      });
+
+      // LID-only onReady reports empty phone while the row already holds phone '628111'.
+      const paired = landing(patch => patch.pairedNodeId === 'node-b');
+      nodeB.callbacks().onReady!('', 'Alice');
+      await paired;
+
+      expect(nodeB.lifecycle.rows.kept(id, 'phone')).toBeUndefined();
+      await nodeB.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        phone: '628111',
+        pairedNodeId: 'node-b',
+        pairedNodeUrl: 'http://node-b:2785/',
+      });
+    });
+
+    it('preserves a parked terminal unlink phone clear when a LID-only onReady writes paired affinity', async () => {
+      const nodeB = boot({
+        nodeId: 'node-b',
+        nodeUrl: 'http://node-b:2785',
+        journalFile: 'node-b-lid-ready-preserves-unlink.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+      await nodeB.service.start(id, { explicit: true });
+      nodeB.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: '628111' }, nodeB.lifecycle.rows.mark(id));
+
+      // Park a terminal unlink (phone -> null) with pairedNodeId: null.
+      expect(
+        nodeB.lifecycle.rows.keepSet(id, 'phone', null, unavailable(), {
+          owners: nodeB.lifecycle.rows.owners(),
+          with: { pairedNodeId: null, pairedNodeUrl: null },
+        }),
+      ).toBe(true);
+
+      const paired = landing(patch => patch.pairedNodeId === 'node-b');
+      nodeB.callbacks().onReady!('', 'Alice');
+      await paired;
+
+      // Only pairedNodeId/pairedNodeUrl are stripped; the parked phone -> null transition remains intact.
+      const kept = nodeB.lifecycle.rows.kept(id, 'phone');
+      expect(kept?.write.moves).toEqual([['628111', null]]);
+      expect(kept?.write.with).toBeUndefined();
+
+      await nodeB.queue.flush();
+      expect((await rowOf()).phone).toBeNull();
+    });
+
+    it('preserves a parked pushName update when a LID-only onReady writes paired affinity', async () => {
+      const nodeB = boot({
+        nodeId: 'node-b',
+        nodeUrl: 'http://node-b:2785',
+        journalFile: 'node-b-lid-ready-preserves-pushname.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pushName: null,
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+      await nodeB.service.start(id, { explicit: true });
+      nodeB.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: '628111' }, nodeB.lifecycle.rows.mark(id));
+
+      expect(
+        nodeB.lifecycle.rows.keepSet(id, 'phone', '628111', unavailable(), {
+          owners: nodeB.lifecycle.rows.owners(),
+          with: { pushName: 'Alice', pairedNodeId: 'node-a', pairedNodeUrl: 'http://node-a:2785' },
+        }),
+      ).toBe(true);
+
+      const paired = landing(patch => patch.pairedNodeId === 'node-b');
+      nodeB.callbacks().onReady!('', '');
+      await paired;
+
+      const kept = nodeB.lifecycle.rows.kept(id, 'phone');
+      expect(kept?.write.with).toEqual({ pushName: 'Alice' });
+
+      await nodeB.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        phone: '628111',
+        pushName: 'Alice',
+        pairedNodeId: 'node-b',
+        pairedNodeUrl: 'http://node-b:2785/',
+      });
+    });
+
+    it('parks and replays paired affinity on LID-only onReady DB failure when phone is known non-null', async () => {
+      const nodeB = boot({
+        nodeId: 'node-b',
+        nodeUrl: 'http://node-b:2785',
+        journalFile: 'node-b-lid-ready-parks-affinity.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+      await nodeB.service.start(id, { explicit: true });
+
+      refuse = patch => ('pairedNodeId' in patch ? unavailable() : undefined);
+      nodeB.callbacks().onReady!('', 'Alice');
+      await until(() => nodeB.lifecycle.rows.kept(id, 'phone')?.write.with?.pairedNodeId === 'node-b');
+      refuse = undefined;
+
+      const kept = nodeB.lifecycle.rows.kept(id, 'phone');
+      expect(kept?.write.moves).toEqual([['628111', '628111']]);
+      expect(kept?.write.with).toEqual({
+        pairedNodeId: 'node-b',
+        pairedNodeUrl: 'http://node-b:2785/',
+        pairedCredential: null,
+        pairedCredentialAt: null,
+      });
+
+      await nodeB.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        phone: '628111',
+        pairedNodeId: 'node-b',
+        pairedNodeUrl: 'http://node-b:2785/',
+      });
+    });
+
+    it('skips parking paired affinity on LID-only onReady DB failure when phone is null or a terminal unlink is parked', async () => {
+      const nodeB = boot({
+        nodeId: 'node-b',
+        nodeUrl: 'http://node-b:2785',
+        journalFile: 'node-b-lid-ready-skip-park.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: null,
+        pairedNodeId: null,
+        pairedNodeUrl: null,
+      });
+      await nodeB.service.start(id, { explicit: true });
+
+      expect(
+        nodeB.lifecycle.rows.keepPairedAffinity(
+          id,
+          { pairedNodeId: 'node-b', pairedNodeUrl: 'http://node-b:2785' },
+          unavailable(),
+          { owners: nodeB.lifecycle.rows.owners() },
+        ),
+      ).toBe(false);
+      expect(nodeB.lifecycle.rows.kept(id, 'phone')).toBeUndefined();
+
+      // Now simulate a known bound phone with an active parked terminal unlink (phone -> null).
+      await sessions.update(id, { phone: '628111', pairedNodeId: 'node-a', pairedNodeUrl: 'http://node-a:2785' });
+      nodeB.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: '628111' }, nodeB.lifecycle.rows.mark(id));
+      expect(
+        nodeB.lifecycle.rows.keepSet(id, 'phone', null, unavailable(), {
+          owners: nodeB.lifecycle.rows.owners(),
+          with: { pairedNodeId: null, pairedNodeUrl: null },
+        }),
+      ).toBe(true);
+
+      refuse = patch => ('pairedNodeId' in patch ? unavailable() : undefined);
+      nodeB.callbacks().onReady!('', 'Alice');
+      await until(() =>
+        (sessions.update as jest.Mock).mock.calls.some(
+          ([, p]) => (p as { pairedNodeId?: unknown }).pairedNodeId === 'node-b',
+        ),
+      );
+      refuse = undefined;
+
+      // The parked terminal unlink must remain untouched and land cleanly on flush.
+      const kept = nodeB.lifecycle.rows.kept(id, 'phone');
+      expect(kept?.write.moves).toEqual([['628111', null]]);
+      expect(kept?.write.with).toEqual({ pairedNodeId: null, pairedNodeUrl: null });
+
+      await nodeB.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        phone: null,
+        pairedNodeId: null,
+        pairedNodeUrl: null,
+      });
+    });
+
+    it('discards parked LID-only paired affinity after claim loss', async () => {
+      const nodeB = boot({
+        nodeId: 'node-b',
+        nodeUrl: 'http://node-b:2785',
+        journalFile: 'node-b-lid-ready-claim-loss.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+      await nodeB.service.start(id, { explicit: true });
+
+      refuse = patch => ('pairedNodeId' in patch ? unavailable() : undefined);
+      nodeB.callbacks().onReady!('', 'Alice');
+      await until(() => nodeB.lifecycle.rows.kept(id, 'phone')?.write.with?.pairedNodeId === 'node-b');
+      refuse = undefined;
+
+      // Peer takes over the row and lease expires on node-b.
+      await sessions.update(id, { nodeId: 'node-c', leaseExpiresAt: new Date(Date.now() + 60_000) });
+      await nodeB.ownership!.renew();
+      expect(nodeB.ownership!.hasLostLease(id)).toBe(true);
+
+      await nodeB.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        nodeId: 'node-c',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+    });
+
+    it('strips stale pre-relink paired affinity before initializeEngine on same-node relink', async () => {
+      const nodeA = boot({
+        nodeId: 'node-a',
+        nodeUrl: 'http://node-a:2785',
+        journalFile: 'node-a-same-node-relink.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+      await expect(nodeA.ownership!.claim(id)).resolves.toBe(true);
+      nodeA.lifecycle.rows.saw(
+        id,
+        { status: SessionStatus.DISCONNECTED, phone: '628111' },
+        nodeA.lifecycle.rows.mark(id),
+      );
+
+      // Pre-relink parked READY write under the same node's live claim generation.
+      expect(
+        nodeA.lifecycle.rows.keepSet(id, 'phone', '628111', unavailable(), {
+          owners: nodeA.lifecycle.rows.owners(),
+          with: { pushName: 'Alice', pairedNodeId: 'node-a', pairedNodeUrl: 'http://node-a:2785' },
+        }),
+      ).toBe(true);
+
+      let keptDuringInit: ReturnType<typeof nodeA.lifecycle.rows.kept>;
+      nodeA.engine.initialize.mockImplementationOnce(() => {
+        keptDuringInit = nodeA.lifecycle.rows.kept(id, 'phone');
+        return Promise.resolve();
+      });
+
+      // Refuse pairedNodeId clear so clearPairedNodeAfterRelink takes its catch path.
+      refuse = patch => ('pairedNodeId' in patch ? unavailable() : undefined);
+      await expect(nodeA.service.start(id, { explicit: true, relink: true })).resolves.toMatchObject({ id });
+      refuse = undefined;
+
+      // Before initializeEngine, stale pairedNodeId/pairedNodeUrl were stripped while pushName stayed.
+      expect(keptDuringInit!.write.with).toEqual({ pushName: 'Alice' });
+      // Because stale pairedNodeId was stripped, alreadyPairedHere did not false-positive and the clear parked.
+      expect(nodeA.lifecycle.rows.kept(id, 'phone')?.write.with).toEqual({
+        pushName: 'Alice',
+        pairedNodeId: null,
+        pairedNodeUrl: null,
+        pairedCredential: null,
+        pairedCredentialAt: null,
+      });
+
+      await nodeA.queue.flush();
+      expect(await rowOf()).toMatchObject({
+        phone: '628111',
+        pushName: 'Alice',
+        pairedNodeId: null,
+        pairedNodeUrl: null,
+      });
+    });
+
+    it('does not wipe freshly persisted paired affinity when a relink engine disconnects right after READY', async () => {
+      const nodeB = boot({
+        nodeId: 'node-b',
+        nodeUrl: 'http://node-b:2785',
+        journalFile: 'node-b-relink-ready-then-disconnect.jsonl',
+      });
+      await sessions.update(id, {
+        status: SessionStatus.DISCONNECTED,
+        phone: '628111',
+        pairedNodeId: 'node-a',
+        pairedNodeUrl: 'http://node-a:2785',
+      });
+
+      nodeB.engine.initialize.mockImplementationOnce(cb => {
+        // Engine reaches READY and writes pairedNodeId = node-b, then transiently disconnects
+        // before initialize() resolves (clearing reconnectState.readyAt in scheduleReconnect).
+        nodeB.engine.getStatus.mockReturnValue(EngineStatus.READY);
+        cb.onReady?.('628111', 'Alice');
+        nodeB.engine.getStatus.mockReturnValue(EngineStatus.DISCONNECTED);
+        cb.onDisconnected?.('CONFLICT');
+        return Promise.resolve();
+      });
+
+      await expect(nodeB.service.start(id, { explicit: true, relink: true })).resolves.toMatchObject({ id });
+      await until(async () => (await rowOf()).pairedNodeId === 'node-b');
+      await nodeB.queue.flush();
+
+      expect(await rowOf()).toMatchObject({
+        phone: '628111',
+        pairedNodeId: 'node-b',
+        pairedNodeUrl: 'http://node-b:2785/',
+      });
+    });
+
+    it('rejects owners(true) keep() narrowing when hasLostLease is already true before keep() runs', async () => {
+      const nodeA = boot({ nodeId: 'node-a', journalFile: 'node-a-lost-lease-keep.jsonl' });
+      await expect(nodeA.ownership!.claim(id)).resolves.toBe(true);
+      await sessions.update(id, { status: SessionStatus.READY, nodeId: 'node-a', phone: '628111' });
+      nodeA.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: '628111' }, nodeA.lifecycle.rows.mark(id));
+
+      // Peer takes over, node-a observes lease loss, then peer releases leaving the row unowned.
+      await sessions.update(id, { nodeId: 'node-b', leaseExpiresAt: new Date(Date.now() + 60_000) });
+      await nodeA.ownership!.renew();
+      expect(nodeA.ownership!.hasLostLease(id)).toBe(true);
+      await sessions.update(id, { status: SessionStatus.READY, nodeId: null, leaseExpiresAt: null });
+
+      expect(
+        nodeA.lifecycle.rows.keepSet(id, 'status', SessionStatus.DISCONNECTED, unavailable(), {
+          owners: nodeA.lifecycle.rows.owners(true),
+        }),
+      ).toBe(false);
+      expect(
+        nodeA.lifecycle.rows.keepSet(id, 'phone', null, unavailable(), {
+          owners: nodeA.lifecycle.rows.owners(true),
+          with: { pairedNodeId: null, pairedNodeUrl: null },
+        }),
+      ).toBe(false);
+      expect(nodeA.lifecycle.rows.kept(id, 'status')).toBeUndefined();
+      expect(nodeA.lifecycle.rows.kept(id, 'phone')).toBeUndefined();
+
+      await nodeA.queue.flush();
+      expect(await rowOf()).toMatchObject({ status: SessionStatus.READY, phone: '628111', nodeId: null });
+    });
+
+    it('parks an explicit unowned ([null]) operator desiredState write even when hasLostLease is true', async () => {
+      const nodeA = boot({ nodeId: 'node-a', journalFile: 'node-a-explicit-unowned-stop.jsonl' });
+      await nodeA.service.start(id, { explicit: true });
+      // Peer takes over, node-a observes lease loss, then peer releases leaving the row unowned.
+      await sessions.update(id, { nodeId: 'node-b', leaseExpiresAt: new Date(Date.now() + 60_000) });
+      await nodeA.ownership!.renew();
+      expect(nodeA.ownership!.hasLostLease(id)).toBe(true);
+      expect(nodeA.ownership!.owns(id)).toBe(false);
+      await sessions.update(id, { nodeId: null, leaseExpiresAt: null, desiredState: null });
+
+      // Operator force-kills the local engine while DB refuses desiredState writes:
+      // forceKill passes [null] directly because this node no longer holds the claim.
+      refuse = patch => ('desiredState' in patch ? unavailable() : undefined);
+      await nodeA.service.forceKill(id);
+      refuse = undefined;
+
+      expect(nodeA.lifecycle.rows.kept(id, 'desiredState')?.write.owners).toEqual([null]);
+      expect((await rowOf()).desiredState).toBeNull();
+
+      await nodeA.queue.flush();
+      expect((await rowOf()).desiredState).toBe('stopped');
+
+      // An explicit [null] desiredState write parked while hasLostLease is true still leaves
+      // a peer-owned row untouched if another node claims it before recovery.
+      await sessions.update(id, {
+        desiredState: null,
+        nodeId: 'node-b',
+        leaseExpiresAt: new Date(Date.now() + 60_000),
+      });
+      expect(
+        nodeA.lifecycle.rows.keep(
+          id,
+          { field: 'desiredState', moves: [[null, 'stopped']], owners: [null] },
+          unavailable(),
+        ),
+      ).toBe(true);
+      await nodeA.queue.flush();
+      expect(await rowOf()).toMatchObject({ desiredState: null, nodeId: 'node-b' });
+    });
+
+    it('lands pairedCredential and pairedCredentialAt (both ISO timestamp and null without epoch fallback) and strips them in pairedNodeWritten', async () => {
+      const node = boot({ nodeId: 'node-a', journalFile: 'node-a-paired-cred-park.jsonl' });
+      const stampedAt = new Date('2026-12-16T11:22:33.000Z');
+      await sessions.update(id, { status: SessionStatus.READY, phone: '628111' });
+      await node.service.start(id, { explicit: true });
+      node.lifecycle.rows.saw(id, { status: SessionStatus.READY, phone: '628111' }, node.lifecycle.rows.mark(id));
+
+      expect(
+        node.lifecycle.rows.keepPairedAffinity(
+          id,
+          {
+            pairedNodeId: 'node-a',
+            pairedNodeUrl: 'http://node-a:2785/',
+            pairedCredential: 'f'.repeat(64),
+            pairedCredentialAt: stampedAt.toISOString(),
+          },
+          unavailable(),
+          { owners: node.lifecycle.rows.owners() },
+        ),
+      ).toBe(true);
+
+      await node.queue.flush();
+      const landed = await rowOf();
+      expect(landed.pairedCredential).toBe('f'.repeat(64));
+      expect(landed.pairedCredentialAt).toBeInstanceOf(Date);
+      expect(landed.pairedCredentialAt?.getTime()).toBe(stampedAt.getTime());
+
+      // Landing null pairedCredentialAt keeps null (never coerced to 1970-01-01).
+      expect(
+        node.lifecycle.rows.keepPairedAffinity(
+          id,
+          {
+            pairedNodeId: 'node-a',
+            pairedNodeUrl: 'http://node-a:2785/',
+            pairedCredential: null,
+            pairedCredentialAt: null,
+          },
+          unavailable(),
+          { owners: node.lifecycle.rows.owners() },
+        ),
+      ).toBe(true);
+      await node.queue.flush();
+      const nulled = await rowOf();
+      expect(nulled.pairedCredential).toBeNull();
+      expect(nulled.pairedCredentialAt).toBeNull();
+
+      // pairedNodeWritten strips pairedCredential and pairedCredentialAt alongside pairedNodeId/pairedNodeUrl.
+      expect(
+        node.lifecycle.rows.keepSet(id, 'phone', '628111', unavailable(), {
+          owners: node.lifecycle.rows.owners(),
+          with: {
+            pushName: 'Alice',
+            pairedNodeId: 'node-a',
+            pairedNodeUrl: 'http://node-a:2785/',
+            pairedCredential: 'e'.repeat(64),
+            pairedCredentialAt: stampedAt.toISOString(),
+          },
+        }),
+      ).toBe(true);
+      const superseded = node.lifecycle.rows.kept(id, 'phone');
+      node.lifecycle.rows.pairedNodeWritten(id, superseded);
+      expect(node.lifecycle.rows.kept(id, 'phone')?.write.with).toEqual({ pushName: 'Alice' });
     });
   });
 });

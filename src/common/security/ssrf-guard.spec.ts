@@ -3,6 +3,7 @@ import {
   assertSafeFetchUrl,
   assertNoRedirect,
   SsrfBlockedError,
+  RedirectRefusedError,
   isSsrfProtectionEnabled,
   redactSsrfError,
   resolveSafeFetchTarget,
@@ -273,22 +274,24 @@ describe('resolveSafeFetchTarget', () => {
     }
   }, 1000);
 
-  it('falls back to the default deadline when SSRF_DNS_TIMEOUT_MS overflows a Node timer', async () => {
-    // Node clamps a delay above 2^31-1 ms to 1 ms, which would fail every lookup at once.
+  it('falls back to the default deadline when SSRF_DNS_TIMEOUT_MS is non-decimal or overflows a Node timer', async () => {
+    // Node clamps a delay above 2^31-1 ms to 1 ms, and non-decimal spellings like 1e1 / 0x0a are rejected.
     const prev = process.env.SSRF_DNS_TIMEOUT_MS;
-    process.env.SSRF_DNS_TIMEOUT_MS = '9999999999';
-    (dnsPromises.lookup as jest.Mock).mockReturnValueOnce(
-      new Promise(resolve => setTimeout(() => resolve([{ address: '93.184.216.34', family: 4 }]), 50)),
-    );
     try {
-      await expect(resolveSafeFetchTarget('https://slow.example/hook')).resolves.toEqual([
-        { address: '93.184.216.34', family: 4 },
-      ]);
+      for (const bad of ['9999999999', '1e1', '0x0a', '10ms']) {
+        process.env.SSRF_DNS_TIMEOUT_MS = bad;
+        (dnsPromises.lookup as jest.Mock).mockReturnValueOnce(
+          new Promise(resolve => setTimeout(() => resolve([{ address: '93.184.216.34', family: 4 }]), 30)),
+        );
+        await expect(resolveSafeFetchTarget('https://slow.example/hook')).resolves.toEqual([
+          { address: '93.184.216.34', family: 4 },
+        ]);
+      }
     } finally {
       if (prev === undefined) delete process.env.SSRF_DNS_TIMEOUT_MS;
       else process.env.SSRF_DNS_TIMEOUT_MS = prev;
     }
-  }, 1000);
+  }, 2000);
 });
 
 describe('urlCarriesCredentials', () => {
@@ -447,6 +450,40 @@ describe('withSafeFetch (guarded + pinned fetch)', () => {
     }
   });
 
+  it('calls onResponse for every hop that answers, a redirect included, before use runs', async () => {
+    (dnsPromises.lookup as jest.Mock)
+      .mockResolvedValueOnce([{ address: '93.184.216.34', family: 4 }])
+      .mockResolvedValueOnce([{ address: '185.199.108.153', family: 4 }]);
+    (undiciFetch as jest.Mock)
+      .mockResolvedValueOnce({
+        status: 302,
+        type: 'basic',
+        headers: new Map([['location', 'https://objects.githubusercontent.com/cdn/p.zip']]),
+      })
+      .mockResolvedValueOnce({ status: 200, type: 'basic' });
+    const order: string[] = [];
+    const onResponse = jest.fn(() => order.push('response'));
+    const use = jest.fn(() => order.push('use'));
+
+    await withSafeFetch('https://github.com/x/releases/download/v1/p.zip', {}, use, {
+      followRedirects: true,
+      onResponse,
+    });
+
+    expect(onResponse).toHaveBeenCalledTimes(2);
+    expect(order).toEqual(['response', 'response', 'use']);
+  });
+
+  it('does not call onResponse when the URL is refused before any connection', async () => {
+    const onResponse = jest.fn();
+
+    await expect(
+      withSafeFetch('http://127.0.0.1/p.zip', {}, jest.fn(), { followRedirects: true, onResponse }),
+    ).rejects.toThrow(SsrfBlockedError);
+
+    expect(onResponse).not.toHaveBeenCalled();
+  });
+
   it('still rejects an internal ORIGINAL url even with followRedirects (scheme/host validated first)', async () => {
     const use = jest.fn();
     await expect(withSafeFetch('http://127.0.0.1/p.zip', {}, use, { followRedirects: true })).rejects.toThrow(
@@ -475,7 +512,7 @@ describe('withSafeFetch (guarded + pinned fetch)', () => {
         followRedirects: true,
       }).catch((caught: unknown) => caught);
 
-      expect(error).toBeInstanceOf(Error);
+      expect(error).toBeInstanceOf(RedirectRefusedError);
       expect((error as Error).message).toBe(URL_CREDENTIALS_MESSAGE);
       expect((error as Error).message).not.toContain('s3cr3t');
       expect(use).not.toHaveBeenCalled();
@@ -520,9 +557,12 @@ describe('withSafeFetch (guarded + pinned fetch)', () => {
       });
       const use = jest.fn();
 
-      await expect(
-        withSafeFetch('https://github.com/x/releases/p.zip', {}, use, { followRedirects: true }),
-      ).rejects.toThrow(/downgrades from https to http/);
+      const error: unknown = await withSafeFetch('https://github.com/x/releases/p.zip', {}, use, {
+        followRedirects: true,
+      }).catch((caught: unknown) => caught);
+
+      expect(error).toBeInstanceOf(RedirectRefusedError);
+      expect((error as Error).message).toMatch(/downgrades from https to http/);
       expect(use).not.toHaveBeenCalled();
       expect(undiciFetch as jest.Mock).toHaveBeenCalledTimes(1);
     } finally {
@@ -652,7 +692,7 @@ describe('withSafeFetch (guarded + pinned fetch)', () => {
       followRedirects: true,
     }).catch((err: unknown) => err);
 
-    expect(error).toBeInstanceOf(Error);
+    expect(error).toBeInstanceOf(RedirectRefusedError);
     expect((error as Error).message).toContain('Too many redirects');
     expect(redactSsrfError(error)).toContain('Too many redirects');
   });
@@ -1073,4 +1113,13 @@ describe('redactSsrfError redacts network topology', () => {
   it('leaves ordinary operator-actionable messages untouched', () => {
     expect(redactSsrfError(new Error('socket hang up'))).toBe('socket hang up');
   });
+});
+
+describe('isBlockedAddress zone-id fail-closed handling', () => {
+  it.each(['2002:7f00:1::%eth0', '2001:0:a9fe:a9fe::%eth0', '2606:4700:4700::1111%eth0', 'fe80::1%eth0'])(
+    'blocks scoped IPv6 address with zone id %s',
+    ip => {
+      expect(isBlockedAddress(ip)).toBe(true);
+    },
+  );
 });

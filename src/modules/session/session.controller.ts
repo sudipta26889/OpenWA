@@ -179,9 +179,9 @@ export class SessionController {
     @Query('offset') offset?: string,
     @Query('name') name?: string | string[],
   ): Promise<SessionResponseDto[]> {
-    // ?name=a&name=b arrives as an array and ?name= as ''; neither names one session, and silently
-    // dropping the filter would hand back every session instead.
-    if (Array.isArray(name) || name === '') {
+    // ?name=a&name=b arrives as an array, ?name[foo]=bar as an object, and ?name= as ''; none names
+    // one session, and silently dropping the filter would hand back every session instead.
+    if (name !== undefined && (typeof name !== 'string' || name === '' || name.includes('\0'))) {
       throw new BadRequestException('name must be a single non-empty value');
     }
     // Scope to the key's allowedSessions so a session-restricted key cannot enumerate every
@@ -191,7 +191,7 @@ export class SessionController {
       offset: offset ? parseInt(offset, 10) : undefined,
       name,
     });
-    const now = await this.sessionService.leaseClockNow?.();
+    const now = await this.sessionService.leaseClockNow();
     return sessions.map(s => this.transformSession(s, now));
   }
 
@@ -209,7 +209,7 @@ export class SessionController {
   @ApiResponse({ status: 404, description: 'Session not found' })
   async findOne(@Param('sessionId', SessionIdPipe) id: string): Promise<SessionResponseDto> {
     const session = await this.sessionService.findOne(id);
-    const now = await this.sessionService.leaseClockNow?.();
+    const now = await this.sessionService.leaseClockNow();
     return this.transformSession(session, now);
   }
 
@@ -335,12 +335,20 @@ export class SessionController {
       'remove nothing. Ownership loss stops later deletion units; earlier batches may already be committed.',
   })
   @ApiResponse({
+    status: 421,
+    description:
+      "This node does not hold the session's stored credentials; sent by a node to a peer during " +
+      'paired-node routing, and seen by a client only while an older node relays it during an upgrade; retry.',
+  })
+  @ApiResponse({
     status: 503,
     description:
       'The session could not be read, checked, claimed or recorded for the delete because the database did not ' +
       'answer (nothing is deleted; a delete whose record the database did not confirm may have been recorded, and ' +
       'repeating it is safe), or, on SQLite, another database transaction stayed open for 10 s before a delete ' +
-      'transaction (no further rows are removed). Retry the delete.',
+      'transaction (no further rows are removed), or, on PostgreSQL, a restore is replacing the database (nothing is ' +
+      "torn down or removed), or the node holding this session's stored credentials could not be reached or " +
+      'verified (nothing is deleted). Retry the delete.',
   })
   async delete(@Param('sessionId', SessionIdPipe) id: string): Promise<void> {
     const session = await this.sessionService.findOneForDelete(id);
@@ -359,6 +367,13 @@ export class SessionController {
     summary: 'Start a session and initialize WhatsApp connection',
   })
   @ApiParam({ name: 'sessionId', description: 'Session ID' })
+  @ApiQuery({
+    name: 'relink',
+    required: false,
+    type: Boolean,
+    description:
+      'Set true to start fresh QR pairing on this node when stored credentials belong to another node and are unavailable locally.',
+  })
   @ApiResponse({
     status: 200,
     description: 'Session started',
@@ -367,7 +382,7 @@ export class SessionController {
   @ApiResponse({
     status: 400,
     description:
-      'Session already started or already starting, or this node is at its MAX_CONCURRENT_SESSIONS cap ' +
+      'Session already started or already starting, invalid `relink` query value, or this node is at its MAX_CONCURRENT_SESSIONS cap ' +
       '(`Maximum concurrent sessions reached (N)`), answered only after the 404 and the 409 for a ' +
       'session running on another node; a start refused at the cap launches nothing and leaves a ' +
       'stop in place.',
@@ -381,7 +396,12 @@ export class SessionController {
       'SESSION_NAME_TEARDOWN_PENDING`; wait for it to settle and retry. No destructive side ' +
       'effect runs before this refusal. Also returned when another node currently holds this ' +
       "session's engine: only the owner may start it, and the claim is refused before any engine " +
-      'is launched, so no second connection to the account is opened. Also returned, with no `code`, ' +
+      'is launched, so no second connection to the account is opened. Also returned with `code: ' +
+      "SESSION_CREDENTIALS_ON_OTHER_NODE` only on a node with `NODE_URL` set when this session's stored " +
+      'credentials are absent locally and not owned by this node (paired on another node or not yet ' +
+      'recorded on a pairing node) and `relink=true` was not passed, or with `code: ' +
+      'SESSION_CREDENTIALS_SUPERSEDED` when local credentials differ from the set recorded at the ' +
+      "session's last `READY` on another node. Also returned, with no `code`, " +
       'when a stop, a logout or force-kill that found a running engine, or a data import (`stopOrphans`) ' +
       'of this session began or finished while the start was waiting, or a delete of it was still ' +
       'running: the start yields and launches nothing. After a stop or force-kill, a new POST /start ' +
@@ -389,11 +409,19 @@ export class SessionController {
       'retry answers 404.',
   })
   @ApiResponse({
+    status: 421,
+    description:
+      "This node does not hold the session's stored credentials; sent by a node to a peer during " +
+      'paired-node routing, and seen by a client only while an older node relays it during an upgrade; retry.',
+  })
+  @ApiResponse({
     status: 503,
     description:
       'The gateway is shutting down, the session could not be checked (the database could not serve the read) or ' +
-      "claimed for this node (nothing was launched), or the engine's browser or socket connection died during " +
-      'launch and the one automatic retry failed too (no engine is left running); the start can be retried.',
+      'claimed for this node, or, on PostgreSQL, a restore is running where the start would take over the session ' +
+      'from a lapsed node (nothing was launched), or when `SESSION_PROXY_SECRET` is set and the paired node ' +
+      "answered without a valid membership proof (nothing was launched), or the engine's browser or socket " +
+      'connection died during launch and the one automatic retry failed too (no engine is left running); the start can be retried.',
   })
   @ApiResponse({
     status: 504,
@@ -402,8 +430,28 @@ export class SessionController {
       'a stalled browser or resource limit, or, on whatsapp-web.js, an unreachable proxyUrl or the auth ' +
       'timeout); the engine is torn down and the start can be retried.',
   })
-  async start(@Param('sessionId', SessionIdPipe) id: string): Promise<SessionResponseDto> {
-    const session = await this.sessionService.start(id, { explicit: true });
+  async start(
+    @Param('sessionId', SessionIdPipe) id: string,
+    @Query('relink') relink?: string | string[],
+  ): Promise<SessionResponseDto> {
+    let relinkFlag = false;
+    if (relink !== undefined) {
+      if (typeof relink !== 'string') {
+        throw new BadRequestException('relink must be a boolean');
+      }
+      const normalized = relink.trim().toLowerCase();
+      if (normalized === 'true' || normalized === '1') {
+        relinkFlag = true;
+      } else if (normalized === 'false' || normalized === '0') {
+        relinkFlag = false;
+      } else {
+        throw new BadRequestException('relink must be a boolean');
+      }
+    }
+    const session = await this.sessionService.start(
+      id,
+      relinkFlag ? { explicit: true, relink: true } : { explicit: true },
+    );
     await this.auditService.logInfo(AuditAction.SESSION_STARTED, {
       sessionId: session.id,
       sessionName: session.name,
@@ -444,7 +492,8 @@ export class SessionController {
     status: 503,
     description:
       'The database did not answer the read of the session, the check of whether another node holds it or the ' +
-      'write that records the stop, so nothing was stopped. A stop whose record the database did not confirm may ' +
+      'write that records the stop, or, on PostgreSQL, a restore is running where the stop would take over the ' +
+      'session from a lapsed node, so nothing was stopped. A stop whose record the database did not confirm may ' +
       'have been recorded, and repeating it is safe. Retry the stop.',
   })
   async stop(@Param('sessionId', SessionIdPipe) id: string): Promise<SessionResponseDto> {
@@ -672,8 +721,9 @@ export class SessionController {
   ): Promise<{ id: string; name: string; linkedParentJID?: string | null }[]> {
     // Filtered before paging, as getChats is, so a chat-restricted key sees only its groups and
     // never a short window while an allowed group sat just past it.
-    const visible = await this.chatScope.filter(apiKey, await this.sessionService.listGroups(id), g => g.id);
-    return paginate(visible, limit ? parseInt(limit, 10) : undefined, offset ? parseInt(offset, 10) : undefined);
+    const skip = offset ? parseInt(offset, 10) : undefined;
+    const visible = await this.chatScope.filter(apiKey, await this.sessionService.listGroups(id, skip), g => g.id);
+    return paginate(visible, limit ? parseInt(limit, 10) : undefined, skip);
   }
 
   @ChatScoped('filtered')

@@ -22,10 +22,19 @@ function hasPathControlChar(value: string): boolean {
  * Rejects dangling symlinks fail-closed so a symlink pointing to an uncreated path outside the
  * data directory cannot bypass containment.
  */
-function resolveCanonicalAncestorPath(targetPath: string): string {
+function resolveCanonicalAncestorPath(targetPath: string, stopAtDir?: string, stopAtCanonical?: string): string {
   const trailing: string[] = [];
   let cursor = path.resolve(targetPath);
+  const stopDir = stopAtDir ? path.resolve(stopAtDir) : undefined;
   while (true) {
+    if (stopDir && stopAtCanonical !== undefined) {
+      if (cursor === stopDir) {
+        return trailing.length > 0 ? path.join(stopAtCanonical, ...trailing.reverse()) : stopAtCanonical;
+      }
+      if (!cursor.startsWith(stopDir + path.sep)) {
+        throw new Error('path escapes containment root');
+      }
+    }
     try {
       const real = fs.realpathSync(cursor);
       return trailing.length > 0 ? path.join(real, ...trailing.reverse()) : real;
@@ -88,14 +97,14 @@ function assertContainedDataSubpath(
   const cwd = process.cwd();
   const dataRoot = path.resolve(cwd, DEFAULT_DATA_DIR);
   const resolvedTarget = path.resolve(cwd, trimmed);
-  if (!isStrictlyInside(dataRoot, resolvedTarget)) {
+  if (!isStrictlyInside(dataRoot, resolvedTarget) || !resolvedTarget.startsWith(dataRoot + path.sep)) {
     throw new BadRequestException(
       `Refusing to save ${fieldLabel} '${submitted}': path must be a subdirectory inside ${DEFAULT_DATA_DIR}`,
     );
   }
   try {
     const canonicalRoot = resolveCanonicalAncestorPath(dataRoot);
-    const canonicalTarget = resolveCanonicalAncestorPath(resolvedTarget);
+    const canonicalTarget = resolveCanonicalAncestorPath(resolvedTarget, dataRoot, canonicalRoot);
     if (!isStrictlyInside(canonicalRoot, canonicalTarget)) {
       throw new BadRequestException(
         `Refusing to save ${fieldLabel} '${submitted}': resolved path escapes ${DEFAULT_DATA_DIR}`,
@@ -119,6 +128,8 @@ export interface ConfigSectionContext {
   staleKeys: Set<string>;
   profiles: string[];
 }
+
+const nonBlank = (value?: string): string | undefined => (value?.trim() ? value : undefined);
 
 // Secret values are never echoed back to the form, so an empty submission means
 // "unchanged" — keep whatever is already stored instead of blanking it.
@@ -176,9 +187,7 @@ export function applyDatabaseSection(
   const type = sectionType('database', 'DATABASE_TYPE', database.type, existing, ['sqlite', 'postgres']);
   if (type === null) return;
   if (database.type) updates.DATABASE_TYPE = database.type;
-  if (database.builtIn !== undefined) {
-    updates.POSTGRES_BUILTIN = database.builtIn ? 'true' : 'false';
-  }
+  const mainUsesPostgres = nextBootValue('MAIN_DATABASE_TYPE', existing) === 'postgres';
   // An explicit choice applies the bundled preset; otherwise the stored host decides the mode. A pinned host must
   // not replace that stored choice, which takes effect again when the pin is removed. An omitted choice beside an
   // external host pin preserves the same stored service's connection details instead of applying its preset again.
@@ -205,7 +214,7 @@ export function applyDatabaseSection(
       const servesRunning =
         process.env.DATABASE_TYPE === 'postgres' && namesBundledContainer('postgres', process.env.DATABASE_HOST);
       const kept: Partial<Record<string, string>> = servesStored ? existing : servesRunning ? process.env : {};
-      updates.DATABASE_USERNAME = kept.DATABASE_USERNAME || 'openwa';
+      updates.DATABASE_USERNAME = kept.DATABASE_USERNAME?.trim() || 'openwa';
       // Secrets are not echoed to the form. A blank password keeps one stored for PostgreSQL at the bundled host (stored, pinned,
       // or still serving the running process after a saved switch away); external credentials do not follow it.
       const storedPassword =
@@ -217,9 +226,9 @@ export function applyDatabaseSection(
             ? process.env.DATABASE_PASSWORD
             : undefined;
       updates.DATABASE_PASSWORD = database.password || storedPassword || 'openwa';
-      updates.DATABASE_NAME = kept.DATABASE_NAME || 'openwa';
+      updates.DATABASE_NAME = kept.DATABASE_NAME?.trim() || 'openwa';
       // A newly initialized bundled database starts in public; an existing one keeps its schema.
-      updates.POSTGRES_SCHEMA = kept.POSTGRES_SCHEMA || 'public';
+      updates.POSTGRES_SCHEMA = kept.POSTGRES_SCHEMA?.trim() || 'public';
     } else if (!dbBuiltIn) {
       // Only an already selected external PostgreSQL owns the stored password. Startup flags do not
       // identify its server, and inactive SQLite details must not seed a newly selected service.
@@ -237,7 +246,7 @@ export function applyDatabaseSection(
       }
       if (database.username !== undefined) updates.DATABASE_USERNAME = database.username.trim() || 'postgres';
       setSecret(updates, 'DATABASE_PASSWORD', database.password);
-      if (database.database !== undefined) updates.DATABASE_NAME = database.database || 'openwa';
+      if (database.database !== undefined) updates.DATABASE_NAME = database.database.trim() || 'openwa';
       // Left from SQLite, the key holds a file path, which the next boot would open as a PostgreSQL database name.
       // A file with no type beside a PostgreSQL pin holds a name the pinned server uses, so that one stays.
       else if (existing.DATABASE_TYPE !== 'postgres' && nextBootValue('DATABASE_TYPE', existing) !== 'postgres') {
@@ -250,7 +259,6 @@ export function applyDatabaseSection(
         updates.POSTGRES_SCHEMA = database.schema || 'public';
       }
     }
-    if (dbBuiltIn) profiles.push('postgres');
     // null is what JSON makes of an emptied number input, and reads as absent like the other fields.
     if (database.poolSize !== undefined && database.poolSize !== null) {
       // A safe integer: a larger one is written in exponent form (`1e+21`), which the next boot refuses.
@@ -277,23 +285,67 @@ export function applyDatabaseSection(
       }
     }
   } else {
-    // Switching to sqlite: drop stale postgres connection keys, and reset the built-in
-    // flag with them — there is no bundled Postgres backing a SQLite database.
-    updates.POSTGRES_BUILTIN = 'false';
+    // Switching to sqlite: drop stale postgres connection keys.
     // A SQLite name is its file path; only the PostgreSQL name belongs to the mode being left.
-    if (existing.DATABASE_TYPE === 'postgres') staleKeys.add('DATABASE_NAME');
-    for (const k of [
-      'DATABASE_HOST',
-      'DATABASE_PORT',
-      'DATABASE_USERNAME',
-      'DATABASE_PASSWORD',
-      'DATABASE_POOL_SIZE',
-      'DATABASE_SSL',
-      'DATABASE_SSL_REJECT_UNAUTHORIZED',
-      'POSTGRES_SCHEMA',
-    ]) {
-      staleKeys.add(k);
+    // Before dropping DATABASE_NAME, preserve it under MAIN_DATABASE_NAME when PostgreSQL main
+    // inherited it without an explicit MAIN_DATABASE_NAME override so main does not silently fall
+    // back to the default "openwa" database after DATABASE_TYPE becomes sqlite.
+    if (existing.DATABASE_TYPE === 'postgres') {
+      const inheritedMainDbName = existing.DATABASE_NAME?.trim();
+      if (mainUsesPostgres && !nextBootValue('MAIN_DATABASE_NAME', existing)?.trim() && inheritedMainDbName) {
+        updates.MAIN_DATABASE_NAME = inheritedMainDbName;
+      }
+      staleKeys.add('DATABASE_NAME');
     }
+    // When MAIN_DATABASE_TYPE=postgres, the main connection inherits DATABASE_* keys that have no
+    // non-blank MAIN_DATABASE_* override, and always inherits pool size and SSL settings. Keep any
+    // inherited key so switching the data DB to SQLite does not break main DB boot validation or TLS.
+    const inheritedWithOverride: ReadonlyArray<readonly [string, string?]> = [
+      ['DATABASE_HOST', 'MAIN_DATABASE_HOST'],
+      ['DATABASE_PORT', 'MAIN_DATABASE_PORT'],
+      ['DATABASE_USERNAME', 'MAIN_DATABASE_USERNAME'],
+      ['DATABASE_PASSWORD', 'MAIN_DATABASE_PASSWORD'],
+      ['POSTGRES_SCHEMA', 'MAIN_DATABASE_SCHEMA'],
+      ['DATABASE_POOL_SIZE'],
+      ['DATABASE_SSL'],
+      ['DATABASE_SSL_REJECT_UNAUTHORIZED'],
+    ];
+    for (const [key, mainOverride] of inheritedWithOverride) {
+      const inheritedByMain = mainUsesPostgres && (!mainOverride || !nextBootValue(mainOverride, existing)?.trim());
+      if (!inheritedByMain) {
+        staleKeys.add(key);
+      }
+    }
+  }
+
+  const nextValueAfterSave = (key: string): string | undefined => {
+    if (isEnvPinned(key)) return process.env[key];
+    if (key in updates) return updates[key];
+    return staleKeys.has(key) ? undefined : existing[key];
+  };
+  const effectiveMainHost =
+    nextValueAfterSave('MAIN_DATABASE_HOST')?.trim() || nextValueAfterSave('DATABASE_HOST')?.trim();
+  const existingBuiltinPostgres = nextBootValue('POSTGRES_BUILTIN', existing) === 'true';
+  const mainTargetsBundled =
+    mainUsesPostgres &&
+    (effectiveMainHost
+      ? namesBundledContainer('postgres', effectiveMainHost)
+      : !isEnvPinned('MAIN_DATABASE_HOST') && !isEnvPinned('DATABASE_HOST') && existingBuiltinPostgres);
+
+  if (type === 'postgres') {
+    if (database.builtIn === true) {
+      updates.POSTGRES_BUILTIN = 'true';
+    } else if (database.builtIn === false && !mainTargetsBundled) {
+      updates.POSTGRES_BUILTIN = 'false';
+    }
+    if (dbBuiltIn || (mainTargetsBundled && existingBuiltinPostgres)) {
+      profiles.push('postgres');
+    }
+  } else if (!mainTargetsBundled) {
+    // No bundled Postgres is backing either database: reset the built-in flag.
+    updates.POSTGRES_BUILTIN = 'false';
+  } else if (existingBuiltinPostgres) {
+    profiles.push('postgres');
   }
 }
 
@@ -424,8 +476,9 @@ export function applyStorageSection(
         process.env.STORAGE_TYPE === 's3' && namesBundledContainer('minio', process.env.S3_ENDPOINT);
       const keys: Partial<Record<string, string>> = keepKeys ? existing : servesRunning ? process.env : {};
       updates.S3_ENDPOINT = 'http://minio:9000';
-      updates.S3_ACCESS_KEY_ID = keys.S3_ACCESS_KEY_ID || keys.S3_ACCESS_KEY || 'minioadmin';
-      updates.S3_SECRET_ACCESS_KEY = keys.S3_SECRET_ACCESS_KEY || keys.S3_SECRET_KEY || 'minioadmin';
+      updates.S3_ACCESS_KEY_ID = nonBlank(keys.S3_ACCESS_KEY_ID) || nonBlank(keys.S3_ACCESS_KEY) || 'minioadmin';
+      updates.S3_SECRET_ACCESS_KEY =
+        nonBlank(keys.S3_SECRET_ACCESS_KEY) || nonBlank(keys.S3_SECRET_KEY) || 'minioadmin';
       // As for the database: a bucket the next boot already reaches on the bundled MinIO, else the one it serves the
       // running process, is kept with its region.
       const servesStored =
@@ -433,29 +486,39 @@ export function applyStorageSection(
         nextBootValue('STORAGE_TYPE', existing) === 's3' &&
         namesBundledContainer('minio', nextBootValue('S3_ENDPOINT', existing));
       const kept: Partial<Record<string, string>> = servesStored ? existing : servesRunning ? process.env : {};
-      updates.S3_BUCKET = kept.S3_BUCKET || 'openwa';
-      updates.S3_REGION = kept.S3_REGION || 'us-east-1';
+      updates.S3_BUCKET = kept.S3_BUCKET?.trim() || 'openwa';
+      updates.S3_REGION = kept.S3_REGION?.trim() || 'us-east-1';
     } else if (!storageBuiltIn) {
       // Only an already selected external S3 service owns the stored credentials and endpoint.
       // A new external selection must not reuse bundled or inactive local-storage details.
+      const trimmedEndpoint = storage.s3Endpoint?.trim();
+      const s3AccessKey = nonBlank(storage.s3AccessKey);
+      const s3SecretKey = nonBlank(storage.s3SecretKey);
       if (existing.STORAGE_TYPE !== 's3' || namesBundledContainer('minio', existing.S3_ENDPOINT)) {
-        if (!storage.s3AccessKey) staleKeys.add('S3_ACCESS_KEY_ID');
-        if (!storage.s3SecretKey) staleKeys.add('S3_SECRET_ACCESS_KEY');
+        if (!s3AccessKey) staleKeys.add('S3_ACCESS_KEY_ID');
+        if (!s3SecretKey) staleKeys.add('S3_SECRET_ACCESS_KEY');
         staleKeys.add('S3_ACCESS_KEY');
         staleKeys.add('S3_SECRET_KEY');
-        if (!storage.s3Endpoint) staleKeys.add('S3_ENDPOINT');
+        if (!trimmedEndpoint) staleKeys.add('S3_ENDPOINT');
       }
-      if (storage.s3Bucket !== undefined) updates.S3_BUCKET = storage.s3Bucket;
-      if (storage.s3Region !== undefined) updates.S3_REGION = storage.s3Region || 'ap-southeast-1';
-      setSecret(updates, 'S3_ACCESS_KEY_ID', storage.s3AccessKey);
-      setSecret(updates, 'S3_SECRET_ACCESS_KEY', storage.s3SecretKey);
+      if (storage.s3Bucket !== undefined) {
+        const trimmedBucket = storage.s3Bucket.trim();
+        if (trimmedBucket) {
+          updates.S3_BUCKET = trimmedBucket;
+        } else {
+          staleKeys.add('S3_BUCKET');
+        }
+      }
+      if (storage.s3Region !== undefined) updates.S3_REGION = storage.s3Region.trim() || 'ap-southeast-1';
+      setSecret(updates, 'S3_ACCESS_KEY_ID', s3AccessKey);
+      setSecret(updates, 'S3_SECRET_ACCESS_KEY', s3SecretKey);
       if (storage.s3Endpoint !== undefined) {
-        // Unlike the credentials, the endpoint IS echoed back to the form, so an empty
-        // submission is a real "clear it" (moving to the default AWS endpoint), not
-        // "unchanged" — leaving a stale MinIO endpoint behind would silently keep
-        // pointing S3 traffic at the old host.
-        if (storage.s3Endpoint) {
-          updates.S3_ENDPOINT = storage.s3Endpoint;
+        // Unlike the credentials, the endpoint IS echoed back to the form, so an empty or
+        // whitespace-only submission is a real "clear it" (moving to the default AWS endpoint),
+        // not "unchanged". Leaving a stale MinIO endpoint behind would silently keep pointing
+        // S3 traffic at the old host.
+        if (trimmedEndpoint) {
+          updates.S3_ENDPOINT = trimmedEndpoint;
         } else {
           staleKeys.add('S3_ENDPOINT');
         }

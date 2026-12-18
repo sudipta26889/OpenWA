@@ -15,6 +15,7 @@ import com.rmyndharis.openwa.http.BinaryResponse;
 import com.rmyndharis.openwa.http.HttpMethod;
 import com.rmyndharis.openwa.model.AuthValidateResponse;
 import com.rmyndharis.openwa.model.SuccessResult;
+import com.rmyndharis.openwa.schema.OpenApiSchemas;
 import com.rmyndharis.openwa.support.MockTransport;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
@@ -55,6 +56,8 @@ class ClientTest {
         assertThrows(IllegalArgumentException.class, () -> client.webhooks.delete("s1", "a/./b"));
         assertThrows(IllegalArgumentException.class,
             () -> client.requestVoid(HttpMethod.DELETE, "/api/sessions/s1/contacts/..%2Fwebhooks%2Fw1", null, null));
+        assertThrows(IllegalArgumentException.class,
+            () -> client.requestVoid(HttpMethod.DELETE, "/api/sessions/s1/contacts/..\\webhooks\\w1", null, null));
         assertNull(tx.lastRequest());
 
         // A slash inside an id with no dot part, as a caller-chosen batch or label id may hold, still goes out.
@@ -266,5 +269,79 @@ class ClientTest {
         BinaryResponse r = client.requestBytes(HttpMethod.GET, "/api/x", null);
         assertEquals(0, r.data().length);
         assertNull(r.contentType());
+    }
+
+    @Test
+    void generatedNullableClearDtosEmitExplicitNullsWhilePartialUpdatesOmitNulls() {
+        tx.respond(200, "{\"success\":true}");
+        client.request(
+            HttpMethod.POST,
+            "/api/sessions/s1/chats/mute",
+            null,
+            new OpenApiSchemas.MuteChatDto("628123@c.us", null),
+            SuccessResult.class);
+        assertEquals("{\"chatId\":\"628123@c.us\",\"muteUntil\":null}", tx.lastRequest().body());
+
+        tx.respond(200, "{\"success\":true}");
+        client.request(
+            HttpMethod.PATCH,
+            "/api/sessions/s1/proxy",
+            null,
+            new OpenApiSchemas.UpdateSessionProxyDto(null),
+            SuccessResult.class);
+        assertEquals("{\"proxyUrl\":null}", tx.lastRequest().body());
+
+        // Partial-update generated DTOs must stay on the default Gson instance so omitted fields are not reset.
+        tx.respond(200, "{\"success\":true}");
+        client.request(
+            HttpMethod.PATCH,
+            "/api/sessions/s1/config",
+            null,
+            new OpenApiSchemas.UpdateSessionConfigDto(true, null, null, null),
+            SuccessResult.class);
+        assertEquals("{\"autoRejectCalls\":true}", tx.lastRequest().body());
+    }
+
+    @Test
+    void customTransportRuntimeExceptionIsWrappedAndRedacted() {
+        OpenWAClient dirtyClient = new OpenWAClient(ClientConfig.builder()
+            .baseUrl("https://api.example.com")
+            .apiKey("owa_k1_x")
+            .transport(req -> {
+                throw new IllegalStateException("proxy failed https://u:SECRET@proxy.local:8080/p?token=TOPSECRET#f");
+            })
+            .build());
+        OpenWAError dirtyErr = assertThrows(OpenWAError.class,
+            () -> dirtyClient.requestVoid(HttpMethod.GET, "/api/sessions", null, null));
+        assertFalse(dirtyErr.getMessage().contains("SECRET"), dirtyErr.getMessage());
+        assertFalse(dirtyErr.getMessage().contains("TOPSECRET"), dirtyErr.getMessage());
+        assertTrue(dirtyErr.getMessage().contains("https://proxy.local:8080/p"), dirtyErr.getMessage());
+        assertNull(dirtyErr.getCause());
+
+        IllegalStateException cleanCause = new IllegalStateException("transport closed");
+        OpenWAClient cleanClient = new OpenWAClient(ClientConfig.builder()
+            .baseUrl("https://api.example.com")
+            .apiKey("owa_k1_x")
+            .transport(req -> {
+                throw cleanCause;
+            })
+            .build());
+        OpenWAError cleanErr = assertThrows(OpenWAError.class,
+            () -> cleanClient.requestVoid(HttpMethod.GET, "/api/sessions", null, null));
+        assertEquals(cleanCause, cleanErr.getCause());
+        assertTrue(cleanErr.getMessage().contains("transport closed"), cleanErr.getMessage());
+
+        // OpenWAError subclasses thrown by a custom transport propagate unchanged.
+        OpenWAError directError = new OpenWAError("direct openwa error");
+        OpenWAClient openwaErrClient = new OpenWAClient(ClientConfig.builder()
+            .baseUrl("https://api.example.com")
+            .apiKey("owa_k1_x")
+            .transport(req -> {
+                throw directError;
+            })
+            .build());
+        OpenWAError propagated = assertThrows(OpenWAError.class,
+            () -> openwaErrClient.requestVoid(HttpMethod.GET, "/api/sessions", null, null));
+        assertEquals(directError, propagated);
     }
 }

@@ -11,11 +11,40 @@ function toStr(value: unknown, fallback = 'unknown'): string {
 }
 
 /**
+ * Recursively normalize plain objects with sorted keys so nested objects serialize deterministically
+ * instead of being dropped by a top-level JSON.stringify array replacer.
+ */
+function canonicalizeForHash(value: unknown, seen = new WeakSet<object>()): unknown {
+  if (typeof value === 'bigint') return value.toString();
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (seen.has(value)) return '[Circular]';
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map(item => canonicalizeForHash(item, seen));
+    }
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) {
+      Object.defineProperty(sorted, key, {
+        value: canonicalizeForHash((value as Record<string, unknown>)[key], seen),
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return sorted;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+/**
  * Generate a short hash from data for use in idempotency keys.
  * Used when no unique identifier is available in the payload.
  */
 function hashData(data: Record<string, unknown>): string {
-  const str = JSON.stringify(data, Object.keys(data).sort());
+  const str = JSON.stringify(canonicalizeForHash(data));
   return createHash('sha256').update(str).digest('hex').substring(0, 12);
 }
 
@@ -142,13 +171,19 @@ export function generateIdempotencyKey(event: string, data: Record<string, unkno
       // the key would end on B.
       return `vote_${toStr(data.sessionId)}_${toStr(data.pollMessageId)}_${toStr(data.voterId)}_${toStr(data.timestampMs ?? data.timestamp)}_${hashData({ selectedOptions: data.selectedOptions ?? null })}`;
 
+    case 'chat.update':
+      // A chat's state carries no id, and muting, unmuting and muting it again repeats the payload, so the key is
+      // salted per occurrence like presence.update. The state is hashed in too: two changes of one chat in the same
+      // dispatch instant report different states.
+      return `chat_${toStr(data.sessionId)}_${toStr(data.chatId)}_${hashData({ muted: data.muted, muteExpiration: data.muteExpiration, archived: data.archived })}${occurrence}`;
+
     case 'presence.update':
       // Keyed on the chat and salted per occurrence. Only genuine state CHANGES are dispatched, and
       // a contact who types, stops, and types again produces the same payload each time — content
       // hashing would collapse that back into one delivery and hide the very transitions the event
       // exists to report. The participants are hashed in as well: two group members changing state
-      // in the same millisecond are two events and must not share a key. Pre-stringified for the
-      // same reason as group.update below.
+      // in the same millisecond are two events and must not share a key. `participants` stays
+      // pre-stringified so existing idempotency keys remain stable.
       return `pres_${toStr(data.sessionId)}_${toStr(data.chatId)}_${hashData({ participants: JSON.stringify(data.participants ?? null) })}${occurrence}`;
 
     case 'group.join':
@@ -170,8 +205,8 @@ export function generateIdempotencyKey(event: string, data: Record<string, unkno
     case 'group.update':
       // Key on WHAT changed (a subject set to "X" twice is one logical change; announce toggling
       // back and forth is several), salted per occurrence so identical repeat updates stay distinct.
-      // `changes` is pre-stringified: hashData's allowlist replacer only keeps TOP-LEVEL keys, so a
-      // nested object would serialize as {} and hash every distinct change identically.
+      // `changes` stays pre-stringified so existing idempotency keys remain stable across upgrades
+      // (hashing a nested object directly under canonicalizeForHash would produce a different digest).
       return `grp_${toStr(data.groupId)}_update_${hashData({ changes: JSON.stringify(data.changes ?? null) })}${occurrence}`;
 
     case 'call.received':
@@ -179,6 +214,11 @@ export function generateIdempotencyKey(event: string, data: Record<string, unkno
       // distinct key with no occurrenceId salt, while retries of the same dispatch regenerate the
       // same key (same stability contract as the message.* keys). Scoped by sessionId like `msg_`.
       return `call_${toStr(data.sessionId)}_${toStr(data.callId)}`;
+
+    case 'status.received': {
+      const statusId = toStr(data.statusId, '');
+      return `status_${toStr(data.sessionId)}_${statusId.trim() ? statusId : `noid${occurrence || `_${hashData(data)}`}`}`;
+    }
 
     default:
       // Fallback: hash entire payload for determinism

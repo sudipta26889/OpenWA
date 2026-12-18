@@ -129,17 +129,20 @@ const ERROR_RESPONSE: SchemaObject = {
     code: {
       type: 'string',
       description:
-        'A stable machine-readable reason, on some errors only: SESSION_NAME_TEARDOWN_PENDING (409), ' +
+        'A stable machine-readable reason, on some errors only: SESSION_NAME_TEARDOWN_PENDING, ' +
+        'SESSION_CREDENTIALS_ON_OTHER_NODE and SESSION_CREDENTIALS_SUPERSEDED (409), ' +
         'SESSION_STOP_INCOMPLETE, SESSION_LOGOUT_INCOMPLETE and SESSION_FORCE_KILL_INCOMPLETE (502), ' +
         'SEND_PACING_LIMITED (429), ' +
         'ENGINE_PAGE_ERROR (500, whatsapp-web.js: WhatsApp Web threw inside the page during a send or status post), ' +
         'ENGINE_PAGE_RELOADING (409, whatsapp-web.js: WhatsApp Web is reloading its page; the request is safe to repeat, except that a repeated channel delete or unsubscription that the first attempt had already applied answers 403), ' +
         'IMPORT_ALREADY_RUNNING, EXPORT_IN_PROGRESS, IMPORT_WOULD_ORPHAN_ENGINES, IMPORT_NESTED_TRANSACTION, ' +
+        'IMPORT_SESSION_DELETE_RUNNING, ' +
         'RESTART_DATABASE_NOT_STARTED and RESTART_ALREADY_RUNNING (409), ' +
         'IMPORT_TOO_LARGE (413), ' +
-        'EXPORT_TIMED_OUT, EXPORT_STOPPED and IMPORT_STOPPED (503), EXPORT_NO_ROOM_FOR_SNAPSHOT (507), ' +
+        'EXPORT_STOPPED and IMPORT_STOPPED (503), EXPORT_NO_ROOM_FOR_SNAPSHOT (507), ' +
         'IDEMPOTENCY_KEY_INVALID (400), IDEMPOTENCY_KEY_REUSED (422), ' +
         'IDEMPOTENCY_KEY_IN_PROGRESS and IDEMPOTENCY_OUTCOME_UNKNOWN (409), ' +
+        'ALBUM_PARTIALLY_SENT (409, send-album: the album failed after its header went out; do not resend it whole), ' +
         'POLL_OPTION_NOT_FOUND (400, whatsapp-web.js vote-poll).',
     },
     retryAfterSeconds: {
@@ -147,6 +150,20 @@ const ERROR_RESPONSE: SchemaObject = {
       description:
         'With SEND_PACING_LIMITED: seconds until the session accepts sends again. ' +
         'With ENGINE_PAGE_RELOADING: the interval, in seconds, to ask again at until the page is back.',
+    },
+    albumId: {
+      type: 'string',
+      description: "With ALBUM_PARTIALLY_SENT: the album's id, which every photo that went out carries as album.id.",
+    },
+    sent: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['index', 'messageId'],
+        properties: { index: { type: 'integer' }, messageId: { type: 'string' } },
+      },
+      description:
+        'With ALBUM_PARTIALLY_SENT: the photos that went out, by their place in the request. The failed one may have too.',
     },
     validOptions: {
       type: 'array',

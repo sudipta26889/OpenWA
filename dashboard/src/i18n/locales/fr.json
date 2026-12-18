@@ -3,7 +3,8 @@
     "connectionLost": {
       "title": "Connexion au serveur perdue",
       "message": "Le serveur backend est injoignable. Veuillez vérifier qu'il est en cours d'exécution."
-    }
+    },
+    "requestTimeout": "La passerelle n'a pas répondu à temps. Une modification a peut-être tout de même été appliquée : vérifiez avant de réessayer."
   },
   "common": {
     "appName": "OpenWA",
@@ -168,6 +169,7 @@
       "itemCount_many": "{{count}} mises à jour",
       "empty": "Aucun contact n'a de statut actif.",
       "loadError": "Échec du chargement des statuts.",
+      "readBlocked": "Cette clé ne peut pas lire les statuts. Elle peut tout de même en publier un.",
       "mediaUnavailable": "Média indisponible",
       "compose": "Publier un statut",
       "composeText": "Texte",
@@ -193,7 +195,13 @@
       "post": "Publier",
       "posted": "Statut publié",
       "postFailed": "Impossible de publier le statut",
-      "imageFile": "Image de statut"
+      "postUncertain": "Le statut a peut-être été publié. Vérifiez votre statut avant de publier à nouveau.",
+      "imageFile": "Image de statut",
+      "manualRecipientPlaceholder": "Numéro de téléphone ou JID (ex. +628123456789)",
+      "manualRecipientsEmpty": "Ajoutez au moins un numéro de téléphone ou un JID.",
+      "invalidRecipient": "Saisissez un numéro de téléphone valide avec indicatif pays ou un identifiant WhatsApp (@c.us, @s.whatsapp.net ou @lid).",
+      "addRecipient": "Ajouter",
+      "removeRecipient": "Supprimer {{recipient}}"
     },
     "channels": {
       "notSupported": "Les chaînes ne sont pas prises en charge par le moteur Baileys.",
@@ -213,7 +221,9 @@
       "clickButton": "Échec du clic sur le bouton",
       "fileTooLarge": "Le fichier est trop volumineux (max 18 Mo)",
       "searchHitSessionNotReady": "La session de ce message n'est pas connectée",
-      "searchHitChatNotListed": "La discussion de ce message est introuvable dans la liste"
+      "searchHitChatNotListed": "La discussion de ce message est introuvable dans la liste",
+      "sendUncertainTitle": "Résultat du message incertain",
+      "sendUncertain": "Résultat incertain. Vérifiez la discussion avant de renvoyer."
     },
     "loadMessagesError": "Impossible de charger les messages. Vérifiez les journaux du serveur.",
     "messageStatus": {
@@ -226,6 +236,13 @@
     "today": "Aujourd'hui",
     "switchSession": "Changer de session",
     "searchMessages": "Rechercher des messages",
+    "alerts": {
+      "toggle": "Alertes de nouveaux messages pour cette session",
+      "blocked": "Les notifications sont bloquées pour ce site : seul le son est joué. Autorisez-les dans les paramètres du site du navigateur pour voir qui a écrit.",
+      "unsupported": "Ce navigateur ne peut pas afficher de notifications : seul le son est joué.",
+      "insecure": "Les notifications du navigateur exigent le tableau de bord en HTTPS ou sur localhost : seul le son est joué."
+    },
+    "tooManySubscriptions": "Certaines mises à jour en direct et alertes manquent : cette connexion suit trop de sessions. Désactivez les alertes des autres sessions ou réduisez le nombre de sessions.",
     "clearSearch": "Effacer la recherche",
     "filters": {
       "label": "Filtrer les discussions",
@@ -265,6 +282,7 @@
       "create": "Créer le groupe",
       "created": "Groupe « {{name}} » créé",
       "createFailed": "Impossible de créer le groupe",
+      "createUncertain": "Le groupe a peut-être été créé. Vérifiez vos discussions avant de réessayer.",
       "removeParticipant": "Retirer {{name}}"
     },
     "sessionPicker": {
@@ -287,6 +305,7 @@
       "name": "Nom du groupe",
       "picture": "Photo du groupe",
       "pictureHint": "Cliquez sur ce champ pour choisir une nouvelle photo de groupe.",
+      "pictureUnsupported": "Seules les images JPEG, PNG et WebP sont prises en charge.",
       "readOnlyHint": "Seuls les administrateurs du groupe peuvent le modifier.",
       "description": "Description",
       "descriptionPlaceholder": "Description du groupe (facultatif)",
@@ -398,7 +417,8 @@
     "help": "Besoin d'aide ?",
     "viewDocs": "Voir la documentation",
     "footer": "Fait avec ❤️ par Yudhi Armyndharis et la communauté OpenWA",
-    "version": "v{{version}} · {{date}}"
+    "version": "v{{version}} · {{date}}",
+    "logoutIncomplete": "La déconnexion n’a pas atteint la passerelle. Le cookie de session du navigateur peut rester actif jusqu’à une nouvelle connexion ou la suppression des cookies du site."
   },
   "dashboard": {
     "title": "Tableau de bord",
@@ -610,6 +630,12 @@
       "teardownPending": "Un nettoyage d'identifiants pour cette session est encore en cours. Patientez un instant et réessayez.",
       "errorTitle": "Échec du démarrage"
     },
+    "relink": {
+      "title": "Réassocier la session sur ce nœud",
+      "message": "Ce nœud ne dispose d'aucun identifiant enregistré utilisable pour la session <strong>\"{{name}}\"</strong>. Ils se trouvent peut-être sur un autre nœud.",
+      "warning": "La réassociation démarre un nouvel appairage sur ce nœud avec un nouveau code QR ou un code d'appairage. Les identifiants enregistrés sur un autre nœud n'y sont pas supprimés, et l'appareil associé depuis ce nœud reste sur le téléphone jusqu'à ce que vous le supprimiez dans Appareils connectés.",
+      "confirm": "Réassocier la session"
+    },
     "restriction": {
       "reachout_timelock": "Nouvelles discussions bloquées",
       "tos_block": "Bloqué par WhatsApp",
@@ -719,6 +745,7 @@
       "presence.update": "Lorsqu'un chat suivi passe en ligne, écrit ou se déconnecte",
       "event.response": "Lorsqu'un invité répond à un événement WhatsApp (participe, ne participe pas, peut-être) (Baileys uniquement)",
       "poll.vote": "Lorsqu'un participant coche ou décoche des options d'un sondage",
+      "chat.update": "Lorsqu'un chat est mis en sourdine, réactivé, archivé ou désarchivé",
       "group.join": "Lorsque des participants rejoignent un groupe ou y sont ajoutés",
       "group.leave": "Lorsque des participants quittent un groupe ou en sont retirés",
       "group.update": "Lorsque le nom, la description ou les paramètres d'un groupe changent",
@@ -883,7 +910,9 @@
       "restricted": "{{count}} sélectionnées",
       "save": "Enregistrer",
       "choose": "Choisir des sessions",
-      "leaveAll": "Laisser pour toutes les sessions"
+      "leaveAll": "Laisser pour toutes les sessions",
+      "tooMany": "Trop de sessions ({{count}}) : une clé peut en lister au plus {{max}}.",
+      "invalid": "Pas un ID de session qu'une clé peut contenir : {{value}}. Décochez-le."
     },
     "edit": {
       "title": "Modifier l'accès de la clé",
@@ -900,7 +929,12 @@
     "ips": {
       "label": "Adresses IP autorisées (facultatif)",
       "hint": "Une adresse IP ou une plage CIDR par ligne. Laissez vide pour accepter toute adresse.",
-      "invalid": "Ni une adresse IPv4 ni une plage CIDR : {{value}}"
+      "invalid": "Ni une adresse IPv4 ni une plage CIDR : {{value}}",
+      "ownCreateHint": "Une adresse IP ou une plage CIDR par ligne, comprise dans la liste de votre clé API actuelle. Laissez vide pour reprendre cette liste.",
+      "ownCreateNamedHint": "Une adresse IP ou une plage CIDR par ligne, comprise dans la liste de votre clé API actuelle. Cette liste est plus longue que ce qu'une nouvelle clé peut reprendre, ce champ ne peut donc pas rester vide.",
+      "ownEditHint": "Une adresse IP ou une plage CIDR par ligne, comprise dans la liste de votre clé API actuelle. La liste de cette clé ne peut pas rester vide.",
+      "outsideOwn": "Hors de la liste de votre clé API actuelle : {{value}}",
+      "tooMany": "Trop d'adresses IP et de plages ({{count}}) : une clé peut en lister au plus {{max}}."
     },
     "chats": {
       "label": "Accès aux discussions (facultatif)",
@@ -913,7 +947,10 @@
       "label": "Expire le (facultatif)",
       "hint": "Dans le fuseau horaire de ce navigateur. Laissez vide pour une clé qui n'expire jamais.",
       "clear": "Retirer l'expiration",
-      "invalid": "Saisissez une date et une heure complètes, au plus tard en l'an 9999, ou videz le champ pour une clé qui n'expire jamais."
+      "invalid": "Saisissez une date et une heure complètes, au plus tard en l'an 9999, ou videz le champ pour une clé qui n'expire jamais.",
+      "ownCreateHint": "Dans le fuseau horaire de ce navigateur, au plus tard à l'expiration de votre clé API actuelle. Laissez vide pour reprendre cette expiration.",
+      "ownEditHint": "Dans le fuseau horaire de ce navigateur, au plus tard à l'expiration de votre clé API actuelle. L'expiration de cette clé ne peut pas être supprimée.",
+      "ownInvalid": "Saisissez une date et une heure complètes, au plus tard à l'expiration de votre clé API actuelle."
     }
   },
   "logs": {
@@ -1065,8 +1102,11 @@
       },
       "progress": "Envoyés {{sent}} sur {{total}} · {{failed}} échoués · {{pending}} en attente",
       "cancel": "Annuler le lot",
-      "cancelling": "Annulation..."
-    }
+      "cancelling": "Annulation...",
+      "progressUnavailable": "Le suivi de progression en direct nécessite l'autorisation messages:read."
+    },
+    "uncertainLabel": "Résultat incertain",
+    "sendUncertain": "Résultat incertain. Vérifiez la discussion avant de renvoyer."
   },
   "numberChecker": {
     "subtitle": "Vérifiez discrètement si des numéros de téléphone ont un compte WhatsApp actif, sans envoyer de message",
@@ -1319,7 +1359,8 @@
       "importConfirm": "L'importation REMPLACERA toutes les données actuelles par la sauvegarde ({{rows}} lignes). Cette action est irréversible. Continuer ?",
       "invalidFile": "Ce fichier n'est pas une sauvegarde de données OpenWA valide.",
       "importTooLarge": "La sauvegarde dépasse la limite de la requête. Augmentez BODY_SIZE_LIMIT sur le serveur, puis réessayez.",
-      "importStopped": "Le serveur s'est arrêté pendant l'importation et l'a annulée : vos données sont inchangées. Importez à nouveau le même fichier une fois le serveur revenu."
+      "importStopped": "Le serveur s'est arrêté pendant l'importation et l'a annulée : vos données sont inchangées. Importez à nouveau le même fichier une fois le serveur revenu.",
+      "importUnknown": "Résultat de l'importation inconnu"
     },
     "statusLoadError": "Impossible de charger l'état actuel de l'infrastructure. Actualisez pour réessayer.",
     "configLoadError": "Impossible de charger la configuration enregistrée, elle ne peut donc pas être modifiée ici. Actualisez pour réessayer."

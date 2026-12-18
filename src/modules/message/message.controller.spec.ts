@@ -1,4 +1,4 @@
-import { StreamableFile } from '@nestjs/common';
+import { BadRequestException, StreamableFile } from '@nestjs/common';
 import { INTERCEPTORS_METADATA, RESPONSE_PASSTHROUGH_METADATA } from '@nestjs/common/constants';
 import { Test } from '@nestjs/testing';
 import request from 'supertest';
@@ -18,6 +18,7 @@ import { CHAT_SCOPED_KEY } from '../auth/decorators/auth.decorators';
 import type { ApiKey } from '../auth/entities/api-key.entity';
 import type { SendBulkMessageDto } from './dto/bulk-message.dto';
 import type { Response } from 'express';
+import { applyGlobalValidation } from '../../config/app-validation';
 
 describe('MessageController - message-time selection', () => {
   const getMessages = jest.fn().mockResolvedValue({ messages: [], total: 0, unknownTimestampTotal: 0 });
@@ -587,5 +588,65 @@ describe('MessageController capabilities', () => {
       ApiKeyCapability.MESSAGES_SEND,
       ApiKeyCapability.MESSAGES_READ,
     ]);
+  });
+});
+
+describe('MessageController - malformed scalar query filters', () => {
+  it('rejects repeated, object, or NUL chatId, from, and after filters with 400', async () => {
+    const getMessages = jest.fn().mockResolvedValue({ messages: [], total: 0 });
+    const ctrl = new MessageController(
+      { getMessages } as unknown as MessageService,
+      {} as unknown as BulkMessageService,
+      new ChatScopeService(),
+    );
+
+    for (const bad of [['a', 'b'], { nested: 'x' }, 'bad\0val']) {
+      await expect(ctrl.getMessages('s1', bad as unknown as string)).rejects.toThrow(BadRequestException);
+      await expect(ctrl.getMessages('s1', undefined, bad as unknown as string)).rejects.toThrow(BadRequestException);
+      await expect(
+        ctrl.getMessages('s1', undefined, undefined, undefined, undefined, bad as unknown as string),
+      ).rejects.toThrow(BadRequestException);
+    }
+    expect(getMessages).not.toHaveBeenCalled();
+  });
+
+  it('rejects repeated and NUL query parameters over HTTP with global validation enabled', async () => {
+    const getMessages = jest.fn().mockResolvedValue({ messages: [], total: 0 });
+    const moduleRef = await Test.createTestingModule({
+      controllers: [MessageController],
+      providers: [
+        { provide: MessageService, useValue: { getMessages } },
+        { provide: BulkMessageService, useValue: {} },
+        ChatScopeService,
+        { provide: SendIdempotencyService, useValue: {} },
+      ],
+    }).compile();
+    const app = moduleRef.createNestApplication();
+    applyGlobalValidation(app);
+    await app.init();
+    try {
+      for (const query of [
+        'after=a&after=b',
+        'after=a%00b',
+        'chatId=a@c.us&chatId=b@c.us',
+        'chatId=a%00b@c.us',
+        'from=a@c.us&from=b@c.us',
+        'from=a%00b@c.us',
+        'messageId=wa-1&messageId=wa-2',
+        'messageId=wa%001',
+      ]) {
+        await request(app.getHttpServer() as Server)
+          .get(`/api/sessions/s1/messages?${query}`)
+          .expect(400);
+      }
+      expect(getMessages).not.toHaveBeenCalled();
+
+      await request(app.getHttpServer() as Server)
+        .get('/api/sessions/s1/messages?chatId=a@c.us&from=b@c.us&after=cursor-1&messageId=wa-1')
+        .expect(200);
+      expect(getMessages).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
   });
 });

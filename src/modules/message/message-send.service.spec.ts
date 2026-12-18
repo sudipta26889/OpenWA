@@ -1565,7 +1565,10 @@ describe('MessageSendService', () => {
         quotedMessageId: 'wa-quoted-9',
       });
 
-      expect(repository.findOne).toHaveBeenCalledWith({ where: { sessionId: 'sess-1', waMessageId: 'wa-quoted-9' } });
+      expect(repository.findOne).toHaveBeenCalledWith({
+        where: { sessionId: 'sess-1', waMessageId: 'wa-quoted-9' },
+        select: { id: true, body: true },
+      });
       expect(repository.create).toHaveBeenCalledWith(
         expect.objectContaining({
           metadata: expect.objectContaining({
@@ -1797,6 +1800,36 @@ describe('MessageSendService', () => {
 
       expect(mockEngine.replyToMessage).toHaveBeenCalledWith('group@g.us', 'wa-quoted-1', 'hi @62811', ['62811@c.us']);
     });
+
+    // An earlier version filed an API send under the chat id as its caller wrote it. A reply naming that spelling still
+    // quotes the send's body and goes to the chat the send was delivered to, here the contact's lid.
+    it('quotes and reaches a send an earlier version filed under the id as its caller wrote it', async () => {
+      const legacy = {
+        sessionId: 'sess-1',
+        chatId: '628111:12@s.whatsapp.net',
+        waMessageId: 'wa-legacy',
+        body: 'sent before the upgrade',
+        engineRef: { addressed: true, chatId: '999@lid' },
+      };
+      (repository.findOne as jest.Mock).mockImplementation(
+        (opts: { where: { sessionId: string; waMessageId: string; chatId?: FindOperator<string> } }) =>
+          Promise.resolve(
+            opts.where.sessionId === legacy.sessionId &&
+              opts.where.waMessageId === legacy.waMessageId &&
+              (!opts.where.chatId || (opts.where.chatId.value as unknown as string[]).includes(legacy.chatId))
+              ? legacy
+              : null,
+          ),
+      );
+
+      await service.reply('sess-1', { chatId: legacy.chatId, quotedMessageId: 'wa-legacy', text: 'hi' });
+
+      const calls = (repository.create as jest.Mock).mock.calls as [{ metadata: { quotedMessage: unknown } }][];
+      expect(calls[0][0].metadata.quotedMessage).toEqual({ id: 'wa-legacy', body: 'sent before the upgrade' });
+      expect(mockEngine.replyToMessage).toHaveBeenCalledWith('628111@s.whatsapp.net', 'wa-legacy', 'hi', undefined, {
+        quotedChatId: '999@lid',
+      });
+    });
   });
 
   describe('clickButton', () => {
@@ -1883,6 +1916,7 @@ describe('MessageSendService', () => {
       // into another session's outgoing row.
       expect(repository.findOne).toHaveBeenCalledWith({
         where: { sessionId: 'sess-1', chatId: In(['test@c.us', 'test@s.whatsapp.net']), waMessageId: 'PROMPT-1' },
+        select: { id: true, body: true },
       });
       expect(repository.create).toHaveBeenCalledWith(
         expect.objectContaining({
@@ -2084,6 +2118,58 @@ describe('MessageSendService', () => {
       });
 
       expect(assertSendAllowed).toHaveBeenCalledWith('sess-1', 'to@c.us', { whilePreparing: true });
+    });
+
+    // Pacing also reads the chat's history under the id as written, where an earlier version filed its sends.
+    it('hands pacing the destination as its caller wrote it when the send files it under another', async () => {
+      const { assertSendAllowed } = (service as unknown as { pacing: { assertSendAllowed: jest.Mock } }).pacing;
+
+      await service.forward('sess-1', {
+        fromChatId: 'from@c.us',
+        toChatId: '628111:12@C.US',
+        messageId: 'wa-msg-to-fwd',
+      });
+      await service.sendText('sess-1', { chatId: '628222@S.WHATSAPP.NET', text: 'hi' });
+
+      expect(assertSendAllowed.mock.calls).toEqual([
+        ['sess-1', '628111@c.us', { whilePreparing: true, writtenAs: '628111:12@C.US' }],
+        ['sess-1', '628222@s.whatsapp.net', { whilePreparing: true, writtenAs: '628222@S.WHATSAPP.NET' }],
+      ]);
+    });
+
+    it('hands the gate the source chat as a send files it, and the engine the source chat as the caller named it', async () => {
+      await service.forward('sess-1', {
+        fromChatId: '6281234567890:5@C.US',
+        toChatId: 'to@c.us',
+        messageId: 'wa-msg-to-fwd',
+      });
+
+      expect(hookManager.execute).toHaveBeenCalledWith(
+        'message:sending',
+        expect.objectContaining({
+          type: 'forward',
+          input: expect.objectContaining({ fromChatId: '6281234567890@c.us', toChatId: 'to@c.us' }) as unknown,
+        }),
+        expect.any(Object),
+      );
+      expect(mockEngine.forwardMessage).toHaveBeenCalledWith('6281234567890:5@C.US', 'to@c.us', 'wa-msg-to-fwd');
+    });
+
+    it('hands message:failed the source chat as a send files it', async () => {
+      mockEngine.forwardMessage.mockRejectedValueOnce(new Error('engine down'));
+
+      await expect(
+        service.forward('sess-1', { fromChatId: '6281234567890:5@C.US', toChatId: 'to@c.us', messageId: 'wa-msg' }),
+      ).rejects.toThrow();
+
+      expect(hookManager.execute).toHaveBeenCalledWith(
+        'message:failed',
+        expect.objectContaining({
+          type: 'forward',
+          input: expect.objectContaining({ fromChatId: '6281234567890@c.us' }) as unknown,
+        }),
+        expect.anything(),
+      );
     });
 
     const pendingRow = (): unknown => ((repository.create as jest.Mock).mock.calls as unknown[][])[0][0];
@@ -2918,6 +3004,105 @@ describe('MessageSendService fallback media save beside concurrent writes on SQL
       await beside;
       expect(triggerSibling).toBe(true);
       expect((await ds.getRepository(Session).findOneByOrFail({ id: 'sessB' })).status).toBe(SessionStatus.FAILED);
+    } finally {
+      await ds.destroy();
+    }
+  });
+
+  it('rerunSentWrite selects echoOf so an already-marked echo-twin row suppresses message:persisted and media archiving', async () => {
+    const ds = await new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [Session, Message],
+      synchronize: true,
+    }).initialize();
+    try {
+      await ds.getRepository(Session).save({ id: 'sess-1', name: 'sess-1', status: SessionStatus.READY, config: {} });
+      const repo = ds.getRepository(Message);
+
+      // Doomed echo-twin row (already SENT with echoOf set; neither PENDING nor FAILED update will match it).
+      const twin = await repo.save({
+        sessionId: 'sess-1',
+        chatId: '621@c.us',
+        from: 'me@c.us',
+        to: '621@c.us',
+        body: 'caption',
+        type: 'image',
+        direction: MessageDirection.OUTGOING,
+        status: MessageStatus.SENT,
+        echoOf: 'wa-echo-1',
+        metadata: { media: { mimetype: 'image/png', data: 'QUJD' } },
+      });
+
+      // Normal already-SENT row (echoOf is null; should still emit message:persisted and archive media).
+      const normal = await repo.save({
+        sessionId: 'sess-1',
+        waMessageId: 'wa-normal-1',
+        chatId: '621@c.us',
+        from: 'me@c.us',
+        to: '621@c.us',
+        body: 'caption',
+        type: 'image',
+        direction: MessageDirection.OUTGOING,
+        status: MessageStatus.SENT,
+        echoOf: null,
+        metadata: { media: { mimetype: 'image/png', data: 'QUJD' } },
+      });
+
+      const execute = jest.fn().mockResolvedValue({ continue: true, data: {} });
+      const archive = jest.fn().mockResolvedValue(undefined);
+      const svc = new MessageSendService(
+        repo,
+        { findOne: jest.fn().mockResolvedValue({ phone: '621' }) } as never,
+        new EngineRegistry(),
+        { execute } as never,
+        {} as never,
+        inertPacing(),
+        { get: (k: string, d?: unknown) => (k === 'chatMedia.archiveOutbound' ? true : d) } as never,
+        { archive } as never,
+      );
+
+      await expect(
+        svc.rerunSentWrite(
+          {
+            kind: 'update',
+            sessionId: 'sess-1',
+            rowId: twin.id,
+            result: { id: 'wa-echo-1', timestamp: 1_700_000_000 },
+            changed: {},
+          },
+          Date.now(),
+        ),
+      ).resolves.toBe(true);
+
+      expect(execute).not.toHaveBeenCalled();
+      expect(archive).not.toHaveBeenCalled();
+
+      await expect(
+        svc.rerunSentWrite(
+          {
+            kind: 'update',
+            sessionId: 'sess-1',
+            rowId: normal.id,
+            result: { id: 'wa-normal-1', timestamp: 1_700_000_000 },
+            changed: {},
+          },
+          Date.now(),
+        ),
+      ).resolves.toBe(true);
+
+      expect(execute).toHaveBeenCalledTimes(1);
+      const [hookEvent, hookData, hookCtx] = execute.mock.calls[0] as [
+        string,
+        { sessionId: string; message: Record<string, unknown> },
+        { sessionId: string; source: string },
+      ];
+      expect(hookEvent).toBe('message:persisted');
+      expect(hookData.sessionId).toBe('sess-1');
+      expect(hookData.message.id).toBe(normal.id);
+      expect(hookData.message).not.toHaveProperty('echoOf');
+      expect(hookCtx).toEqual({ sessionId: 'sess-1', source: 'MessageService' });
+      expect(archive).toHaveBeenCalledTimes(1);
     } finally {
       await ds.destroy();
     }

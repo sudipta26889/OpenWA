@@ -1,6 +1,7 @@
 import type * as BaileysLib from '@whiskeysockets/baileys';
 import type { Chat, proto, WAMessage } from '@whiskeysockets/baileys';
 import {
+  AdReferral,
   DeliveryStatus,
   EventResponseKind,
   IncomingMessage,
@@ -198,6 +199,8 @@ export function mayCountSeveralNonContent(update: Partial<Chat>, lib: ContentTyp
 export function countedMessageKind(message: WAMessage, lib: CountedMessageLib): 'content' | 'noContent' | undefined {
   if (message.key.fromMe || message.messageStubType || !message.message || !lib.isRealMessage(message))
     return undefined;
+  // A comment decrypted by the library replaces its encrypted original under the same key, and is dropped as it is.
+  if (message.commentMetadata) return 'noContent';
   return isNonContent(lib.normalizeMessageContent(message.message) ?? message.message, lib.getContentType)
     ? 'noContent'
     : 'content';
@@ -1131,14 +1134,44 @@ export function extractBaileysLocation(
  * record type.
  */
 interface BaileysContextCarrier {
-  contextInfo?: {
-    stanzaId?: string | null;
-    quotedMessage?: unknown;
-    expiration?: number | null;
-    mentionedJid?: string[] | null;
-    isForwarded?: boolean | null;
-    forwardingScore?: number | null;
+  contextInfo?:
+    | ({
+        stanzaId?: string | null;
+        quotedMessage?: unknown;
+        expiration?: number | null;
+        mentionedJid?: string[] | null;
+        isForwarded?: boolean | null;
+        forwardingScore?: number | null;
+      } & BaileysAdContext)
+    | null;
+}
+
+/**
+ * The Click-to-WhatsApp ad fields of a `contextInfo` that {@link extractBaileysAdReferral} reads: the string and
+ * boolean members of `externalAdReply` and the conversion fields beside it. The binary members (`thumbnail`,
+ * `ctwaPayload`, `conversionData`) are deliberately not declared, so nothing here can carry bytes onward.
+ */
+interface BaileysAdContext {
+  externalAdReply?: {
+    sourceType?: string | null;
+    sourceId?: string | null;
+    sourceUrl?: string | null;
+    sourceApp?: string | null;
+    title?: string | null;
+    body?: string | null;
+    /** proto `ExternalAdReplyInfo.MediaType`: 0 NONE, 1 IMAGE, 2 VIDEO. */
+    mediaType?: number | null;
+    thumbnailUrl?: string | null;
+    ctwaClid?: string | null;
+    greetingMessageBody?: string | null;
+    automatedGreetingMessageShown?: boolean | null;
+    showAdAttribution?: boolean | null;
   } | null;
+  conversionSource?: string | null;
+  entryPointConversionSource?: string | null;
+  entryPointConversionApp?: string | null;
+  entryPointConversionExternalSource?: string | null;
+  entryPointConversionExternalMedium?: string | null;
 }
 
 /**
@@ -1183,10 +1216,65 @@ export interface BaileysMessageContext {
   /** `contextInfo.isForwarded` / `forwardingScore`: set when the sender forwarded the message. */
   isForwarded?: boolean;
   forwardingScore?: number;
+  /** Click-to-WhatsApp ad attribution from `contextInfo`; see {@link extractBaileysAdReferral}. */
+  adReferral?: AdReferral;
   /** Styling of an extended-text (status) message: proto `backgroundArgb` (fixed32 ARGB). */
   backgroundArgb?: number;
   /** Styling of an extended-text (status) message: proto `font` (WhatsApp font index). */
   font?: number;
+}
+
+/** proto `ExternalAdReplyInfo.MediaType` to the neutral name; NONE and unknown values map to nothing. */
+const AD_MEDIA_TYPES: Readonly<Record<number, AdReferral['mediaType']>> = { 1: 'image', 2: 'video' };
+
+/** A non-empty string, else undefined: proto strings arrive as `''` or `null` when unset. */
+const textOf = (value: string | null | undefined): string | undefined =>
+  typeof value === 'string' && value.length > 0 ? value : undefined;
+
+/** A boolean WhatsApp set, else undefined. */
+const flagOf = (value: boolean | null | undefined): boolean | undefined =>
+  typeof value === 'boolean' ? value : undefined;
+
+/**
+ * The Click-to-WhatsApp ad attribution of a `contextInfo`, or undefined when it carries none. WhatsApp attaches it to
+ * the message a contact sends by tapping a Meta ad, usually only the first one of the conversation. A promoted
+ * Facebook post's Send-message button attaches the same fields with `sourceType` `post` (and `conversionSource`
+ * `FB_Post`), and yields a referral too.
+ *
+ * It is read only on a clear signal: `externalAdReply.sourceType === 'ad'`, an `externalAdReply.sourceId` or
+ * `ctwaClid`, or a `conversionSource`. `externalAdReply` also carries ordinary rich link previews, which have none of
+ * these, so a preview never yields a referral. A message that carries only the `entryPointConversion*` fields, as the
+ * later messages of an ad conversation can, yields none either. Only strings and booleans are copied: the thumbnail
+ * bytes and the opaque `ctwaPayload` / `conversionData` blobs are never read.
+ */
+export function extractBaileysAdReferral(contextInfo: BaileysAdContext | null | undefined): AdReferral | undefined {
+  if (!contextInfo) return undefined;
+  const ad = contextInfo.externalAdReply ?? undefined;
+  const conversionSource = textOf(contextInfo.conversionSource);
+  const isAd = ad?.sourceType === 'ad' || !!textOf(ad?.sourceId) || !!textOf(ad?.ctwaClid) || !!conversionSource;
+  if (!isAd) return undefined;
+
+  const referral: AdReferral = {
+    sourceType: textOf(ad?.sourceType),
+    sourceId: textOf(ad?.sourceId),
+    sourceUrl: textOf(ad?.sourceUrl),
+    sourceApp: textOf(ad?.sourceApp),
+    title: textOf(ad?.title),
+    body: textOf(ad?.body),
+    mediaType: typeof ad?.mediaType === 'number' ? AD_MEDIA_TYPES[ad.mediaType] : undefined,
+    thumbnailUrl: textOf(ad?.thumbnailUrl),
+    ctwaClid: textOf(ad?.ctwaClid),
+    greetingMessageBody: textOf(ad?.greetingMessageBody),
+    automatedGreetingMessageShown: flagOf(ad?.automatedGreetingMessageShown),
+    showAdAttribution: flagOf(ad?.showAdAttribution),
+    conversionSource,
+    entryPointConversionSource: textOf(contextInfo.entryPointConversionSource),
+    entryPointConversionApp: textOf(contextInfo.entryPointConversionApp),
+    entryPointConversionExternalSource: textOf(contextInfo.entryPointConversionExternalSource),
+    entryPointConversionExternalMedium: textOf(contextInfo.entryPointConversionExternalMedium),
+  };
+  // Drop the members WhatsApp did not send, so the payload carries only keys with a value.
+  return Object.fromEntries(Object.entries(referral).filter(([, value]) => value !== undefined));
 }
 
 /**
@@ -1229,6 +1317,7 @@ export function extractBaileysContext(content: BaileysContextContent): BaileysMe
     mentionedJids: contextInfo?.mentionedJid ?? undefined,
     isForwarded: contextInfo?.isForwarded === true ? true : undefined,
     forwardingScore: typeof contextInfo?.forwardingScore === 'number' ? contextInfo.forwardingScore : undefined,
+    adReferral: extractBaileysAdReferral(contextInfo),
     backgroundArgb: typeof extText?.backgroundArgb === 'number' ? extText.backgroundArgb : undefined,
     font: typeof extText?.font === 'number' ? extText.font : undefined,
   };
@@ -1339,10 +1428,16 @@ export interface BaileysIncomingFields {
   /** Forwarded flag and count from `contextInfo`; surfaced as `isForwarded` / `forwardingScore`. */
   isForwarded?: boolean;
   forwardingScore?: number;
+  /** Click-to-WhatsApp ad attribution; see {@link extractBaileysAdReferral}. */
+  adReferral?: AdReferral;
   /** Styling of an extended-text (status) message: proto `backgroundArgb` (fixed32 ARGB). */
   backgroundArgb?: number;
   /** Styling of an extended-text (status) message: proto `font` (WhatsApp font index). */
   font?: number;
+  /** The album a photo or video belongs to; see {@link extractBaileysAlbum}. */
+  album?: IncomingMessage['album'];
+  /** The message an HD copy copies; see {@link extractBaileysHdCopy}. */
+  hdCopyOf?: string;
 }
 
 /**
@@ -1397,6 +1492,54 @@ export async function storedKeyInChatPersisted(
  */
 export function keyParticipant(key: { participant?: string | null }): string | undefined {
   return key.participant ? key.participant : undefined;
+}
+
+/** `proto.MessageAssociation.AssociationType` values: what ties one message to another. */
+const MEDIA_ALBUM_ASSOCIATION = 1;
+const HD_COPY_ASSOCIATIONS = [5, 10]; // HD_VIDEO_DUAL_UPLOAD, HD_IMAGE_DUAL_UPLOAD
+
+/** The message, then each message its envelopes wrap, outermost first. */
+function* envelopes(message: proto.IMessage | null | undefined): Generator<proto.IMessage> {
+  let node = message as Record<string, { message?: unknown } | null | undefined> | null | undefined;
+  for (let depth = 0; depth <= 5 && node; depth++) {
+    yield node;
+    const wrapper = CONTENT_WRAPPERS.find(name => node?.[name]);
+    node = wrapper ? (node[wrapper]?.message as typeof node) : undefined;
+  }
+}
+
+/**
+ * The id the first association of one of `types` names, looked for on the message and on each envelope around its
+ * content: a disappearing chat's envelope puts an HD copy's association one level inside it, beside the copy's own
+ * wrapper, where neither the raw nor the normalized message carries it.
+ */
+function associationParent(message: proto.IMessage | null | undefined, types: number[]): string | undefined {
+  for (const node of envelopes(message)) {
+    const association = node.messageContextInfo?.messageAssociation;
+    const id = association?.parentMessageKey?.id;
+    if (id && types.includes(Number(association.associationType))) return id;
+  }
+  return undefined;
+}
+
+/** Whether a message is an album header, inside any envelope: it announces the album's photos and holds none. */
+export function isBaileysAlbumHeader(message: proto.IMessage | null | undefined): boolean {
+  for (const node of envelopes(message)) if (node.albumMessage) return true;
+  return false;
+}
+
+/**
+ * The album a photo or video belongs to: its MEDIA_ALBUM association to the album's header. The association names no
+ * place in the album.
+ */
+export function extractBaileysAlbum(message: proto.IMessage | null | undefined): IncomingMessage['album'] {
+  const id = associationParent(message, [MEDIA_ALBUM_ASSOCIATION]);
+  return id ? { id } : undefined;
+}
+
+/** The id of the message an HD copy copies, from its HD association (see `hdCopyOf`). */
+export function extractBaileysHdCopy(message: proto.IMessage | null | undefined): string | undefined {
+  return associationParent(message, HD_COPY_ASSOCIATIONS);
 }
 
 /**
@@ -1467,6 +1610,12 @@ export function buildIncomingMessageFromBaileys(
   }
 
   if (fields.poll) incoming.poll = fields.poll;
+
+  if (fields.album) incoming.album = fields.album;
+
+  if (fields.hdCopyOf) incoming.hdCopyOf = fields.hdCopyOf;
+
+  if (fields.adReferral) incoming.adReferral = fields.adReferral;
 
   if (fields.location) {
     incoming.location = fields.location;

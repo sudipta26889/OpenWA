@@ -155,7 +155,7 @@ mounted for any admin key.
                      on scroll-up; per-chat menu (pin, mute, archive, mark unread, block, leave
                      group, clear, delete) [operator]; contact info
                      panel and group info dialog; new chat / new group [operator]; read-only
-                     channel feed on whatsapp-web.js)
+                     channel feed on whatsapp-web.js; opt-in new-message alerts)
 /number-checker    → Number Checker (single and bulk check of whether numbers are on WhatsApp) [operator]
 /webhooks          → Webhooks (per-session webhook endpoints)
 /templates         → Message Templates
@@ -169,9 +169,10 @@ mounted for any admin key.
 
 > There is **no Settings page** and no `/sessions/:id`, `/sessions/:id/chat`, or `/webhooks/:id`
 > route. Theme (light/dark/system) is a one-click toggle in the sidebar footer (`Layout.tsx`),
-> persisted client-side by the `useTheme` hook. The button that collapses the sidebar to its icon rail
-> sits in the sidebar header, beside the logo, and under the logo once collapsed; its panel icon is
-> mirrored for right-to-left languages.
+> persisted client-side by the `useTheme` hook. New-message alerts are turned on and off per session
+> from the bell button in the Chats sidebar header and persisted the same way (see §17.6). The button that
+> collapses the sidebar to its icon rail sits in the sidebar header, beside the logo, and under the
+> logo once collapsed; its panel icon is mirrored for right-to-left languages.
 
 ## 17.3 Wireframes
 
@@ -587,21 +588,47 @@ like any other error, and one answered after sign-out stays silent. Any other `4
 place.) Endpoints are grouped into typed namespaces — `sessionApi`, `webhookApi`,
 `templateApi`, `apiKeyApi`, `auditApi`, `messageApi`, `infraApi`, `pluginsApi`, `statsApi`, ...
 
+Every request has a bound on silence. `request()`, `requestText()` and `requestBlob()` give up when nothing has
+arrived for the route's bound: no response yet, or no further part of its body. The default is 30 s; media
+downloads and sends, plugin installs and the slow session operations (stop, logout, delete, pairing code) get
+120 s; a session start and a restart without its own signal 300 s; the data export and import an hour, the hour
+the gateway gives an export. A response that keeps arriving is never cut. A request given up on rejects with a
+`TimeoutError`, and the error toast says the gateway did not answer in time and that a change may still have been
+applied.
+
+Sends from the Chats composer, the message tester and button replies carry an `Idempotency-Key` minted for each
+composed message. A failed send gives its text, and its file, back to the composer together with the key, and an
+unchanged resend reuses it, so the gateway replays the first answer instead of sending again. An edit mints a new
+key, as does an answer that rejects the key (409 `IDEMPOTENCY_OUTCOME_UNKNOWN`, 422 `IDEMPOTENCY_KEY_REUSED`, 400
+`IDEMPOTENCY_KEY_INVALID`). An answer that leaves the outcome open (503, 408, 504, a 502 without a gateway code, 409
+`IDEMPOTENCY_OUTCOME_UNKNOWN`, 409 `IDEMPOTENCY_KEY_IN_PROGRESS`, a lost connection, or the client's own timeout) is
+shown as uncertain, and the message stays pending.
+
+Sign-out sends `DELETE /api/auth/session` and waits at most 5 s, retrying once after a network failure, a 408, a
+429 or a 5xx. Only the gateway's own answer (`{ "ok": true }`) counts as signed out; any other outcome shows a
+notice on the login page that the sign-out did not reach the gateway and the session cookie may still be valid.
+
 ```typescript
 // src/services/api.ts (abridged)
 export const API_BASE_URL = `${(import.meta.env.VITE_API_URL ?? '').replace(/\/+$/, '')}/api`;
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
+async function request<T>(endpoint: string, options: RequestInit & { timeoutMs?: number } = {}): Promise<T> {
   const sentActorId = getActiveApiKeyId(); // non-secret key id, compared when a 401 comes back
-  const response = await fetch(`${API_BASE_URL}${endpoint}`, {
-    ...options,
-    credentials: 'include', // the browser attaches the HttpOnly openwa_session cookie
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Requested-With': 'OpenWA-Dashboard',
-      ...options.headers,
+  const { timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal: callerSignal, ...fetchOptions } = options;
+  const response = await fetchWithin(
+    `${API_BASE_URL}${endpoint}`,
+    {
+      ...fetchOptions,
+      credentials: 'include', // the browser attaches the HttpOnly openwa_session cookie
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Requested-With': 'OpenWA-Dashboard',
+        ...fetchOptions.headers,
+      },
     },
-  });
+    callerSignal,
+    timeoutMs, // gives up after timeoutMs of silence
+  );
   if (!response.ok) {
     return handleErrorResponse<T>(response, sentActorId); // throws, or signs out on 401
   }
@@ -755,6 +782,62 @@ export function useWebSocket(events: WebSocketEvents = {}) {
   return { isConnected, connectionFailed, reconnect, subscribe, unsubscribe };
 }
 ```
+
+**New-message alerts.** The Chats page can announce a new incoming message with a short tone and a
+browser notification. They are off by default and turned on per session with the bell button in the
+chat list's header (`aria-pressed`), which is kept per session in this browser profile in
+`localStorage` under `openwa_message_alerts` (a JSON array of the session ids that are on) and
+followed by the profile's other dashboard tabs. A key that blocks `events:read` or `messages:read`
+receives no message frames, so it is not shown the bell. Notification permission is asked for only
+from that press; a browser that cannot show notifications, or a site they are blocked for, keeps the
+tone, and the press says why in a toast. A dashboard opened over plain http on a LAN or VPN address
+is not a secure context, where browsers withhold notifications (and the Web Locks API below): the
+press says they need HTTPS or `localhost` and asks for nothing, and the tone, which Web Audio plays
+in any context, still sounds. The decision is `utils/messageAlerts.ts` (`shouldAlert`), fed from the
+page's `message.received` handler. Besides the session on screen, the page joins `message.received`,
+`message.revoked` and `chat.update` of every other session that is on, for as long as the Chats page
+is open; only a change of that set joins or leaves a room, and leaving the screen of a session that
+is on leaves only the rooms of its other events (an `unsubscribe` that names `events`, see
+[06](./06-api-specification.md)), so no message falls in between. A connection holds at most 4096
+rooms: when a join is refused for that, a toast says once per connection that some live updates and
+alerts are missing. Mute,
+archive and title come from the session's chat list: the list on screen, the one last on screen for
+the session just left, or one the page loads for a session that alerts off screen. A message is
+judged at once when the list has its chat and was loaded less than ten minutes before; otherwise it
+waits, at most 8 seconds, for the list to be reloaded, and is then judged by what the list holds. One
+whose chat a reload less than a minute before did not list, or one that would reload within a minute
+of a failed reload while the page holds a list for the session, is judged by that list at once.
+A mute or archive made on the page, also one answered after a switch to another session, changes
+that session's list at once and is passed to the profile's other dashboard tabs
+(`BroadcastChannel`); one made elsewhere (the phone, another browser, the API) arrives as
+`chat.update` and changes the list as well, and one for a chat the list holds under another id has
+the list reloaded before the next message is judged. An update stamped (`changedAt`) no later than
+the last one applied to the chat changes nothing, and a late answer to a mute or archive made on the
+page changes nothing, here or in the other tabs, when a `chat.update` of the chat arrived while it
+was out. A list older than ten
+minutes is reloaded before a message is judged by it, for a change whose frame was lost with the
+connection still up. Not announced:
+the account's own messages (`fromMe`), a deleted message, a call entry (whatsapp-web.js reports a
+missed call as a message, Baileys does not), a status or channel post, one dated more than five
+minutes before the gateway relayed it (a catch-up after a gap; the gateway's time is used, so a
+browser clock that is off does not count), one in a chat the list shows as muted or archived, the
+chat shown with the focus in this tab or in another tab of the same browser profile, a session whose
+alerts are off, a message id already announced, one deleted for everyone before its alert went out,
+and any still waiting when the Chats page is left. Edits, reactions, acks and history are other
+events and never alert. The notification is titled as the list titles the chat and shows the text
+(cut at 120 characters as displayed, so an emoji is never split), or for media the message type, not
+the caption. It is tagged per session and chat, so a later one for the chat replaces it, and a
+message deleted for everyone closes it while it is the chat's newest; `renotify` makes the replacement alert again, which only
+Chromium browsers support. A click focuses the window and opens the message the way a search result
+does, switching to its session when another is selected. The tone is two notes generated with Web
+Audio, so nothing is fetched and the gateway CSP needs no change. A browser lets a page play sound
+only once it has been used: while any session is on, the page's first press or key press starts the
+tone's audio (Safari requires that to happen inside the gesture), and a tab never used does not try
+to sound. Where the Web Locks API is available, one tab claims each message's notification and one
+of the tabs whose audio is running claims its tone, so several open tabs alert once, and the tab
+showing a chat with the focus holds a shared lock on it, which the other tabs check before they
+alert. Chrome on Android shows no notification (it requires a service worker, which the dashboard
+does not register).
 
 ## 17.7 Theme Configuration
 

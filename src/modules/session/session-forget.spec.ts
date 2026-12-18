@@ -1,14 +1,18 @@
 import { DataSource } from 'typeorm';
 import { SessionService } from './session.service';
 import { SessionEngineLifecycle } from './session-engine-lifecycle.service';
+import { StopMarks } from './session-engine-controls';
+import { SessionEngineEventWiring, SessionEngineWiringHost } from './session-engine-event-wiring';
 import { SessionErrorStore } from './session-error-store.service';
 import { SessionOwnershipService } from './session-ownership.service';
 import { SessionRestrictionStore } from './session-restriction-store.service';
 import { MessageProjector } from './message-projector.service';
 import { EngineRegistry } from '../../engine/engine-registry.service';
+import { ChatUpdateEvent, IWhatsAppEngine } from '../../engine/interfaces/whatsapp-engine.interface';
 import { Session, SessionStatus } from './entities/session.entity';
 import { AutomationRule } from '../automation/entities/automation-rule.entity';
 import { AutomationRulesService } from '../automation/automation-rules.service';
+import { PacingChatSpelling } from '../message/entities/pacing-chat-spelling.entity';
 import { Message } from '../message/entities/message.entity';
 import { MessageBatch } from '../message/entities/message-batch.entity';
 import { SendIdempotencyKey } from '../message/entities/send-idempotency-key.entity';
@@ -32,13 +36,14 @@ function build(ownership?: SessionOwnershipService) {
   const errors = new SessionErrorStore();
   const restrictions = new SessionRestrictionStore();
   const presence = { clear: jest.fn(), getOwnIntent: jest.fn(), setOwnIntent: jest.fn() };
+  const watchdog = { clear: jest.fn(), start: jest.fn(), stop: jest.fn() };
   const registry = new EngineRegistry();
   const lifecycle = new SessionEngineLifecycle(
     {} as never,
     {} as never,
     {} as never,
     registry,
-    { clear: jest.fn(), start: jest.fn(), stop: jest.fn() } as never,
+    watchdog as never,
     {} as never,
     errors,
     restrictions,
@@ -63,7 +68,7 @@ function build(ownership?: SessionOwnershipService) {
     undefined,
     ownership,
   );
-  return { service, errors, restrictions, presence };
+  return { service, lifecycle, errors, restrictions, presence, watchdog };
 }
 
 // An infra import replaces the sessions table without a delete, so the sessions it drops never pass through the
@@ -85,6 +90,150 @@ describe('what a session whose row is gone leaves in memory', () => {
     expect(restrictions.size()).toBe(1);
     expect(restrictions.get(KEPT)).toEqual({ kind: 'tos_block', code: 'TOS_BLOCK' });
     expect(errors.get(KEPT)).toBe('Account blocked');
+  });
+
+  it('forgetSession() drops the failed probes the liveness watchdog counted for that session only', () => {
+    const { service, watchdog } = build();
+
+    service.forgetSession(GONE);
+
+    expect(watchdog.clear.mock.calls).toEqual([[GONE]]);
+  });
+
+  it('forgetSession() drops the stop marks of that session only', () => {
+    const { service, lifecycle } = build();
+    const marks = (lifecycle as unknown as { stoppingSessions: StopMarks }).stoppingSessions;
+    // An import stops the engine of a session it then retires, and a stop through the API leaves its mark: the row is
+    // gone by the time the session is forgotten, and no start or delete of that id will come to clear them.
+    marks.add(GONE);
+    marks.hold(GONE);
+    marks.add(KEPT);
+
+    service.forgetSession(GONE);
+
+    expect(marks.has(GONE)).toBe(false);
+    expect(marks.stamp(GONE)).toBeUndefined();
+    expect(marks.has(KEPT)).toBe(true);
+    expect(marks.stamp(KEPT)).toBeDefined();
+  });
+
+  it('MessageProjector.forgetSession() drops what the engine stores, the edit marks, the webhook cache and its listeners keep', () => {
+    const messageStore = { forgetSession: jest.fn() };
+    const chatStates = { forgetSession: jest.fn(), onRefusedWrite: jest.fn() };
+    const webhooks = { forgetSession: jest.fn() };
+    const projector = new MessageProjector(
+      {} as never,
+      {} as never,
+      new EngineRegistry(),
+      anyFn() as never,
+      webhooks as never,
+      anyFn() as never,
+      anyFn() as never,
+      anyFn() as never,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      messageStore as never,
+      chatStates as never,
+    );
+    const failing = jest.fn(() => {
+      throw new Error('cannot drop');
+    });
+    const after = jest.fn();
+    projector.onForgetSession(failing);
+    projector.onForgetSession(after);
+    // An edit kept for a session that has no engine marks its row, and no engine retires when that session is deleted.
+    const markedEdited = (projector as unknown as { markedEdited: Map<string, Set<string>> }).markedEdited;
+    markedEdited.set(GONE, new Set(['wamid.1']));
+    markedEdited.set(KEPT, new Set(['wamid.2']));
+
+    expect(() => projector.forgetSession(GONE)).not.toThrow();
+
+    for (const forgotten of [messageStore, chatStates, webhooks])
+      expect(forgotten.forgetSession.mock.calls).toEqual([[GONE]]);
+    expect([...markedEdited.keys()]).toEqual([KEPT]);
+    expect(failing.mock.calls).toEqual([[GONE]]);
+    // A listener that fails does not hold back the ones after it.
+    expect(after.mock.calls).toEqual([[GONE]]);
+  });
+
+  it('MessageProjector.forgetSession() drops the rest even when the first step throws, and does not throw', () => {
+    const automationRules = {
+      forgetSession: jest.fn(() => {
+        throw new Error('cannot drop');
+      }),
+    };
+    const messageStore = { forgetSession: jest.fn() };
+    const chatStates = { forgetSession: jest.fn(), onRefusedWrite: jest.fn() };
+    const webhooks = { forgetSession: jest.fn() };
+    const projector = new MessageProjector(
+      {} as never,
+      {} as never,
+      new EngineRegistry(),
+      anyFn() as never,
+      webhooks as never,
+      anyFn() as never,
+      anyFn() as never,
+      anyFn() as never,
+      undefined,
+      undefined,
+      automationRules as never,
+      undefined,
+      undefined,
+      messageStore as never,
+      chatStates as never,
+    );
+    const listener = jest.fn();
+    projector.onForgetSession(listener);
+    const markedEdited = (projector as unknown as { markedEdited: Map<string, Set<string>> }).markedEdited;
+    markedEdited.set(GONE, new Set(['wamid.1']));
+
+    expect(() => projector.forgetSession(GONE)).not.toThrow();
+
+    expect(automationRules.forgetSession.mock.calls).toEqual([[GONE]]);
+    for (const forgotten of [messageStore, chatStates, webhooks])
+      expect(forgotten.forgetSession.mock.calls).toEqual([[GONE]]);
+    expect(listener.mock.calls).toEqual([[GONE]]);
+    expect(markedEdited.has(GONE)).toBe(false);
+  });
+
+  it('forgetSession() drops the chat update times the engine wiring kept for that session only', () => {
+    const NOW = 1_786_000_123_456;
+    jest.spyOn(Date, 'now').mockReturnValue(NOW);
+    try {
+      const { service, lifecycle } = build();
+      const wiring = (lifecycle as unknown as { eventWiring: SessionEngineEventWiring }).eventWiring;
+      const dispatch = jest.fn();
+      const host = {
+        isLiveEngine: () => true,
+        ownsSession: () => true,
+        messages: {},
+        webhookService: { dispatch },
+        eventsGateway: { emitChatUpdate: jest.fn() },
+      } as unknown as SessionEngineWiringHost;
+      const update: ChatUpdateEvent = { chatId: '51987654321@c.us', muted: true, archived: false };
+      const updates = new Map(
+        [GONE, KEPT].map(id => [id, wiring.buildCallbacks(id, {} as IWhatsAppEngine, id, host).onChatUpdate]),
+      );
+      const stamped = (id: string): number[] =>
+        (dispatch.mock.calls as Array<[string, string, { changedAt: number }]>)
+          .filter(([sessionId]) => sessionId === id)
+          .map(([, , payload]) => payload.changedAt);
+      for (const id of [GONE, KEPT]) {
+        updates.get(id)?.(update);
+        updates.get(id)?.(update);
+      }
+
+      service.forgetSession(GONE);
+      for (const id of [GONE, KEPT]) updates.get(id)?.(update);
+
+      expect(stamped(GONE)).toEqual([NOW, NOW + 1, NOW]);
+      expect(stamped(KEPT)).toEqual([NOW, NOW + 1, NOW + 2]);
+    } finally {
+      jest.restoreAllMocks();
+    }
   });
 
   it('forgetSession() drops the claim this node held, so the next heartbeat reports no loss', async () => {
@@ -124,6 +273,7 @@ describe('what a session whose row is gone leaves in memory', () => {
       entities: [
         Session,
         AutomationRule,
+        PacingChatSpelling,
         Message,
         MessageBatch,
         SendIdempotencyKey,
@@ -199,7 +349,10 @@ describe('what a session whose row is gone leaves in memory', () => {
       const lifecycle = new SessionEngineLifecycle(
         sessions,
         dataSource,
-        { purgeSessionData: jest.fn().mockResolvedValue(undefined) } as never,
+        {
+          purgeSessionData: jest.fn().mockResolvedValue(undefined),
+          hasAuthCredentials: jest.fn().mockReturnValue(true),
+        } as never,
         registry,
         { clear: jest.fn(), start: jest.fn(), stop: jest.fn() } as never,
         projector,

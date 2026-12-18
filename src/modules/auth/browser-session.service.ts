@@ -2,7 +2,7 @@ import { Inject, Injectable, OnApplicationBootstrap, OnModuleDestroy, Optional, 
 import { ConfigService } from '@nestjs/config';
 import { ModuleRef } from '@nestjs/core';
 import { InjectRepository } from '@nestjs/typeorm';
-import { In, IsNull, LessThanOrEqual, MoreThan, Repository } from 'typeorm';
+import { In, IsNull, LessThanOrEqual, MoreThan, Not, Repository } from 'typeorm';
 import { randomBytes } from 'crypto';
 import { BrowserSession } from './entities/browser-session.entity';
 import { ApiKey } from './entities/api-key.entity';
@@ -16,11 +16,20 @@ import {
 } from './browser-session.util';
 import { createLogger } from '../../common/services/logger.service';
 import { EventsGateway } from '../events/events.gateway';
+import { isSharedMainDatabase } from '../../database/main-connection';
 
 const PRUNE_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
 const REVOKED_RETENTION_MS = 24 * 60 * 60 * 1000; // 24 hours
 export const MAX_BROWSER_SESSIONS_PER_KEY = 25;
 export const MAX_BROWSER_SESSIONS_GLOBAL = 10_000;
+
+/** Transaction-scoped PostgreSQL advisory lock key serializing browser-session cap enforcement ("OWA", "bses"). */
+export const POSTGRES_BROWSER_SESSION_LOCK_KEYS: readonly [number, number] = [0x4f5741, 0x62736573];
+
+export interface CreateBrowserSessionOptions {
+  /** Hash of an existing browser session token about to be revoked by this replacement login. */
+  replacingTokenHash?: string;
+}
 
 export interface ValidatedBrowserSession {
   session: BrowserSession;
@@ -34,6 +43,7 @@ export class BrowserSessionService implements OnApplicationBootstrap, OnModuleDe
   private readonly maxSessionsPerKey = MAX_BROWSER_SESSIONS_PER_KEY;
   private readonly maxSessionsGlobal = MAX_BROWSER_SESSIONS_GLOBAL;
   private lastIssuedAtMs = 0;
+  private createQueue: Promise<void> = Promise.resolve();
 
   constructor(
     @InjectRepository(BrowserSession, 'main')
@@ -68,11 +78,69 @@ export class BrowserSessionService implements OnApplicationBootstrap, OnModuleDe
     }
   }
 
-  async createSession(apiKey: ApiKey): Promise<{ token: string; session: BrowserSession; ttlMs: number }> {
+  private notifyKeyIndex(opts?: {
+    evictApiKeyId?: string;
+    evictTokenHash?: string;
+    evictTokenHashes?: string[];
+  }): void {
+    if (typeof this.keyIndex?.invalidate === 'function') {
+      this.keyIndex.invalidate({ reason: 'browser_session', ...opts });
+    } else {
+      this.keyIndex?.refreshSoon();
+    }
+  }
+
+  private isPostgresMainDb(): boolean {
+    return isSharedMainDatabase(this.sessionRepository);
+  }
+
+  private runSerializedCreate<T>(fn: () => Promise<T>): Promise<T> {
+    const result = this.createQueue.then(fn, fn);
+    this.createQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private finalizeCapEvictions(
+    evicted: ReadonlyArray<{ id: string; tokenHash?: string }>,
+    alwaysNotifyKeyIndex: boolean,
+  ): void {
+    const evictedIds = new Set<string>();
+    const evictedTokenHashes = new Set<string>();
+    for (const victim of evicted) {
+      if (victim.id && !evictedIds.has(victim.id)) {
+        evictedIds.add(victim.id);
+        this.evictSessionSockets(victim.id, 'revoked');
+      }
+      if (victim.tokenHash) {
+        evictedTokenHashes.add(victim.tokenHash);
+      }
+    }
+    const hashes = Array.from(evictedTokenHashes);
+    if (hashes.length > 0) {
+      this.notifyKeyIndex({ evictTokenHashes: hashes });
+    } else if (alwaysNotifyKeyIndex) {
+      this.notifyKeyIndex();
+    }
+  }
+
+  async createSession(
+    apiKey: ApiKey,
+    options?: CreateBrowserSessionOptions,
+  ): Promise<{ token: string; session: BrowserSession; ttlMs: number }> {
+    return this.runSerializedCreate(() => this.createSessionSerialized(apiKey, options));
+  }
+
+  private async createSessionSerialized(
+    apiKey: ApiKey,
+    options?: CreateBrowserSessionOptions,
+  ): Promise<{ token: string; session: BrowserSession; ttlMs: number }> {
     const nowMs = Math.max(Date.now(), this.lastIssuedAtMs + 1);
     this.lastIssuedAtMs = nowMs;
     const now = new Date(nowMs);
-    await this.enforceSessionCaps(apiKey.id, now);
+    const replacingTokenHash = options?.replacingTokenHash?.trim() || undefined;
 
     const token = randomBytes(32).toString('base64url');
     const tokenHash = hashBrowserSessionToken(token, process.env.API_KEY_PEPPER);
@@ -83,54 +151,92 @@ export class BrowserSessionService implements OnApplicationBootstrap, OnModuleDe
         : resolveBrowserSessionTtlMs(process.env.DASHBOARD_SESSION_TTL_MS);
     const expiresAt = new Date(nowMs + ttlMs);
 
-    const entity = this.sessionRepository.create({
-      tokenHash,
-      apiKeyId: apiKey.id,
-      createdAt: now,
-      expiresAt,
-      revokedAt: null,
-    });
+    if (this.isPostgresMainDb()) {
+      const { session, evicted } = await this.sessionRepository.manager.transaction(async manager => {
+        await manager.query('SELECT pg_advisory_xact_lock($1, $2)', [...POSTGRES_BROWSER_SESSION_LOCK_KEYS]);
+        const repo = manager.getRepository(BrowserSession);
+        const evictedVictims = await this.enforceSessionCaps(repo, apiKey.id, now, replacingTokenHash);
+        const entity = repo.create({
+          tokenHash,
+          apiKeyId: apiKey.id,
+          createdAt: now,
+          expiresAt,
+          revokedAt: null,
+        });
+        const saved = await repo.save(entity);
+        return { session: saved, evicted: evictedVictims };
+      });
+      this.finalizeCapEvictions(evicted, true);
+      return { token, session, ttlMs };
+    }
+
     // No implicit transaction: on SQLite's shared connection its rollback would undo other callers' writes.
-    const session = await this.sessionRepository.save(entity, { transaction: false });
-    this.keyIndex?.refreshSoon();
+    // Track victims as each cap update commits so WS eviction and key-index invalidation still run if a later step throws.
+    const evicted: Array<{ id: string; tokenHash?: string }> = [];
+    let session: BrowserSession;
+    try {
+      await this.enforceSessionCaps(this.sessionRepository, apiKey.id, now, replacingTokenHash, evicted);
+      const entity = this.sessionRepository.create({
+        tokenHash,
+        apiKeyId: apiKey.id,
+        createdAt: now,
+        expiresAt,
+        revokedAt: null,
+      });
+      session = await this.sessionRepository.save(entity, { transaction: false });
+    } catch (error) {
+      this.finalizeCapEvictions(evicted, false);
+      throw error;
+    }
+    this.finalizeCapEvictions(evicted, true);
     return { token, session, ttlMs };
   }
 
-  private async enforceSessionCaps(apiKeyId: string, now: Date): Promise<void> {
-    const activeForKey = await this.sessionRepository.find({
-      select: { id: true },
-      where: { apiKeyId, revokedAt: IsNull(), expiresAt: MoreThan(now) },
+  private async enforceSessionCaps(
+    repo: Repository<BrowserSession>,
+    apiKeyId: string,
+    now: Date,
+    replacingTokenHash?: string,
+    evicted: Array<{ id: string; tokenHash?: string }> = [],
+  ): Promise<Array<{ id: string; tokenHash?: string }>> {
+    const excludeReplacing = replacingTokenHash ? { tokenHash: Not(replacingTokenHash) } : {};
+    const activeForKey = await repo.find({
+      select: { id: true, tokenHash: true },
+      where: { apiKeyId, revokedAt: IsNull(), expiresAt: MoreThan(now), ...excludeReplacing },
       order: { createdAt: 'ASC', id: 'ASC' },
     });
     if (activeForKey.length >= this.maxSessionsPerKey) {
-      const toEvict = activeForKey.slice(0, activeForKey.length - this.maxSessionsPerKey + 1).map(row => row.id);
-      await this.sessionRepository.update({ id: In(toEvict), revokedAt: IsNull() }, { revokedAt: now });
-      for (const id of toEvict) this.evictSessionSockets(id, 'revoked');
+      const victims = activeForKey.slice(0, activeForKey.length - this.maxSessionsPerKey + 1);
+      const toEvict = victims.map(row => row.id);
+      await repo.update({ id: In(toEvict), revokedAt: IsNull() }, { revokedAt: now });
+      evicted.push(...victims);
     }
 
-    let activeGlobal = await this.sessionRepository.count({
-      where: { revokedAt: IsNull(), expiresAt: MoreThan(now) },
-    });
+    const globalWhere = { revokedAt: IsNull(), expiresAt: MoreThan(now), ...excludeReplacing };
+    let activeGlobal = await repo.count({ where: globalWhere });
     if (activeGlobal >= this.maxSessionsGlobal) {
-      await this.pruneExpired(now);
-      activeGlobal = await this.sessionRepository.count({
-        where: { revokedAt: IsNull(), expiresAt: MoreThan(now) },
-      });
+      if (repo === this.sessionRepository) {
+        await this.pruneExpired(now);
+      } else {
+        await this.pruneExpiredWithRepo(repo, now);
+      }
+      activeGlobal = await repo.count({ where: globalWhere });
       if (activeGlobal >= this.maxSessionsGlobal) {
         const excess = activeGlobal - this.maxSessionsGlobal + 1;
-        const oldest = await this.sessionRepository.find({
-          select: { id: true },
-          where: { revokedAt: IsNull(), expiresAt: MoreThan(now) },
+        const oldest = await repo.find({
+          select: { id: true, tokenHash: true },
+          where: globalWhere,
           order: { createdAt: 'ASC', id: 'ASC' },
           take: excess,
         });
         if (oldest.length > 0) {
           const ids = oldest.map(row => row.id);
-          await this.sessionRepository.update({ id: In(ids), revokedAt: IsNull() }, { revokedAt: now });
-          for (const id of ids) this.evictSessionSockets(id, 'revoked');
+          await repo.update({ id: In(ids), revokedAt: IsNull() }, { revokedAt: now });
+          evicted.push(...oldest);
         }
       }
     }
+    return evicted;
   }
 
   async validateSessionToken(
@@ -159,7 +265,7 @@ export class BrowserSessionService implements OnApplicationBootstrap, OnModuleDe
   }
 
   /** Revoke the session behind a cookie token. Returns the session only when this call revoked it. */
-  async revokeByToken(rawToken: string): Promise<BrowserSession | null> {
+  async revokeByToken(rawToken: string, options?: { evictSockets?: boolean }): Promise<BrowserSession | null> {
     const trimmed = rawToken?.trim();
     if (!trimmed) return null;
     const tokenHash = hashBrowserSessionToken(trimmed, process.env.API_KEY_PEPPER);
@@ -172,21 +278,27 @@ export class BrowserSessionService implements OnApplicationBootstrap, OnModuleDe
         { revokedAt: new Date() },
       );
       revoked = Boolean(result.affected);
-      this.keyIndex?.refreshSoon();
+      this.notifyKeyIndex({ evictTokenHash: tokenHash });
     }
-    this.evictSessionSockets(session.id, 'logged_out');
+    if (options?.evictSockets !== false) {
+      this.evictSessionSockets(session.id, 'logged_out');
+    }
     return revoked ? session : null;
   }
 
   async revokeByApiKeyId(apiKeyId: string): Promise<void> {
     await this.sessionRepository.update({ apiKeyId, revokedAt: IsNull() }, { revokedAt: new Date() });
-    this.keyIndex?.refreshSoon();
+    this.notifyKeyIndex({ evictApiKeyId: apiKeyId });
   }
 
   async pruneExpired(now = new Date()): Promise<number> {
+    return this.pruneExpiredWithRepo(this.sessionRepository, now);
+  }
+
+  private async pruneExpiredWithRepo(repo: Repository<BrowserSession>, now: Date): Promise<number> {
     const revokedCutoff = new Date(now.getTime() - REVOKED_RETENTION_MS);
-    const expiredResult = await this.sessionRepository.delete({ expiresAt: LessThanOrEqual(now) });
-    const revokedResult = await this.sessionRepository.delete({ revokedAt: LessThanOrEqual(revokedCutoff) });
+    const expiredResult = await repo.delete({ expiresAt: LessThanOrEqual(now) });
+    const revokedResult = await repo.delete({ revokedAt: LessThanOrEqual(revokedCutoff) });
     return (expiredResult.affected ?? 0) + (revokedResult.affected ?? 0);
   }
 
@@ -209,7 +321,7 @@ export class BrowserSessionService implements OnApplicationBootstrap, OnModuleDe
     return { session, apiKey };
   }
 
-  private evictSessionSockets(browserSessionId: string, reason: 'logged_out' | 'revoked' | 'expired'): void {
+  evictSessionSockets(browserSessionId: string, reason: 'logged_out' | 'revoked' | 'expired'): void {
     if (!this.moduleRef) return;
     try {
       const gateway = this.moduleRef.get(EventsGateway, { strict: false });

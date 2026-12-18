@@ -165,6 +165,7 @@ describe('DockerService managed specs ↔ docker-compose.yml parity', () => {
     expect(cfg.Image).toBe(compose.services[profile].image);
     expect(cfg.Image).toContain(':'); // an explicit tag, never the floating default
     expect(cfg.Image).not.toMatch(/:latest(@|$)/);
+    expect(cfg.Image).toMatch(/@sha256:[0-9a-f]{64}$/);
     expect(cfg.name).toBe(compose.services[profile].container_name);
   });
 
@@ -242,9 +243,9 @@ describe('DockerService managed specs ↔ docker-compose.yml parity', () => {
     // password (the image fails fast on an empty one). The orchestrated built-in path instead
     // provisions the fixed credential the production boot guard exempts for the built-in,
     // internal-host deployment (see the getContainerSpec docblock).
-    expect(env.POSTGRES_USER).toBe('${DATABASE_USERNAME:-openwa}');
+    expect(env.POSTGRES_USER).toBe('${DATABASE_USERNAME:-${MAIN_DATABASE_USERNAME:-openwa}}');
     expect(env.POSTGRES_DB).toBe('${DATABASE_NAME:-openwa}');
-    expect(env.POSTGRES_PASSWORD).toBe('${DATABASE_PASSWORD:-}');
+    expect(env.POSTGRES_PASSWORD).toBe('${DATABASE_PASSWORD:-${MAIN_DATABASE_PASSWORD:-}}');
   });
 
   it('postgres: initializes the role with the password the app will dial with', async () => {
@@ -285,7 +286,9 @@ describe('DockerService managed specs ↔ docker-compose.yml parity', () => {
     const composeTest = compose.services.postgres.healthcheck!.test;
     // Compose interpolates the manual-path user default; the built-in user is always openwa.
     expect(cfg.Healthcheck!.Test[0]).toBe(composeTest[0]);
-    expect(cfg.Healthcheck!.Test[1]).toBe(composeTest[1].replace('${DATABASE_USERNAME:-openwa}', 'openwa'));
+    expect(cfg.Healthcheck!.Test[1]).toBe(
+      composeTest[1].replace('${DATABASE_USERNAME:-${MAIN_DATABASE_USERNAME:-openwa}}', 'openwa'),
+    );
   });
 
   it('postgres: publishes no host ports, like compose', async () => {
@@ -468,7 +471,7 @@ describe('DockerService managed specs ↔ docker-compose.yml parity', () => {
       const parsed = yaml.load(readFileSync(join(root, file), 'utf8')) as ComposeFile;
       return Object.values(parsed.services).find(service => service.container_name === 'openwa-api')?.healthcheck?.test;
     };
-    const url = 'http://localhost:2785/api/health/ready';
+    const url = 'http://127.0.0.1:2785/api/health/ready';
     expect(apiHealthcheck('docker-compose.yml')).toEqual(['CMD', 'curl', '-f', url]);
     expect(apiHealthcheck('docker-compose.dev.yml')).toEqual(apiHealthcheck('docker-compose.yml'));
   });
@@ -476,8 +479,8 @@ describe('DockerService managed specs ↔ docker-compose.yml parity', () => {
   // Both compose files pin PORT=2785, but the image also runs on its own (`docker run -e PORT=8080`),
   // where a probe fixed at 2785 marks a healthy app unhealthy. Run the probe against a stub curl.
   it.each([
-    [undefined, 'http://localhost:2785/api/health/ready'],
-    ['8080', 'http://localhost:8080/api/health/ready'],
+    [undefined, 'http://127.0.0.1:2785/api/health/ready'],
+    ['8080', 'http://127.0.0.1:8080/api/health/ready'],
   ])('the image healthcheck probes PORT=%s at %s', (port, url) => {
     const dockerfile = readFileSync(join(__dirname, '../../../Dockerfile'), 'utf8');
     const probe = /^HEALTHCHECK .*\\\n\s*CMD (.+)$/m.exec(dockerfile)?.[1];
@@ -640,7 +643,7 @@ describe('PostgreSQL client is not older than the servers the stack ships', () =
   it('the Dockerfile client covers both the compose server and the managed-container server', () => {
     const client = major('Dockerfile', /postgresql-client-(\d+)/);
     const composeServer = major('docker-compose.yml', /image:\s*postgres:(\d+)/);
-    const managedServer = major('src/modules/docker/docker.service.ts', /image: 'postgres:(\d+)/);
+    const managedServer = major('src/modules/docker/docker.service.ts', /image:\s*'postgres:(\d+)/);
 
     // Reported together so a failure names every version at once rather than the first mismatch.
     expect({

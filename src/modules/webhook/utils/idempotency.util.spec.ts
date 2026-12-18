@@ -303,6 +303,21 @@ describe('Idempotency Utils', () => {
       expect(generateIdempotencyKey('presence.update', other, at)).not.toBe(a);
     });
 
+    it('keys chat.update on the chat and its state, salted per occurrence', () => {
+      const at = '2026-07-20T00:00:00.000Z';
+      const data = { sessionId: 'A', chatId: '628111@c.us', muted: true, muteExpiration: 0, archived: false };
+      const key = generateIdempotencyKey('chat.update', data, at);
+      expect(key).toMatch(/^chat_A_628111@c\.us_[0-9a-f]{12}_2026-07-20T00:00:00\.000Z$/);
+      // Retries of one dispatch reuse its occurrence, so they keep the key.
+      expect(generateIdempotencyKey('chat.update', { ...data }, at)).toBe(key);
+      // Mute, unmute, mute again repeats the payload: each occurrence is news.
+      expect(generateIdempotencyKey('chat.update', data, '2026-07-20T00:05:00.000Z')).not.toBe(key);
+      // Two changes of one chat in the same dispatch instant still differ by the state they report.
+      expect(generateIdempotencyKey('chat.update', { ...data, archived: true }, at)).not.toBe(key);
+      expect(generateIdempotencyKey('chat.update', { ...data, muteExpiration: 1786000000000 }, at)).not.toBe(key);
+      expect(generateIdempotencyKey('chat.update', { ...data, chatId: '628222@c.us' }, at)).not.toBe(key);
+    });
+
     it('keys event.response on the session + RSVP id (unique per answer, no occurrence salt needed)', () => {
       const at = '2026-07-20T00:00:00.000Z';
       const data = { sessionId: 'A', eventMessageId: 'EVT1', responseMessageId: 'RSVP1', response: 'going' };
@@ -369,6 +384,79 @@ describe('Idempotency Utils', () => {
     it('should generate fallback key for unknown events', () => {
       const key = generateIdempotencyKey('custom.event', {});
       expect(key).toMatch(/^evt_custom_event_[a-f0-9]{12}$/);
+    });
+
+    it('hashes nested object fields deterministically in fallback keys instead of dropping them', () => {
+      const a = generateIdempotencyKey('custom.event', { nested: { b: 2, a: 1 } });
+      const b = generateIdempotencyKey('custom.event', { nested: { a: 1, b: 2 } });
+      const c = generateIdempotencyKey('custom.event', { nested: { a: 1, b: 3 } });
+      expect(a).toBe(b);
+      expect(a).not.toBe(c);
+    });
+
+    it('preserves own __proto__ keys in hashed payloads so distinct values produce distinct keys', () => {
+      const a = JSON.parse('{"__proto__":{"role":"user"},"x":1}') as Record<string, unknown>;
+      const b = JSON.parse('{"__proto__":{"role":"admin"},"x":1}') as Record<string, unknown>;
+      const plain = { x: 1 };
+
+      const keyA = generateIdempotencyKey('custom.event', a);
+      const keyB = generateIdempotencyKey('custom.event', b);
+      const keyPlain = generateIdempotencyKey('custom.event', plain);
+
+      expect(keyA).not.toBe(keyB);
+      expect(keyA).not.toBe(keyPlain);
+      expect(keyB).not.toBe(keyPlain);
+      const aReordered = JSON.parse('{"x":1,"__proto__":{"role":"user"}}') as Record<string, unknown>;
+      expect(generateIdempotencyKey('custom.event', aReordered)).toBe(keyA);
+    });
+
+    it('keys status.received by sessionId and statusId', () => {
+      const key = generateIdempotencyKey('status.received', {
+        sessionId: 'A',
+        statusId: 'ST-1',
+        contact: { id: '628111@c.us' },
+      });
+      expect(key).toBe('status_A_ST-1');
+      expect(
+        generateIdempotencyKey('status.received', {
+          sessionId: 'B',
+          statusId: 'ST-1',
+          contact: { id: '628111@c.us' },
+        }),
+      ).not.toBe(key);
+    });
+
+    it('salts status.received per occurrence when statusId is missing or blank, and stays retry-stable', () => {
+      const payload = { sessionId: 'A', statusId: '', contact: { id: '628111@c.us' } };
+      const first = generateIdempotencyKey('status.received', payload, 'occ-1');
+      const second = generateIdempotencyKey('status.received', payload, 'occ-2');
+
+      expect(first).toBe('status_A_noid_occ-1');
+      expect(second).toBe('status_A_noid_occ-2');
+      expect(first).not.toBe(second);
+      expect(generateIdempotencyKey('status.received', { sessionId: 'A' }, 'occ-1')).toBe(first);
+      expect(generateIdempotencyKey('status.received', { sessionId: 'A', statusId: '   ' }, 'occ-1')).toBe(first);
+
+      // Without an occurrenceId, falls back to hashing the payload deterministically.
+      const fallback = generateIdempotencyKey('status.received', { sessionId: 'A', statusId: '', body: 'hi' });
+      expect(fallback).toMatch(/^status_A_noid_[a-f0-9]{12}$/);
+      expect(generateIdempotencyKey('status.received', { sessionId: 'A', statusId: '', body: 'hi' })).toBe(fallback);
+      expect(generateIdempotencyKey('status.received', { sessionId: 'A', statusId: '', body: 'bye' })).not.toBe(
+        fallback,
+      );
+    });
+
+    it('handles Invalid Date and BigInt values in hashed fallback keys without throwing', () => {
+      const invalidDateKey = generateIdempotencyKey('custom.event', { at: new Date('invalid') });
+      const nullDateKey = generateIdempotencyKey('custom.event', { at: null });
+      expect(invalidDateKey).toMatch(/^evt_custom_event_[a-f0-9]{12}$/);
+      expect(invalidDateKey).toBe(nullDateKey);
+
+      const bigA = generateIdempotencyKey('custom.event', { amount: 9007199254740993n });
+      const bigB = generateIdempotencyKey('custom.event', { amount: 9007199254740994n });
+      expect(bigA).toMatch(/^evt_custom_event_[a-f0-9]{12}$/);
+      expect(bigA).not.toBe(bigB);
+      expect(generateIdempotencyKey('custom.event', { amount: 9007199254740993n })).toBe(bigA);
     });
 
     // An engine that cannot read a message's id reports the empty string, and the pipeline still announces the

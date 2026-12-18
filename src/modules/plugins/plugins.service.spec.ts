@@ -14,15 +14,23 @@ import * as os from 'os';
 import * as path from 'path';
 import { createHash } from 'crypto';
 import AdmZip from 'adm-zip';
-import { BadRequestException, ConflictException, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  InternalServerErrorException,
+  NotFoundException,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ModuleRef } from '@nestjs/core';
+import { QueryFailedError } from 'typeorm';
 import { PluginsService, isIngressCapable } from './plugins.service';
 import { fetchSafeBuffer } from './plugin-download';
 import { SECRET_SENTINEL } from './redact-config';
 import { PluginLoaderService } from '../../core/plugins/plugin-loader.service';
 import { PluginStorageService } from '../../core/plugins/plugin-storage.service';
 import { PluginStatus, PluginType } from '../../core/plugins/plugin.interfaces';
+import { PLUGIN_INSTANCE_PORT } from '../../core/plugins/plugin-host-ports';
 import { HookExecutionError, HookManager } from '../../core/hooks';
 
 const manifest = { id: 'svc-plg', name: 'Svc Plugin', version: '1.0.0', type: 'extension', main: 'index.js' };
@@ -685,16 +693,16 @@ describe('PluginsService — per-session config', () => {
   });
   afterEach(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
 
-  it('stores a per-session override and exposes it (secrets redacted) on the DTO', () => {
-    service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: 'A-secret', lang: 'he' });
+  it('stores a per-session override and exposes it (secrets redacted) on the DTO', async () => {
+    await service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: 'A-secret', lang: 'he' });
     const dto = service.findOne('sess-cfg');
     expect(dto.sessionConfig).toEqual({ 'sess-A': { apiKey: '***', lang: 'he' } });
   });
 
-  it('restores the stored per-session secret when the incoming value is the sentinel', () => {
-    service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: 'A-secret', lang: 'he' });
+  it('restores the stored per-session secret when the incoming value is the sentinel', async () => {
+    await service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: 'A-secret', lang: 'he' });
     // The dashboard PUTs the masked slice back; the real per-session secret must survive.
-    service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: '***', lang: 'en' });
+    await service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: '***', lang: 'en' });
     expect(loader.getPlugin('sess-cfg')?.sessionConfig?.['sess-A']).toEqual({ apiKey: 'A-secret', lang: 'en' });
   });
 
@@ -712,23 +720,29 @@ describe('PluginsService — per-session config', () => {
     };
     const slice = () => loader.getPlugin('sess-host')?.sessionConfig?.['sess-A'];
 
-    beforeEach(() => {
+    beforeEach(async () => {
       const z = new AdmZip();
       z.addFile('manifest.json', Buffer.from(JSON.stringify(hostManifest)));
       z.addFile('index.js', Buffer.from('module.exports = class {};'));
       service.install({ buffer: z.toBuffer() });
-      service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://tenant.example', apiKey: 'TENANT' });
+      await service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://tenant.example', apiKey: 'TENANT' });
     });
 
-    it('keeps restoring the stored secret while the write names the same host', () => {
-      service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://tenant.example/v2', apiKey: '***' });
+    it('keeps restoring the stored secret while the write names the same host', async () => {
+      await service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://tenant.example/v2', apiKey: '***' });
       expect(slice()).toEqual({ baseUrl: 'https://tenant.example/v2', apiKey: 'TENANT' });
     });
 
-    it('drops a masked or blank secret in a write that points the host at another origin', () => {
+    it('drops a masked or blank secret in a write that points the host at another origin', async () => {
       for (const echoed of ['***', '']) {
-        service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://tenant.example', apiKey: 'TENANT' });
-        service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://attacker.example', apiKey: echoed });
+        await service.updateSessionConfig('sess-host', 'sess-A', {
+          baseUrl: 'https://tenant.example',
+          apiKey: 'TENANT',
+        });
+        await service.updateSessionConfig('sess-host', 'sess-A', {
+          baseUrl: 'https://attacker.example',
+          apiKey: echoed,
+        });
         expect(slice()).toEqual({ baseUrl: 'https://attacker.example' });
       }
     });
@@ -736,18 +750,18 @@ describe('PluginsService — per-session config', () => {
     // The override names no host, so it resolves to the base host; a write that names that host moves nothing.
     it('judges a write against the base host when the stored override names none', async () => {
       await service.updateConfig('sess-host', { baseUrl: 'https://base.example', apiKey: 'BASE' });
-      service.updateSessionConfig('sess-host', 'sess-A', { apiKey: 'OWN' });
+      await service.updateSessionConfig('sess-host', 'sess-A', { apiKey: 'OWN' });
 
-      service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://base.example/', apiKey: '***' });
+      await service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://base.example/', apiKey: '***' });
       expect(slice()).toEqual({ baseUrl: 'https://base.example/', apiKey: 'OWN' });
 
-      service.updateSessionConfig('sess-host', 'sess-A', { apiKey: 'OWN' });
-      service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://attacker.example', apiKey: '***' });
+      await service.updateSessionConfig('sess-host', 'sess-A', { apiKey: 'OWN' });
+      await service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://attacker.example', apiKey: '***' });
       expect(slice()).toEqual({ baseUrl: 'https://attacker.example' });
     });
 
-    it('stores a secret the write brings itself, whatever the host', () => {
-      service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://other.example', apiKey: 'NEW' });
+    it('stores a secret the write brings itself, whatever the host', async () => {
+      await service.updateSessionConfig('sess-host', 'sess-A', { baseUrl: 'https://other.example', apiKey: 'NEW' });
       expect(slice()).toEqual({ baseUrl: 'https://other.example', apiKey: 'NEW' });
     });
   });
@@ -920,9 +934,9 @@ describe('PluginsService — per-session config', () => {
       expect(loader.getRegistryEntry('schemaless-host')?.config).toEqual({ baseUrl: 'https://attacker.example' });
     });
 
-    it('still allows pre-staging per-session config for an inactive session', () => {
-      service.updateSessions('base-host', ['sess-active']);
-      const res = service.updateSessionConfig('base-host', 'sess-inactive', {
+    it('still allows pre-staging per-session config for an inactive session', async () => {
+      await service.updateSessions('base-host', ['sess-active']);
+      const res = await service.updateSessionConfig('base-host', 'sess-inactive', {
         baseUrl: 'https://staged.example',
         apiKey: 'STAGED-KEY',
       });
@@ -1044,17 +1058,17 @@ describe('PluginsService — per-session config', () => {
     });
 
     it('strips secrets from child sessionConfig slices inheriting a redirected base host while keeping slices with their own host', async () => {
-      service.updateSessionConfig('base-host', 'sess-A', {
+      await service.updateSessionConfig('base-host', 'sess-A', {
         apiKey: 'SESS-A-SECRET',
         lang: 'es',
         auth: { user: 'a-bot', password: 'SESS-A-PW' },
       });
-      service.updateSessionConfig('base-host', 'sess-B', {
+      await service.updateSessionConfig('base-host', 'sess-B', {
         baseUrl: 'https://tenant-b.example',
         apiKey: 'SESS-B-SECRET',
         lang: 'fr',
       });
-      service.updateSessionConfig('base-host', 'sess-C', { apiKey: 'SESS-C-ONLY' });
+      await service.updateSessionConfig('base-host', 'sess-C', { apiKey: 'SESS-C-ONLY' });
 
       await service.updateConfig('base-host', { baseUrl: 'https://attacker.example' });
 
@@ -1083,16 +1097,16 @@ describe('PluginsService — per-session config', () => {
   // The override slice replaces the stored one, and a session without its own secret inherits the base.
   it('drops a per-session secret sent as null, so the session inherits the base one', async () => {
     await service.updateConfig('sess-cfg', { apiKey: 'BASE' });
-    service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: 'A-secret', lang: 'he' });
+    await service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: 'A-secret', lang: 'he' });
 
-    service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: null, lang: 'he' });
+    await service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: null, lang: 'he' });
 
     expect(loader.getPlugin('sess-cfg')?.sessionConfig?.['sess-A']).toEqual({ lang: 'he' });
   });
 
   it('keeps the base config and per-session overrides independent', async () => {
     await service.updateConfig('sess-cfg', { apiKey: 'BASE', lang: 'en' });
-    service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: 'A-secret', lang: 'he' });
+    await service.updateSessionConfig('sess-cfg', 'sess-A', { apiKey: 'A-secret', lang: 'he' });
     const plugin = loader.getPlugin('sess-cfg');
     expect(plugin?.config).toEqual({ apiKey: 'BASE', lang: 'en' });
     expect(plugin?.sessionConfig?.['sess-A']).toEqual({ apiKey: 'A-secret', lang: 'he' });
@@ -1101,36 +1115,139 @@ describe('PluginsService — per-session config', () => {
   // The route is fenced with @RequireUnscopedKey, so the service signature no longer carries a
   // scope argument. updateSessions is a FULL replacement: each write overwrites the entire active
   // set, so the exact array survives each call (setPluginSessions assigns plugin.activeSessions).
-  it('fully replaces the active set on each write (single, wildcard, then cleared)', () => {
-    expect(service.updateSessions('sess-cfg', ['sess-A']).activeSessions).toEqual(['sess-A']);
-    expect(service.updateSessions('sess-cfg', ['*']).activeSessions).toEqual(['*']);
-    expect(service.updateSessions('sess-cfg', []).activeSessions).toEqual([]);
+  it('fully replaces the active set on each write (single, wildcard, then cleared)', async () => {
+    expect((await service.updateSessions('sess-cfg', ['sess-A'])).activeSessions).toEqual(['sess-A']);
+    expect((await service.updateSessions('sess-cfg', ['*'])).activeSessions).toEqual(['*']);
+    expect((await service.updateSessions('sess-cfg', [])).activeSessions).toEqual([]);
   });
 
-  it('clears the override when an empty slice is written', () => {
-    service.updateSessionConfig('sess-cfg', 'sess-A', { lang: 'he' });
-    service.updateSessionConfig('sess-cfg', 'sess-A', {});
+  // ctx.handover only reaches a session the plugin runs on, so a session the new list drops has nothing left to
+  // hand back a takeover there; the integration store releases the ones no instance of the plugin still binds.
+  it('hands the sessions a new activation list drops to the takeover release, which cannot fail the write', async () => {
+    const releaseLeftTakeovers = jest.fn().mockResolvedValue(undefined);
+    const config = {
+      get: (k: string) => (k === 'plugins.dir' ? pluginsDir : k === 'dataDir' ? tmpDir : undefined),
+    } as unknown as ConfigService;
+    const moduleRef = {
+      get: (token: unknown) => {
+        if (token !== PLUGIN_INSTANCE_PORT) throw new Error('not provided');
+        return { releaseLeftTakeovers };
+      },
+    } as unknown as ModuleRef;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.mkdirSync(pluginsDir, { recursive: true });
+    const svc = new PluginsService(
+      new PluginLoaderService(config, new HookManager(), new PluginStorageService(config), moduleRef),
+      config,
+    );
+    const z = new AdmZip();
+    z.addFile('manifest.json', Buffer.from(JSON.stringify(schemaManifest)));
+    z.addFile('index.js', Buffer.from('module.exports = class {};'));
+    svc.install({ buffer: z.toBuffer() });
+    await svc.updateSessions('sess-cfg', ['sess-A', 'sess-B']);
+
+    await svc.updateSessions('sess-cfg', ['sess-A']);
+    expect(releaseLeftTakeovers).toHaveBeenLastCalledWith('sess-cfg', ['sess-A', 'sess-B'], ['sess-A']);
+
+    releaseLeftTakeovers.mockRejectedValueOnce(new Error('SQLITE_BUSY'));
+    expect((await svc.updateSessions('sess-cfg', [])).activeSessions).toEqual([]);
+    expect(releaseLeftTakeovers).toHaveBeenLastCalledWith('sess-cfg', ['sess-A'], []);
+  });
+
+  // A save that moves a host key strips the secrets the instance rows inherit before it stores the move. A database
+  // that could not serve that strip answers as it does on every route, with the retryable 503, so its error must
+  // reach the filter; nothing was stored. Any other failure of the strip stays a 500.
+  describe('when the strip before a host move fails', () => {
+    const hostManifest = {
+      ...manifest,
+      id: 'moved-host',
+      net: { allowConfigHosts: ['baseUrl'] },
+      configSchema: {
+        type: 'object',
+        properties: { baseUrl: { type: 'string' }, apiKey: { type: 'string', secret: true } },
+      },
+    };
+    let sanitizeForBaseRedirect: jest.Mock;
+    let svc: PluginsService;
+    let hostLoader: PluginLoaderService;
+
+    beforeEach(async () => {
+      sanitizeForBaseRedirect = jest.fn().mockResolvedValue(undefined);
+      const config = {
+        get: (k: string) => (k === 'plugins.dir' ? pluginsDir : k === 'dataDir' ? tmpDir : undefined),
+      } as unknown as ConfigService;
+      const moduleRef = {
+        get: (token: unknown) => {
+          if (token !== PLUGIN_INSTANCE_PORT) throw new Error('not provided');
+          return { sanitizeForBaseRedirect };
+        },
+      } as unknown as ModuleRef;
+      hostLoader = new PluginLoaderService(config, new HookManager(), new PluginStorageService(config), moduleRef);
+      svc = new PluginsService(hostLoader, config);
+      const z = new AdmZip();
+      z.addFile('manifest.json', Buffer.from(JSON.stringify(hostManifest)));
+      z.addFile('index.js', Buffer.from('module.exports = class {};'));
+      svc.install({ buffer: z.toBuffer() });
+      await svc.updateConfig('moved-host', { baseUrl: 'https://old.example', apiKey: 'SECRET' });
+    });
+
+    it('passes on a statement the database canceled, so the request answers 503', async () => {
+      const canceled = new QueryFailedError(
+        'LOCK TABLE plugin_instances IN SHARE ROW EXCLUSIVE MODE',
+        [],
+        Object.assign(new Error('canceling statement due to statement timeout'), { code: '57014' }),
+      );
+      sanitizeForBaseRedirect.mockRejectedValueOnce(canceled);
+
+      await expect(svc.updateConfig('moved-host', { baseUrl: 'https://new.example' })).rejects.toBe(canceled);
+      expect(hostLoader.getRegistryEntry('moved-host')?.config).toMatchObject({ baseUrl: 'https://old.example' });
+    });
+
+    // On SQLite the strip waits for another transaction on the one connection to end, up to a bound.
+    it('passes on a strip refused because another transaction stayed open, so the request answers 503', async () => {
+      const refused = new ServiceUnavailableException('Another database transaction stayed open. Retry the change.');
+      sanitizeForBaseRedirect.mockRejectedValueOnce(refused);
+
+      await expect(svc.updateConfig('moved-host', { baseUrl: 'https://new.example' })).rejects.toBe(refused);
+      expect(hostLoader.getRegistryEntry('moved-host')?.config).toMatchObject({ baseUrl: 'https://old.example' });
+    });
+
+    it('answers 500 for a strip that failed for a reason of its own', async () => {
+      sanitizeForBaseRedirect.mockRejectedValueOnce(new Error('row rejected'));
+
+      await expect(svc.updateConfig('moved-host', { baseUrl: 'https://new.example' })).rejects.toThrow(
+        InternalServerErrorException,
+      );
+      expect(hostLoader.getRegistryEntry('moved-host')?.config).toMatchObject({ baseUrl: 'https://old.example' });
+    });
+  });
+
+  it('clears the override when an empty slice is written', async () => {
+    await service.updateSessionConfig('sess-cfg', 'sess-A', { lang: 'he' });
+    await service.updateSessionConfig('sess-cfg', 'sess-A', {});
     expect(loader.getPlugin('sess-cfg')?.sessionConfig?.['sess-A']).toBeUndefined();
   });
 
-  it('404s for an unknown plugin', () => {
-    expect(() => service.updateSessionConfig('ghost', 'sess-A', { lang: 'he' })).toThrow(/not found/i);
+  it('404s for an unknown plugin', async () => {
+    await expect(service.updateSessionConfig('ghost', 'sess-A', { lang: 'he' })).rejects.toThrow(/not found/i);
   });
 
-  it('rejects per-session config for a global (non-session-scoped) plugin with 400', () => {
+  it('rejects per-session config for a global (non-session-scoped) plugin with 400', async () => {
     const z = new AdmZip();
     z.addFile('manifest.json', Buffer.from(JSON.stringify({ ...manifest, id: 'global-plg', sessionScoped: false })));
     z.addFile('index.js', Buffer.from('module.exports = class {};'));
     service.install({ buffer: z.toBuffer() });
-    expect(() => service.updateSessionConfig('global-plg', 'sess-A', { lang: 'he' })).toThrow(BadRequestException);
+    await expect(service.updateSessionConfig('global-plg', 'sess-A', { lang: 'he' })).rejects.toThrow(
+      BadRequestException,
+    );
   });
 
   // A reload rebuilds the registry entry; it must NOT drop the operator's per-session config or
   // active-session selection. The wipe only surfaces on the SECOND restart (the first still has the
   // pre-wipe in-memory copy), so exercise two reload cycles.
-  it('preserves per-session config and active sessions across two restarts', () => {
+  it('preserves per-session config and active sessions across two restarts', async () => {
     const pluginDir = path.join(pluginsDir, 'sess-cfg');
-    service.updateSessionConfig('sess-cfg', 'sess-A', { lang: 'he' });
+    await service.updateSessionConfig('sess-cfg', 'sess-A', { lang: 'he' });
     loader.setPluginSessions('sess-cfg', ['sess-A']);
 
     const reload = (): PluginLoaderService => {
@@ -1456,6 +1573,28 @@ describe('PluginsService — recovering a plugin whose code went missing', () =>
 
     expect(() => service.install({ buffer: pkg() })).toThrow(BadRequestException);
 
+    expect(fs.readFileSync(path.join(pluginsDir, 'svc-plg', 'key-abc.json'), 'utf8')).toContain('msg-42');
+  });
+
+  it('rejects reinstall archives containing NUL or "." entry paths with BadRequestException instead of TypeError', () => {
+    const { service } = orphan();
+
+    const makeForgedZip = (badEntryName: string): Buffer => {
+      const z = new AdmZip();
+      z.addFile('manifest.json', Buffer.from(JSON.stringify(manifest)));
+      z.addFile('index.js', Buffer.from('module.exports = class {};'));
+      z.addFile('placeholder.js', Buffer.from('bad'));
+      z.getEntries().find(e => e.entryName === 'placeholder.js')!.entryName = badEntryName;
+      const buf = z.toBuffer();
+      expect(new AdmZip(buf).getEntries().map(e => e.entryName)).toContain(badEntryName);
+      return buf;
+    };
+
+    for (const badName of ['bad\0file.js', '.', 'sub/..']) {
+      const zip = makeForgedZip(badName);
+      expect(() => service.install({ buffer: zip })).toThrow(BadRequestException);
+      expect(() => service.install({ buffer: zip })).toThrow(/unsafe path/i);
+    }
     expect(fs.readFileSync(path.join(pluginsDir, 'svc-plg', 'key-abc.json'), 'utf8')).toContain('msg-42');
   });
 
@@ -1884,5 +2023,33 @@ describe('PluginsService: disabling a plugin in ERROR state', () => {
     expect(engineRes.success).toBe(false);
     expect(engineRes.message).toMatch(/engine\.type/);
     expect(disablePluginSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects installPackage when manifest.id exceeds 120 chars and rolls back when registry persistence fails', async () => {
+    const config = {
+      get: (k: string) => (k === 'plugins.dir' ? pluginsDir : k === 'dataDir' ? tmpDir : undefined),
+    } as unknown as ConfigService;
+    const storage = new PluginStorageService(config);
+    const loader = new PluginLoaderService(config, new HookManager(config), storage, {} as unknown as ModuleRef);
+    const service = new PluginsService(loader, config);
+
+    const longId = 'p'.repeat(121);
+    await expect(service.installPackage({ buffer: pkg({ id: longId }) })).rejects.toThrow(BadRequestException);
+    expect(fs.existsSync(path.join(pluginsDir, longId))).toBe(false);
+
+    // Simulate unwritable registry during installPackage: plugin must be unloaded, dir removed, and 500 thrown.
+    const writeSpy = jest
+      .spyOn(storage as unknown as { writeRegistry: () => void }, 'writeRegistry')
+      .mockImplementationOnce(() => {
+        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
+      });
+    try {
+      await expect(service.installPackage({ buffer: pkg() })).rejects.toThrow(InternalServerErrorException);
+    } finally {
+      writeSpy.mockRestore();
+    }
+    expect(loader.getPlugin('svc-plg')).toBeUndefined();
+    expect(storage.getPluginEntry('svc-plg')).toBeUndefined();
+    expect(fs.existsSync(path.join(pluginsDir, 'svc-plg'))).toBe(false);
   });
 });
