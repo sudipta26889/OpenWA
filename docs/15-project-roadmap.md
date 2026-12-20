@@ -40,7 +40,7 @@ timeline
                  : Bundled Traefik removed
                  : Bring-your-own reverse proxy
 
-    section v0.5.0-v0.40.x - Incremental Releases (Released)
+    section v0.5.0-v0.41.x - Incremental Releases (Released)
         Jun-Oct 2026 : Integration Fabric provisioning
                      : Java & Go SDKs
                      : Live message edits
@@ -82,7 +82,7 @@ timeline
 | v0.10.x | Chat `kind` discriminator, 24-hour status store, Docker Hub dual-publish                             | ✅ Released |
 | v0.11.0 | SDK poll / profile-picture / status-media coverage, security & reliability hardening                 | ✅ Released |
 | v0.12.x | Session/engine decomposition (`EngineRegistry`), plugin lifecycle and configuration-precedence fixes | ✅ Released |
-| v0.13+  | Incremental releases through v0.40.x; see `CHANGELOG.md`                                             | ✅ Released |
+| v0.13+  | Incremental releases through v0.41.x; see `CHANGELOG.md`                                             | ✅ Released |
 | v1.0.0  | Enterprise Ready (K8s Operator, multi-tenant)                                                        | 📋 Planned  |
 
 > SDK / docs-site / observability features are delivered **incrementally** as they're additive — they no
@@ -531,10 +531,10 @@ flowchart LR
         V020[v0.2.0 - i18n, Real-time Chats,<br/>Webhook Delivery-state & Hardening]
     end
 
-    subgraph v0.x["✅ Released (v0.3-v0.40.x)"]
+    subgraph v0.x["✅ Released (v0.3-v0.41.x)"]
         V030[v0.3.0 - Engine Pluggability<br/>Baileys engine + plugin layer]
         V040[v0.4.0 - Single-Port Deployment<br/>Dashboard on API port, no bundled Traefik]
-        V011[v0.5.0-v0.40.x - Incremental releases<br/>see the CHANGELOG]
+        V011[v0.5.0-v0.41.x - Incremental releases<br/>see the CHANGELOG]
     end
 
     subgraph v1.x["v1.x Series - Enterprise"]
@@ -600,7 +600,7 @@ in `0.2.2` and the five client SDKs across `0.7.3`–`0.8.19`; the rest remain o
 
 ### Integration Fabric — inbound integrations for plugins (in progress)
 
-A core substrate that lets sandboxed marketplace plugins implement bidirectional external integrations
+A core substrate that lets marketplace plugins (running in Worker Threads behind a scoped host capability bridge and quota caps under a trusted-code model, not OS/VM isolation; see [30 - Plugin Sandboxing](./30-plugin-sandboxing.md)) implement bidirectional external integrations
 (helpdesk agent inboxes, chatbot flow builders, CRMs) **without running their own server**. Until now a
 plugin could only make outbound calls; the Integration Fabric adds a governed **inbound** path — the core
 receives a signature-verified webhook, dedups and queues it, and hands it to the plugin, which replies to
@@ -876,26 +876,26 @@ build from source and tag the result with the published image name.
 
 ### Phase 2 Success Criteria
 
-| Metric                | Target       | Actual                                                                                          | Type     |
-| --------------------- | ------------ | ----------------------------------------------------------------------------------------------- | -------- |
-| Multi-session support | 10+ sessions | ✅ Achieved                                                                                     | Internal |
-| Dashboard functional  | All features | ✅ Achieved                                                                                     | Internal |
-| PostgreSQL stable     | ✅           | ✅ Achieved                                                                                     | Internal |
-| Webhook delivery rate | > 99%        | ✅ Achieved                                                                                     | Internal |
-| Test coverage         | > 70%        | ⚠️ line coverage sits well above the ratchet floors — `npm run test:cov` is the source of truth | Internal |
-| GitHub stars          | 100+         | ✅ Achieved                                                                                     | External |
+| Metric                | Target       | Actual                                                                                         | Type     |
+| --------------------- | ------------ | ---------------------------------------------------------------------------------------------- | -------- |
+| Multi-session support | 10+ sessions | ✅ Supported (capacity depends on host RAM/CPU and engine; no multi-session benchmark in repo) | Internal |
+| Dashboard functional  | All features | ✅ Shipped (bundled SPA served on the API port)                                                | Internal |
+| PostgreSQL stable     | ✅           | ✅ Shipped (verified in CI `test-postgres` and HA smoke gates; size per workload)              | Internal |
+| Webhook delivery rate | > 99%        | Not measured (depends on retry/outbox configuration and webhook receiver availability)         | Internal |
+| Test coverage         | > 70%        | ⚠️ line coverage sits well above the ratchet floors, see `npm run test:cov`                    | Internal |
+| GitHub stars          | 100+         | External metric (not tracked in repository)                                                    | External |
 
 ### Phase 3 Success Criteria
 
-| Metric                        | Target  | Actual                                                      | Type     |
-| ----------------------------- | ------- | ----------------------------------------------------------- | -------- |
-| Feature parity with WAHA Plus | 90%+    | ✅ Achieved                                                 | Internal |
-| API response time (p95)       | < 200ms | ✅ Achieved                                                 | Internal |
-| Test coverage                 | > 80%   | ⚠️ above the per-directory ratchet floors; see docs/09 §9.5 | Internal |
-| Documentation coverage        | 100%    | ✅ 95%+                                                     | Internal |
-| Production users              | 50+     | Not measured (no usage telemetry)                           | External |
-| GitHub stars                  | 500+    | ✅ Achieved                                                 | External |
-| Community contributors        | 5+      | ✅ Achieved                                                 | External |
+| Metric                        | Target  | Actual                                                                                             | Type     |
+| ----------------------------- | ------- | -------------------------------------------------------------------------------------------------- | -------- |
+| Feature parity with WAHA Plus | 90%+    | Not tracked as a percentage; see [29 - Engine Capability Matrix](./29-engine-capability-matrix.md) | Internal |
+| API response time (p95)       | < 200ms | Not measured (no latency benchmark artifact in repository)                                         | Internal |
+| Test coverage                 | > 80%   | ⚠️ above the per-directory ratchet floors; see docs/09 §9.5                                        | Internal |
+| Documentation coverage        | 100%    | ✅ 95%+                                                                                            | Internal |
+| Production users              | 50+     | Not measured (no usage telemetry)                                                                  | External |
+| GitHub stars                  | 500+    | External metric (not tracked in repository)                                                        | External |
+| Community contributors        | 5+      | External metric (see repository contributor history)                                               | External |
 
 ---
 

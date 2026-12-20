@@ -172,7 +172,7 @@ version: '3.8'
 services:
   app:
     image: ghcr.io/rmyndharis/openwa:latest
-    # Teardown takes up to 77 s with every datastore on; raise this by the amount SHUTDOWN_DELAY_MS or
+    # Teardown takes up to 80 s with every datastore on; raise this by the amount SHUTDOWN_DELAY_MS or
     # WEBHOOK_SHUTDOWN_DRAIN_MS exceeds its default, or Docker's 10 s default kills the container mid-teardown.
     stop_grace_period: 90s
     deploy:
@@ -256,11 +256,14 @@ multi-replica HA (`replicaCount > 1` once shared PostgreSQL for both `data` and 
 `env.DATABASE_TYPE=postgres` and `env.MAIN_DATABASE_TYPE=postgres`, Redis via
 `env.REDIS_ENABLED=true`, and `SESSION_PROXY_SECRET` are configured; the chart then injects
 Downward-API `POD_NAME`/`NODE_ID` and headless-Service `NODE_URL` automatically). Each pod gets a
-PVC for `/app/data`, the compose hardening mirrored (read-only rootfs, dropped capabilities,
+PVC for `/app/data` (`persistence.size: 10Gi` by default; sized for auth, SQLite metadata, and light traffic, because `MESSAGE_RETENTION_DAYS=0` and `MESSAGE_INLINE_MEDIA=inline` can exhaust `10Gi` rapidly on media-heavy accounts unless retention, `MESSAGE_INLINE_MEDIA=archive`, `STORAGE_TYPE=s3`, or `MEDIA_DOWNLOAD_ENABLED=false` is configured), the compose hardening mirrored (read-only rootfs, dropped capabilities,
 bounded writable `emptyDir` at `/tmp`), and optional Ingress / PodDisruptionBudget /
 ServiceMonitor. Configuration goes through free-form `env` and `secretEnv` maps (any variable from
 `.env.example` works; see `charts/openwa/README.md` and the inline comments in
-`charts/openwa/values.yaml`). The raw k8s manifests in
+`charts/openwa/values.yaml`). Note that when `existingSecret` is set for `replicaCount > 1`,
+`charts/openwa/templates/statefulset.yaml` checks only that `existingSecret` is non-empty and
+ignores `secretEnv`, so ensure that Secret includes `SESSION_PROXY_SECRET`, `API_KEY_PEPPER`, and
+database credentials. The raw k8s manifests in
 [13 - Horizontal Scaling Guide](./13-horizontal-scaling.md) are a reference for operators who do
 not use Helm; the chart is the authoritative artifact.
 
@@ -295,10 +298,11 @@ environments and no auto-deploy on merge.
 
 `.github/workflows/security-scan.yml` (`name: Scheduled Security Scan`) complements the merge-time
 gates with a weekly run (Wednesdays 03:00 UTC, plus `workflow_dispatch`): it re-runs the `audit`
-job's checks against the current dependency trees, failing rather than skipping when npm's audit
-endpoint cannot answer (`CHECK_AUDIT_REQUIRED=1`), and the release workflow's `image-scan` against
-the published `latest` image on both architectures. A newly published advisory therefore turns
-something red within days instead of waiting for the next push or release. A third job,
+job's checks against the current npm dependency trees (failing rather than skipping when npm's audit
+endpoint cannot answer via `CHECK_AUDIT_REQUIRED=1`), audits the Python SDK (`pip-audit`) and PHP
+SDK (`composer audit --locked`), runs a repository-wide Trivy filesystem scan, and runs the release
+workflow's `image-scan` against the published `latest` image on both architectures. A newly published
+advisory therefore turns something red within days instead of waiting for the next push or release. A third job,
 `base-image-drift`, fails when the two `node:22-slim` FROM lines in the `Dockerfile` pin different
 digests, or when the pin differs from what the tag serves today and either the tag has served that
 image for 7 or more days, or for 3 or more days with the pin last changed 28 or more days ago; merge
@@ -423,10 +427,21 @@ LOG_FORMAT=json
 # What the selected store holds: received status media, always, under statuses/<sessionId>/.
 # Chat message media is copied there only with CHAT_MEDIA_ARCHIVE_ENABLED=true, under
 # chat-media/<sessionId>/; media this account sent also needs CHAT_MEDIA_ARCHIVE_OUTBOUND=true.
-# With the archive off, chat media stays inline on the message row (up to MEDIA_DOWNLOAD_MAX_BYTES),
-# where GET /api/sessions/:sessionId/messages/:chatId/:messageId/media still serves it.
+# With the archive off, chat media stays inline on the message row (up to MEDIA_DOWNLOAD_MAX_BYTES,
+# 50 MiB by default, encoded as base64 at ~4/3 of file size), where
+# GET /api/sessions/:sessionId/messages/:chatId/:messageId/media still serves it.
 # With the archive on, the row keeps its inline copy too unless MESSAGE_INLINE_MEDIA=archive, which
 # makes the store the only copy of archived media: back it up alongside the database.
+# Archive-mode caveats:
+# - CHAT_MEDIA_ARCHIVE_ENABLED=true is required for MESSAGE_INLINE_MEDIA=archive.
+# - CHAT_MEDIA_ARCHIVE_MAX_BYTES defaults to 25 MiB (vs MEDIA_DOWNLOAD_MAX_BYTES 50 MiB), so files
+#   between 25 MiB and 50 MiB remain inline unless CHAT_MEDIA_ARCHIVE_MAX_BYTES is raised.
+# - CHAT_MEDIA_ARCHIVE_OUTBOUND defaults to false (sent media stay inline only unless enabled).
+# - MESSAGE_RETENTION_DAYS defaults to 0 (keep forever) and CHAT_MEDIA_ARCHIVE_TTL_DAYS defaults
+#   to 0 (keep archive files forever); OpenWA logs a boot warning when retention is 0 and
+#   MEDIA_DOWNLOAD_ENABLED is not false.
+# - SQLite does not run automatic VACUUM after retention pruning (stop OpenWA and run VACUUM manually
+#   to shrink openwa.sqlite on disk).
 # On S3 every key sits under the S3_KEY_PREFIX root (default media/, so media/chat-media/...).
 # While S3 has not been reachable since boot, or its credentials are missing, files go to
 # STORAGE_LOCAL_PATH instead.
@@ -477,7 +492,9 @@ LOG_FORMAT=json
 # Redis-backed caching switches on when REDIS_ENABLED=true OR CACHE_ENABLED=true — enabling Redis
 # for the queue alone therefore also enables the cache.
 # CACHE_ENABLED=true
-# QUEUE_ENABLED=true   # process webhooks/ingress through the BullMQ queue
+# QUEUE_ENABLED=true   # process webhooks/ingress through the BullMQ queue (managed in Dashboard >
+#                      # Infrastructure; intentionally omitted from docker-compose.yml `environment:`
+#                      # so data/.env.generated applies unless set directly in bare-metal .env or Helm)
 # The built-in container (and the compose redis service) caps Redis at 256 MB of its 512 MB memory limit,
 # leaving the rest for fragmentation and the append-only rewrite. Once full it refuses new jobs and the
 # gateway dispatches webhooks and ingress deliveries directly instead of queueing them.
@@ -1267,8 +1284,10 @@ It captures `main.sqlite` via `sqlite3 .backup` when `MAIN_DATABASE_TYPE=sqlite`
 host/database/schema or `DATABASE_TYPE=sqlite`), the configured data database, whatsapp-web.js
 session state (`SESSION_DATA_PATH`), Baileys auth state (`BAILEYS_AUTH_DIR`, default
 `./data/baileys`), local media, installed plugin packages, plugin registry/state, and generated
-secret/config files. See the authoritative
-[backup runbook](./11-operational-runbooks.md#runbook-database-backup).
+secret/config files. The shared helper `scripts/lib-env.sh` reads `PLUGINS_DIR`,
+`PLUGIN_STATE_DIR`, `BOOTSTRAP_KEY_FILE`, and `RECOVERY_JOURNAL_PATH` as-written (preserving
+surrounding whitespace to match the application's path reads) while trimming other runtime keys.
+See the authoritative [backup runbook](./11-operational-runbooks.md#runbook-database-backup).
 
 ### Recovery Procedure
 

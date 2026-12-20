@@ -340,6 +340,7 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Pro
     );
 
     const seenOnPeer: Array<{ cookie?: string; csrf?: string; resolvedApiKeyId?: string }> = [];
+    const peerErrors: unknown[] = [];
     const peer = http.createServer((req, res) => {
       const rawCookie = typeof req.headers.cookie === 'string' ? req.headers.cookie : '';
       const tokenMatch = new RegExp(`(?:^|;\\s*)${BROWSER_SESSION_COOKIE_NAME}=([^;]+)`).exec(rawCookie);
@@ -354,9 +355,10 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Pro
           res.writeHead(validated ? 200 : 401, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ authenticated: Boolean(validated), apiKeyId: validated?.apiKey.id ?? null }));
         },
-        err => {
+        (err: unknown) => {
+          peerErrors.push(err);
           res.writeHead(500, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: String(err) }));
+          res.end();
         },
       );
     });
@@ -412,6 +414,7 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Pro
 
       await lastValueFrom(await interceptor.intercept(context, next), { defaultValue: undefined });
 
+      expect(peerErrors).toEqual([]);
       expect(res.status).toHaveBeenCalledWith(200);
       expect(seenOnPeer).toHaveLength(1);
       expect(seenOnPeer[0].cookie).toBe(`${BROWSER_SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`);
@@ -587,7 +590,7 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Pro
       const seedStarted = new Promise<void>(resolve => (seedUpdateStarted = resolve));
       let gateSeedUpdate = true;
       const querySpyB = jest.spyOn(dsB, 'query').mockImplementation(((sql: string, params?: unknown[]) => {
-        if (gateSeedUpdate && sql.includes('UPDATE "plugin_registry"') && sql.includes('jsonb_set')) {
+        if (gateSeedUpdate && /UPDATE (?:"[^"]+"\.)?"plugin_registry"/.test(sql) && sql.includes('jsonb_set')) {
           gateSeedUpdate = false;
           seedUpdateStarted();
           return new Promise(resolve => {
@@ -664,7 +667,7 @@ async function waitForCondition(predicate: () => boolean, timeoutMs = 5000): Pro
       const origQueryB2 = dsB.query.bind(dsB);
       let pausedRepair = false;
       const querySpyB2 = jest.spyOn(dsB, 'query').mockImplementation(((sql: string, params?: unknown[]) => {
-        if (!pausedRepair && sql.replace(/\s+/g, ' ').trim().startsWith('UPDATE "plugin_registry"')) {
+        if (!pausedRepair && /^UPDATE (?:"[^"]+"\.)?"plugin_registry"/.test(sql.replace(/\s+/g, ' ').trim())) {
           pausedRepair = true;
           repairUpdateStarted();
           return new Promise(resolve => {
