@@ -61,7 +61,12 @@ import { isNavigationError, isProtocolTimeout, toCapturedPageError } from './wwe
 import { recoverGroupChatById } from './wwebjs-chats';
 import { isNotice, isUnlistedContentless } from './wwebjs-message-events';
 import { noteVideoLoadTimeout } from './wwebjs-video-load-timeout';
-import { convertVideoToWebpSticker, FfmpegConversionError, FfmpegSpawnError } from '../../modules/media/ffmpeg';
+import {
+  convertVideoToWebpSticker,
+  FfmpegConversionError,
+  FfmpegSpawnError,
+  runWithVideoStickerLimiter,
+} from '../../modules/media/ffmpeg';
 
 /** Upper bound on the per-session resolved-recipient LRU cache ({@link WwebjsMessaging}). */
 export const RESOLVED_SEND_IDS_MAX = 5000;
@@ -349,6 +354,9 @@ export async function downloadMediaInPage(args: {
         : 1;
     const stepWindow = window as unknown as { __openwaInboundResolveSteps?: number };
     const runResolveStep = async (opts: object): Promise<boolean> => {
+      if (controller.signal.aborted) {
+        return false;
+      }
       const active =
         typeof stepWindow.__openwaInboundResolveSteps === 'number' &&
         Number.isFinite(stepWindow.__openwaInboundResolveSteps) &&
@@ -378,11 +386,25 @@ export async function downloadMediaInPage(args: {
         done();
         return true;
       }
-      step.then(done, done);
+      if (controller.signal.aborted) {
+        done();
+        return true;
+      }
+      let onAbort: (() => void) | undefined;
+      const aborted = new Promise<void>(resolve => {
+        onAbort = () => {
+          done();
+          resolve();
+        };
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+      void step.then(done, done);
       try {
-        await step;
+        await Promise.race([step, aborted]);
       } catch {
         // Swallow page-step rejections so the bounded direct fetch decides.
+      } finally {
+        if (onAbort) controller.signal.removeEventListener('abort', onAbort);
       }
       return true;
     };
@@ -795,7 +817,7 @@ export class WwebjsMessaging {
         throw markNothingSent(new EnginePageReloadingError());
       if (isProtocolTimeout(error))
         throw new EngineNotSentError(`WhatsApp Web did not answer the ${context} read in time`);
-      throw error;
+      throw markNothingSent(error);
     }
   }
 
@@ -1270,14 +1292,17 @@ export class WwebjsMessaging {
 
   private async convertVideoSticker(media: MessageMedia): Promise<MessageMedia> {
     const base64Data = media.data.replace(/^data:[^,]*;base64,/i, '');
-    const input = Buffer.from(base64Data, 'base64');
-    if (input.length === 0) {
-      throw markNothingSent(new BadRequestException('The video sticker payload did not decode to any bytes.'));
-    }
     try {
-      const webp = await convertVideoToWebpSticker(input);
-      return new MessageMedia('image/webp', webp.toString('base64'), media.filename);
+      return await runWithVideoStickerLimiter(async () => {
+        const input = Buffer.from(base64Data, 'base64');
+        if (input.length === 0) {
+          throw markNothingSent(new BadRequestException('The video sticker payload did not decode to any bytes.'));
+        }
+        const webp = await convertVideoToWebpSticker(input);
+        return new MessageMedia('image/webp', webp.toString('base64'), media.filename);
+      });
     } catch (error) {
+      if (error instanceof BadRequestException) throw error;
       throw markNothingSent(this.classifyBoundedVideoStickerError(error));
     }
   }
@@ -1285,6 +1310,12 @@ export class WwebjsMessaging {
   private classifyBoundedVideoStickerError(error: unknown): Error {
     if (error instanceof Error && error.message === 'ConcurrencyLimiter queue full') {
       return new EngineNotSentError('Video sticker conversion is busy, so nothing was sent. Retry shortly.');
+    }
+    if (
+      error instanceof Error &&
+      (error.message === 'ConcurrencyLimiter closed' || error.message === 'Media conversion aborted during shutdown')
+    ) {
+      return new EngineNotSentError('Video sticker conversion is shutting down, so nothing was sent. Retry shortly.');
     }
     if (error instanceof FfmpegSpawnError) {
       this.host.logger.warn('ffmpeg could not convert a video sticker on this host', {

@@ -9,6 +9,7 @@ import {
   isNoiseOnly,
   isNonContent,
   mapBaileysStatus,
+  normalizeBaileysContent,
   setBaileysText,
   withoutFastRatchetDistribution,
 } from './baileys-message-mapper';
@@ -245,10 +246,9 @@ export class BaileysEvents {
         });
         continue;
       }
-      // Throttle through the limiter so a burst of media messages can't run unbounded parallel
-      // downloads (each a full decrypted buffer in heap). Ordering stays correct because the message
-      // store keeps the newest by timestamp. The catch below is a safety net for a closed or bounded
-      // limiter so the message is still emitted rather than lost to an unhandled rejection.
+      // Media download concurrency is bounded inside BaileysInboundMedia.resolveInboundMedia so
+      // non-media messages (text, edits, revokes, reactions) are never head-of-line blocked behind
+      // slow downloads. The catch below is a safety net so unexpected errors still emit without media.
       const generation = this.guard.getStoredWriteGeneration();
       const clears = this.host.accountClears?.();
       const out: InboundOutcome = {};
@@ -256,21 +256,18 @@ export class BaileysEvents {
       // Where the session holds a message until its row is written (PostgreSQL), admit it now, in
       // arrival order: its chat's order, and a slot of the session's room when it downloads media.
       const ticket = this.admitInbound(msg);
-      const processed = this.host.inboundLimiter
-        .run(yieldSlot => this.processInboundMessage(msg, { generation, order, ticket, yieldSlot, clears, out }))
-        .catch((error: unknown) => {
+      const processed = this.processInboundMessage(msg, { generation, order, ticket, clears, out }).catch(
+        (error: unknown) => {
           if (generation !== this.guard.getStoredWriteGeneration()) {
             return keepCutFor(this.host, msg, { clears });
           }
-          const closed = error instanceof Error && error.message.startsWith('ConcurrencyLimiter closed');
-          this.host.logger.warn(
-            closed
-              ? 'Inbound media limiter closed during teardown; emitting message without media'
-              : 'Inbound media download failed; emitting message without media',
-            { msgId: msg.key?.id ?? 'unknown', ...(closed ? {} : { error: String(error) }) },
-          );
+          this.host.logger.warn('Inbound message processing failed; emitting message without media', {
+            msgId: msg.key?.id ?? 'unknown',
+            error: String(error),
+          });
           return this.processInboundMessage(msg, { generation, order, skipMedia: true, ticket, clears, out });
-        });
+        },
+      );
       // The room stays held until the processing settles too, and a message never emitted drops its turn.
       ticket?.holdUntil(processed);
       void processed.finally(() => ticket?.drop());
@@ -318,7 +315,7 @@ export class BaileysEvents {
     for (const [id, { key, message, timestamp, order }] of this.inboundInFlight) {
       if (key.fromMe === true || !key.remoteJid) continue;
       if (b) {
-        const content = b.normalizeMessageContent(message ?? undefined) ?? message ?? undefined;
+        const content = normalizeBaileysContent(message, b.normalizeMessageContent);
         if (!b.isRealMessage({ key, message }) || isNonContent(content, b.getContentType)) continue;
       }
       received.push({ chatJid: baileysChatJid(key.remoteJid, key.participant, false), id, timestamp, order });
@@ -454,6 +451,7 @@ export class BaileysEvents {
       skipMediaDownload?: boolean;
       ticket?: InboundTicket;
       yieldSlot?: <R>(fn: () => Promise<R>) => Promise<R>;
+      isFenced?: () => boolean;
     },
   ): Promise<IncomingMessage> {
     return this.media.mapMessage(msg, contentType, opts);
@@ -554,7 +552,7 @@ export class BaileysEvents {
       // sender resolves to its phone in this message and for later contact lookups (#362).
       if (!opts.ticket) this.host.recordKeyLidMappings(msg.key);
       // Normalize ONCE so the true inner type drives routing here AND mapMessage.
-      const normalizedRoot = b.normalizeMessageContent(msg.message ?? undefined) ?? msg.message ?? undefined;
+      const normalizedRoot = normalizeBaileysContent(msg.message, b.normalizeMessageContent);
       const contentType = contentTypeOf(normalizedRoot, b.getContentType);
       // A contact's edit, and a reaction in some chats, arrive encrypted under the secret of the message
       // they change. Read with the stored original's secret inside the target message's queue so changes
@@ -686,6 +684,7 @@ export class BaileysEvents {
         skipMediaDownload: opts.skipMedia || ownStatusPost,
         ticket: opts.ticket,
         yieldSlot: opts.yieldSlot,
+        isFenced: () => opts.generation !== this.guard.getStoredWriteGeneration(),
       });
       if (opts.generation !== this.guard.getStoredWriteGeneration()) return;
       // Stored before it is announced: a message deleted for everyone or edited while it was being
@@ -698,7 +697,7 @@ export class BaileysEvents {
       if (editedBody !== undefined) {
         // A copy, so the edit reaches neither Baileys' object nor anyone else holding it.
         toStore = JSON.parse(JSON.stringify(msg, b.BufferJSON.replacer), b.BufferJSON.reviver) as WAMessage;
-        const content = b.normalizeMessageContent(toStore.message ?? undefined);
+        const content = normalizeBaileysContent(toStore.message, b.normalizeMessageContent);
         if (content) setBaileysText(content, editedBody);
         if (editedBody !== incoming.body || edit?.afterOtherText) incoming.originalBody = incoming.body;
         incoming.body = editedBody;

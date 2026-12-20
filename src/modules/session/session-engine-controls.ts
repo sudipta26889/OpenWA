@@ -7,7 +7,18 @@ import {
   ServiceUnavailableException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { EntityTarget, EntityManager, FindOptionsWhere, In, IsNull, Not, Raw, Repository, DataSource, QueryFailedError } from 'typeorm';
+import {
+  EntityTarget,
+  EntityManager,
+  FindOptionsWhere,
+  In,
+  IsNull,
+  Not,
+  Raw,
+  Repository,
+  DataSource,
+  QueryFailedError,
+} from 'typeorm';
 import { isTransientNetworkFailure } from '../../engine/terminal-engine-failure';
 import { Session, SessionStatus } from './entities/session.entity';
 import { Message } from '../message/entities/message.entity';
@@ -174,6 +185,12 @@ export class ServerShuttingDownException extends ServiceUnavailableException {
   }
 }
 
+/** Bounded wait for in-flight inbound commits to settle during explicit session stop(). */
+const INBOUND_COMMIT_DRAIN_STOP_MS = 3_000;
+
+/** Bounded wait for in-flight inbound commits during process shutdown, inside the shutdown budget. */
+export const INBOUND_COMMIT_DRAIN_SHUTDOWN_MS = 2_000;
+
 /**
  * Finished marks kept per session. A session stopped again and again must not grow its list without end; the marks of
  * operations still in flight are never counted against this, they go when their operation drops them.
@@ -317,7 +334,7 @@ export interface SessionEngineControlsHost {
   sessionErrors: SessionErrorStore;
   sessionRestrictions: SessionRestrictionStore;
   presence: PresenceStore;
-  projector?: Partial<Pick<MessageProjector, 'forgetSession'>>;
+  projector?: Partial<Pick<MessageProjector, 'forgetSession' | 'drainInboundCommits' | 'drainAllInboundCommits'>>;
   hookManager: HookManager;
   configService?: ConfigService;
   nodeId?: string;
@@ -348,7 +365,7 @@ export interface SessionEngineControlsHost {
   rows?: SessionRows;
   cancelReconnect(id: string): void;
   /** Arm the reconnect backoff for a start whose launch failed on the network. */
-  retryFailedStart(id: string, session: Session): void;
+  retryFailedStart?(id: string, session: Session): void;
   /** Whether `engine` has ever reached READY in this process (monotonic across transient disconnects). */
   hasEngineBeenReady?(engine: IWhatsAppEngine): boolean;
   initializeEngine(id: string, session: Session): Promise<void>;
@@ -858,6 +875,9 @@ export class SessionEngineControls {
     if (!mine || error instanceof QueryFailedError || !isTransientNetworkFailure(reason)) return false;
     // Auto-reconnect disabled: there is no later attempt to hand it to.
     if (reconnectState.maxAttempts === 0) return false;
+    // A host without the hook (spec doubles) has no backoff to hand it to either.
+    const retry = this.host.retryFailedStart?.bind(this.host);
+    if (!retry) return false;
     const stillOurs = (): boolean =>
       this.reconnectStates.get(id) === reconnectState &&
       !this.stoppingSessions.has(id) &&
@@ -873,7 +893,7 @@ export class SessionEngineControls {
     if (!stillOurs()) return false;
     await this.host.updateStatus(id, SessionStatus.INITIALIZING).catch(() => undefined);
     if (!stillOurs()) return false;
-    this.host.retryFailedStart(id, session);
+    retry(id, session);
     return true;
   }
 
@@ -1044,6 +1064,7 @@ export class SessionEngineControls {
           });
           tornDown = await this.fences.teardownEngineSafely(id, engine, e => e.forceDestroy(), 'force-destroy');
         }
+        await this.host.projector?.drainInboundCommits?.(id, INBOUND_COMMIT_DRAIN_STOP_MS);
         // Reconciled regardless of the outcome: a wedged engine must not keep holding a concurrency
         // slot or read as "already started" to a later start().
         this.host.retireKeeping?.(id, engine);
@@ -1789,6 +1810,7 @@ export class SessionEngineControls {
     await Promise.allSettled(
       [...this.engines].map(([sessionId, engine]) => this.fences.destroyEngineSafely(sessionId, engine)),
     );
+    await this.host.projector?.drainAllInboundCommits?.(INBOUND_COMMIT_DRAIN_SHUTDOWN_MS);
     for (const [sessionId, engine] of this.engines) this.host.retireKeeping?.(sessionId, engine);
     this.engines.clear();
   }
