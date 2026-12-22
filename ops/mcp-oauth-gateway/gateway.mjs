@@ -860,15 +860,28 @@ export function createGateway({
     return batch.map(capMessage).some(Boolean) ? JSON.stringify(msg) : null;
   }
 
+  const HOP_BY_HOP = ['connection', 'keep-alive', 'proxy-connection'];
+  /** Upstream response headers minus the ones that decide the socket's life. Node decides for the client side. */
+  const downHeaders = h => {
+    const out = { ...h };
+    delete out.connection;
+    delete out['keep-alive'];
+    return out;
+  };
+
   function proxy(req, res, headers = forwardedHeaders(req), { capResult = false } = {}) {
     if (capResult) delete headers['accept-encoding']; // the answer must be readable to be capped
+    // Connection headers are hop-by-hop: the client's `Connection: close` must not poison our pooled socket.
+    // (Not in forwardedHeaders(): the WebSocket upgrade needs `Connection: Upgrade`.)
+    headers = { ...headers };
+    for (const h of HOP_BY_HOP) delete headers[h];
     const upReq = http.request(
       { host: up.hostname, port: up.port || 80, method: req.method, path: req.url, headers, agent },
       upRes => {
         const status = upRes.statusCode ?? 502;
         const type = String(upRes.headers['content-type'] ?? '');
         if (!capResult || upRes.headers['content-encoding'] || !/^(application\/json|text\/event-stream)/i.test(type)) {
-          res.writeHead(status, upRes.headers);
+          res.writeHead(status, downHeaders(upRes.headers));
           return upRes.pipe(res);
         }
         // Buffer the answer (up to a hard limit) so it can be measured. Past the limit, relay what we have
@@ -888,7 +901,7 @@ export function createGateway({
           size += c.length;
           if (size > maxBufferBytes) {
             relaying = true;
-            res.writeHead(status, upRes.headers);
+            res.writeHead(status, downHeaders(upRes.headers));
             for (const b of chunks.splice(0)) res.write(b);
           }
         });
@@ -897,7 +910,7 @@ export function createGateway({
           const raw = Buffer.concat(chunks);
           const capped = capBody(raw.toString('utf8'), type);
           const body = capped === null ? raw : Buffer.from(capped, 'utf8');
-          const outHeaders = { ...upRes.headers, 'content-length': String(body.length) };
+          const outHeaders = { ...downHeaders(upRes.headers), 'content-length': String(body.length) };
           delete outHeaders['transfer-encoding'];
           res.writeHead(status, outHeaders);
           res.end(body);
