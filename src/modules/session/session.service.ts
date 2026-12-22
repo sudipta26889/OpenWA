@@ -44,7 +44,7 @@ import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity
 import { setTimeout } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { EngineTransportError } from '../../common/errors/engine-transport.error';
-import { ACTIVE_STATUSES, Session, SessionStatus } from './entities/session.entity';
+import { ACTIVE_STATUSES, TAKEOVER_STATUSES, Session, SessionStatus } from './entities/session.entity';
 import { STOP_MOVES, type SessionRowWrite } from './session-row-park';
 import {
   CreateSessionDto,
@@ -455,6 +455,24 @@ export class SessionService implements OnModuleDestroy, OnModuleInit, OnApplicat
       status: SessionStatus.DISCONNECTED,
       desiredState: IsNull(),
     }));
+  }
+
+  /**
+   * Linked sessions that should be running here but have nothing alive: a database outage can close an engine
+   * and cancel its reconnect while the process stays up. Only rows this node holds or nobody holds; a lapsed
+   * foreign claim is the takeover sweep's other query. Empty without the ownership service.
+   */
+  async strandedHere(): Promise<Session[]> {
+    if (!this.ownership) return [];
+    const rows = await this.sessionRepository.find({
+      where: [{ nodeId: IsNull() }, { nodeId: this.ownership.nodeId }].map(clause => ({
+        ...clause,
+        phone: Not(IsNull()),
+        status: In([...TAKEOVER_STATUSES]),
+        desiredState: IsNull(),
+      })),
+    });
+    return rows.filter(session => !this.engineLifecycle.isEngineActive(session.id));
   }
 
   /**

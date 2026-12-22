@@ -5686,6 +5686,96 @@ describe('SessionService', () => {
     });
   });
 
+  // A database outage can close an engine and cancel its reconnect while the process stays up. The row then
+  // keeps this node's name (or none), so neither boot auto-start nor the lapsed-lease query sees it again.
+  describe('strandedHere', () => {
+    let db: DataSource;
+    let sessions: Repository<Session>;
+
+    const seed = (name: string, over: Partial<Session> = {}): Promise<Session> =>
+      sessions.save(
+        sessions.create({
+          name,
+          status: SessionStatus.DISCONNECTED,
+          phone: '628123',
+          config: {},
+          nodeId: 'me',
+          ...over,
+        }),
+      );
+    const names = async (): Promise<string[]> => (await service.strandedHere()).map(s => s.name).sort();
+
+    beforeAll(async () => {
+      db = new DataSource({ type: 'better-sqlite3', database: ':memory:', entities: [Session], synchronize: true });
+      await db.initialize();
+      sessions = db.getRepository(Session);
+    });
+
+    afterAll(async () => {
+      await db.destroy();
+    });
+
+    beforeEach(() => {
+      (repository.find as jest.Mock).mockImplementation((...args: Parameters<Repository<Session>['find']>) =>
+        sessions.find(...args),
+      );
+      (service as unknown as { ownership?: unknown }).ownership = { nodeId: 'me' };
+    });
+
+    afterEach(async () => {
+      await sessions.clear();
+    });
+
+    it('lists the running statuses of this node and of unowned rows', async () => {
+      for (const status of [
+        SessionStatus.READY,
+        SessionStatus.INITIALIZING,
+        SessionStatus.AUTHENTICATING,
+        SessionStatus.ACTION_REQUIRED,
+        SessionStatus.DISCONNECTED,
+      ]) {
+        await seed(status, { status });
+      }
+      await seed('unowned', { nodeId: null });
+
+      expect(await names()).toEqual(
+        ['action_required', 'authenticating', 'disconnected', 'initializing', 'ready', 'unowned'].sort(),
+      );
+    });
+
+    it('leaves out stopped, unlinked, failed, pairing and foreign rows', async () => {
+      await seed('stopped', { desiredState: 'stopped' });
+      await seed('deleting', { desiredState: 'deleting' });
+      await seed('deleting-stopped', { desiredState: 'deleting-stopped' });
+      await seed('no-phone', { phone: null });
+      await seed('failed', { status: SessionStatus.FAILED });
+      await seed('qr', { status: SessionStatus.QR_READY });
+      await seed('foreign', { nodeId: 'other' });
+
+      expect(await names()).toEqual([]);
+    });
+
+    it('leaves out a session with a live engine or a pending reconnect', async () => {
+      const running = await seed('running');
+      const reconnecting = await seed('reconnecting');
+      const intern = lifecycle as unknown as { reconnectStates: Map<string, unknown> };
+      registry.set(running.id, {} as never);
+      intern.reconnectStates.set(reconnecting.id, { attempts: 1, timer: null });
+
+      expect(await names()).toEqual([]);
+
+      registry.delete(running.id);
+      intern.reconnectStates.delete(reconnecting.id);
+    });
+
+    it('answers nothing without the ownership service', async () => {
+      await seed('down');
+      (service as unknown as { ownership?: unknown }).ownership = undefined;
+
+      expect(await names()).toEqual([]);
+    });
+  });
+
   // An engine that retries a dropped connection ON ITS OWN never reaches the service-level reconnect
   // loop, so before this wiring a Baileys session could sit at INITIALIZING for hours with no
   // webhook, no lastError and a flat reconnect counter. #1546 was reported with an empty logs box for

@@ -57,6 +57,7 @@ describe('SessionTakeoverService', () => {
         start,
         markLapsedDisconnected,
         noteSessionsLeftDown,
+        strandedHere: jest.fn().mockResolvedValue([]),
         hasStartCapacity,
         hasLocalCredentials,
       } as unknown as SessionService,
@@ -372,6 +373,7 @@ describe('SessionTakeoverService', () => {
       {
         start,
         markLapsedDisconnected: jest.fn().mockResolvedValue([]),
+        strandedHere: jest.fn().mockResolvedValue([]),
         hasLocalCredentials: jest.fn().mockReturnValue(true),
       } as unknown as SessionService,
       { lapsedHeldByOthers: ownershipCalls, leaseTtlMs: 60_000 } as unknown as SessionOwnershipService,
@@ -463,6 +465,7 @@ describe('SessionTakeoverService', () => {
         start,
         markLapsedDisconnected,
         noteSessionsLeftDown,
+        strandedHere: jest.fn().mockResolvedValue([]),
         hasStartCapacity: jest.fn().mockReturnValue(true),
         hasLocalCredentials: jest.fn().mockReturnValue(true),
         credentialState: jest.fn(() => state),
@@ -548,6 +551,7 @@ describe('SessionTakeoverService', () => {
       {
         start,
         markLapsedDisconnected: jest.fn().mockResolvedValue([]),
+        strandedHere: jest.fn().mockResolvedValue([]),
         noteSessionsLeftDown: jest.fn().mockResolvedValue(undefined),
         hasStartCapacity: jest.fn().mockReturnValue(true),
         hasLocalCredentials: jest.fn(() => hasCreds),
@@ -593,8 +597,7 @@ describe('SessionTakeoverService', () => {
     const { svc } = build([lapsed({ name: 'a' }), lapsed({ name: 'b' })], { startImpl: start });
 
     const sweep = svc.sweep();
-    await Promise.resolve();
-    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(0);
     expect(start).toHaveBeenCalledTimes(1);
 
     // onModuleDestroy must return synchronously without waiting for start(), so SessionModule can tear down engines.
@@ -623,8 +626,7 @@ describe('SessionTakeoverService', () => {
     const { svc } = build([lapsed({ name: 'a' }), lapsed({ name: 'b' })], { startImpl: start });
 
     const sweep = svc.sweep();
-    await Promise.resolve();
-    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(0);
     expect(start).toHaveBeenCalledTimes(1);
 
     svc.onModuleDestroy();
@@ -679,5 +681,177 @@ describe('SessionTakeoverService', () => {
       rand.mockRestore();
       setIntervalSpy.mockRestore();
     }
+  });
+
+  describe('a session this node left down', () => {
+    const MIN = 60_000;
+    const down = (over: Partial<Session> = {}): Session =>
+      lapsed({ name: 'mine', status: SessionStatus.DISCONNECTED, nodeId: 'me', ...over });
+
+    type Opts = { autoStart?: boolean; capacity?: boolean; creds?: boolean; lapsedRows?: Session[] };
+
+    const stranded = (opts: Opts = {}) => {
+      jest.useFakeTimers();
+      const state = { rows: [down()], shuttingDown: false };
+      const start = jest.fn().mockResolvedValue({});
+      const strandedHere = jest.fn(() => Promise.resolve(state.rows));
+      const svc = new SessionTakeoverService(
+        {
+          start,
+          strandedHere,
+          markLapsedDisconnected: jest.fn().mockResolvedValue([]),
+          noteSessionsLeftDown: jest.fn().mockResolvedValue(undefined),
+          hasStartCapacity: jest.fn().mockReturnValue(opts.capacity ?? true),
+          hasLocalCredentials: jest.fn().mockReturnValue(opts.creds ?? true),
+        } as unknown as SessionService,
+        {
+          lapsedHeldByOthers: jest.fn().mockResolvedValue(opts.lapsedRows ?? []),
+          leaseTtlMs: 60_000,
+        } as unknown as SessionOwnershipService,
+        {
+          get: (key: string, def?: unknown) =>
+            ({ features: { autoStartSessions: opts.autoStart ?? true }, 'sessions.maxConcurrent': 1 })[
+              key as 'features'
+            ] ?? def,
+        } as unknown as ConfigService,
+        { isShuttingDown: () => state.shuttingDown } as unknown as ShutdownService,
+      );
+      const warn = jest.spyOn((svc as unknown as { logger: { warn: jest.Mock } }).logger, 'warn').mockImplementation();
+      /** Move the clock on, then run one sweep. */
+      const after = async (minutes: number): Promise<void> => {
+        await jest.advanceTimersByTimeAsync(minutes * MIN);
+        await svc.sweep();
+      };
+      return { svc, start, strandedHere, warn, state, after };
+    };
+
+    it('starts it once it has been down 10 minutes, as a non-explicit start, and says so', async () => {
+      const { start, warn, after } = stranded();
+
+      await after(0);
+      await after(9);
+      expect(start).not.toHaveBeenCalled();
+
+      await after(1);
+      expect(start.mock.calls).toEqual([['id-mine']]);
+      expect(warn).toHaveBeenCalledWith(expect.any(String), {
+        action: 'stranded_session_restart',
+        sessionId: 'id-mine',
+        attempt: 1,
+        minutesDown: 10,
+      });
+    });
+
+    it('waits 10, 20, 40, then 60 minutes between attempts, without giving up', async () => {
+      const { start, after } = stranded();
+      start.mockRejectedValue(new Error('chromium died'));
+      await after(0);
+      await after(10);
+      expect(start).toHaveBeenCalledTimes(1);
+
+      let calls = 1;
+      for (const wait of [10, 20, 40, 60, 60]) {
+        await after(wait - 1);
+        expect(start).toHaveBeenCalledTimes(calls);
+        await after(1);
+        expect(start).toHaveBeenCalledTimes(++calls);
+      }
+    });
+
+    it('keeps the attempts when it strands again within the hour', async () => {
+      const { start, state, after } = stranded();
+      await after(0);
+      await after(10); // attempt 1
+      await after(10); // attempt 2: the next wait is 20
+      state.rows = [];
+      await after(1);
+      state.rows = [down()];
+      await after(1);
+      await after(17);
+      expect(start).toHaveBeenCalledTimes(2);
+      await after(1); // 20 minutes after attempt 2
+      expect(start).toHaveBeenCalledTimes(3);
+      await after(39); // attempt 3 asks for 40
+      expect(start).toHaveBeenCalledTimes(3);
+      await after(1);
+      expect(start).toHaveBeenCalledTimes(4);
+    });
+
+    it('forgets the attempts once it has stayed up over an hour', async () => {
+      const { start, warn, state, after } = stranded();
+      await after(0);
+      await after(10);
+      await after(10);
+      state.rows = [];
+      await after(61);
+      state.rows = [down()];
+      await after(0);
+      await after(10);
+
+      expect(start).toHaveBeenCalledTimes(3);
+      expect(warn.mock.calls.at(-1)?.[1]).toMatchObject({ attempt: 1 });
+    });
+
+    it('never starts one that recovers before 10 minutes, and starts its clock again', async () => {
+      const { start, state, after } = stranded();
+      await after(0);
+      await after(9);
+      state.rows = [];
+      await after(1);
+      state.rows = [down()];
+      await after(1);
+      await after(9);
+      expect(start).not.toHaveBeenCalled();
+      await after(1);
+      expect(start).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, Opts]>([
+      ['AUTO_START_SESSIONS is off', { autoStart: false }],
+      ['this node is at MAX_CONCURRENT_SESSIONS', { capacity: false }],
+      ['its credentials are not on this node', { creds: false }],
+    ])('starts nothing when %s', async (_case, opts) => {
+      const { start, after } = stranded(opts);
+      await after(0);
+      await after(10);
+      await after(60);
+
+      expect(start).not.toHaveBeenCalled();
+    });
+
+    it('warns once about absent credentials, not on every sweep', async () => {
+      const { warn, after } = stranded({ creds: false });
+      await after(0);
+      await after(10);
+      await after(1);
+      await after(1);
+
+      expect(warn).toHaveBeenCalledTimes(1);
+    });
+
+    it('starts nothing during shutdown', async () => {
+      const { start, state, after } = stranded();
+      await after(0);
+      state.shuttingDown = true;
+      await after(10);
+
+      expect(start).not.toHaveBeenCalled();
+    });
+
+    it('a failed read warns, uses no attempt and does not cost the adoptions', async () => {
+      const { start, warn, strandedHere, after } = stranded({ lapsedRows: [lapsed({ name: 'peer' })] });
+      await after(0);
+      strandedHere.mockRejectedValueOnce(new Error('db down'));
+      await after(10);
+
+      expect(warn).toHaveBeenCalledWith('Stranded session lookup failed', { error: 'db down' });
+      expect(start.mock.calls).toEqual([['id-peer'], ['id-peer']]);
+
+      const second = after(0);
+      await jest.advanceTimersByTimeAsync(2000); // the inter-launch stagger
+      await second;
+      expect(start).toHaveBeenCalledWith('id-mine');
+      expect(warn.mock.calls.at(-1)?.[1]).toMatchObject({ attempt: 1 });
+    });
   });
 });
