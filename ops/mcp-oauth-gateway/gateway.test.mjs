@@ -21,6 +21,7 @@ let validateDelayMs = 0; // a test raises it to make concurrent requests overlap
 let upstream, upPort, gateway, base, seen, streamRelease;
 
 /** Fake OpenWA /mcp answers. x-fake picks the shape, x-fake-size the text length, x-fake-error sets isError. */
+const closedSockets = new WeakSet();
 const BIG_TEXT = n => 'abcdefghij'.repeat(Math.ceil(n / 10)).slice(0, n);
 function fakeMcp(req, res) {
   const mode = req.headers['x-fake'];
@@ -39,6 +40,10 @@ function fakeMcp(req, res) {
   if (mode === 'notrpc') {
     res.writeHead(200, { 'content-type': 'application/json' });
     return res.end(JSON.stringify({ content: [{ type: 'text', text }] }));
+  }
+  if (mode === 'keepalive') {
+    res.writeHead(200, { 'content-type': 'application/json', connection: 'keep-alive', 'keep-alive': 'timeout=5' });
+    return res.end(JSON.stringify(msg));
   }
   if (mode === 'plain') {
     res.writeHead(200, { 'content-type': 'text/plain' });
@@ -63,6 +68,12 @@ const listen = srv => new Promise(r => srv.listen(0, '127.0.0.1', () => r(srv.ad
 before(async () => {
   // Fake OpenWA: validates keys (with a role), records what /mcp received, echoes a WebSocket-ish upgrade.
   upstream = http.createServer((req, res) => {
+    // Like OpenWA's parser: once a request on a socket said `Connection: close`, the socket is dead for later requests.
+    if (closedSockets.has(req.socket)) {
+      res.writeHead(400, { 'content-length': '0' });
+      return res.end();
+    }
+    if (/close/i.test(req.headers.connection ?? '')) closedSockets.add(req.socket);
     if (req.url === '/api/auth/validate') {
       lastValidate = req.headers;
       if (validateFail === 'reset') return req.socket.destroy();
@@ -1250,6 +1261,40 @@ test('CIMD: the document cache is bounded, so the oldest entry is evicted and fe
     assert.equal(h.requests.filter(u => u === first).length, 2, 'evicted, then fetched again');
   } finally {
     await g.stop();
+  }
+});
+
+// ---- connection headers are hop-by-hop ----
+
+/** One POST /mcp with explicit connection handling. Resolves to { status, connection }. */
+const rawMcp = (connection, agent = false) =>
+  new Promise((resolve, reject) => {
+    const r = http.request(
+      `${base}/mcp`,
+      { method: 'POST', agent, headers: { 'x-api-key': GOOD_KEY, 'x-fake': 'keepalive', connection, 'content-length': '2' } },
+      res => {
+        res.resume();
+        res.on('end', () => resolve({ status: res.statusCode, connection: res.headers.connection }));
+      },
+    );
+    r.on('error', reject);
+    r.end('{}');
+  });
+
+test('Connection: close from a client is not forwarded: many in a row all get 200', async () => {
+  for (let i = 0; i < 30; i++) {
+    const r = await rawMcp('close');
+    assert.equal(r.status, 200, `request ${i}`);
+  }
+});
+
+test('a keep-alive client after Connection: close clients gets 200', async () => {
+  for (let i = 0; i < 5; i++) assert.equal((await rawMcp('close')).status, 200);
+  const ka = new http.Agent({ keepAlive: true });
+  try {
+    for (let i = 0; i < 5; i++) assert.equal((await rawMcp('keep-alive', ka)).status, 200);
+  } finally {
+    ka.destroy();
   }
 });
 
