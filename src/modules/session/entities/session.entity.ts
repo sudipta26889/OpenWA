@@ -29,6 +29,25 @@ export const ACTIVE_STATUSES = [
   SessionStatus.ACTION_REQUIRED,
 ];
 
+/**
+ * Statuses the takeover sweep adopts from a lapsed node or restarts on this one. They all mean "an engine was (or should be) running".
+ * QR_READY is deliberately absent — an unpaired session on a dead node has nothing to resume, and
+ * restarting it elsewhere just renders a QR nobody asked for. FAILED is deliberately absent too:
+ * it marks a session an operator must look at, and silently relocating it would hide that.
+ *
+ * DISCONNECTED is present, so the status correction must never write it over a row the sweep would
+ * otherwise leave alone: markLapsedDisconnected corrects READY, INITIALIZING, AUTHENTICATING and
+ * ACTION_REQUIRED, which are adopted either way, and QR_READY only on a row with no phone, which
+ * isEligible refuses either way.
+ */
+export const TAKEOVER_STATUSES = new Set<SessionStatus>([
+  SessionStatus.READY,
+  SessionStatus.INITIALIZING,
+  SessionStatus.AUTHENTICATING,
+  SessionStatus.ACTION_REQUIRED,
+  SessionStatus.DISCONNECTED,
+]);
+
 @Entity('sessions')
 export class Session {
   @PrimaryGeneratedColumn('uuid')

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Sessions: a start (including boot auto-start) that fails on a network error, such as `net::ERR_NAME_NOT_RESOLVED`, no longer leaves the session `failed`: it stays `initializing` and retries with the reconnect backoff. The start request still answers with the error.
 - Homelab watchdog: it no longer restarts a session OpenWA is already reconnecting, and it starts again a session left `failed` by a network error.
+- Sessions: with `AUTO_START_SESSIONS` on, a linked session this node left down (for example by a short database outage) is started again after 10 minutes, then after 10, 20, 40 and every 60 minutes.
 
 ### Added
 

@@ -9,7 +9,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { createLogger } from '../../common/services/logger.service';
 import { resolveFeatureFlags } from '../../config/feature-flags';
-import { Session, SessionStatus } from '../session/entities/session.entity';
+import { TAKEOVER_STATUSES, Session } from '../session/entities/session.entity';
 import { SessionOwnershipService } from '../session/session-ownership.service';
 import { ShutdownService } from '../../common/services/shutdown.service';
 import { SessionService } from '../session/session.service';
@@ -22,27 +22,14 @@ import {
 import type { CredentialState } from '../session/session-credential-state';
 import { resolveMaxConcurrentSessions } from '../session/session-engine-lifecycle.service';
 
-/**
- * Statuses worth adopting from a lapsed node. They all mean "an engine was (or should be) running".
- * QR_READY is deliberately absent — an unpaired session on a dead node has nothing to resume, and
- * restarting it elsewhere just renders a QR nobody asked for. FAILED is deliberately absent too:
- * it marks a session an operator must look at, and silently relocating it would hide that.
- *
- * DISCONNECTED is present, so the status correction must never write it over a row this sweep would
- * otherwise leave alone: markLapsedDisconnected corrects READY, INITIALIZING, AUTHENTICATING and
- * ACTION_REQUIRED, which are adopted either way, and QR_READY only on a row with no phone, which
- * isEligible refuses either way.
- */
-const TAKEOVER_STATUSES = new Set<SessionStatus>([
-  SessionStatus.READY,
-  SessionStatus.INITIALIZING,
-  SessionStatus.AUTHENTICATING,
-  SessionStatus.ACTION_REQUIRED,
-  SessionStatus.DISCONNECTED,
-]);
-
 /** Pause between successive engine launches, matching the boot auto-start's Chromium stagger. */
 const TAKEOVER_START_STAGGER_MS = 2000;
+
+/** How long a session of this node must be seen down, without a break, before the first restart; the base wait after it. */
+const STRANDED_RESTART_DELAY_MS = 10 * 60_000;
+
+/** Longest wait between restarts, and how long after the last one the attempt count is still remembered. */
+const STRANDED_RESTART_CAP_MS = 60 * 60_000;
 
 /** Upper bound on waiting for an in-flight takeover sweep in beforeApplicationShutdown (after engines shut down). */
 export const TAKEOVER_SHUTDOWN_WAIT_MS = 1_000;
@@ -64,7 +51,7 @@ export const TAKEOVER_SHUTDOWN_WAIT_MS = 1_000;
 const STRANDED_LEASE_TTL_MULTIPLE = 2;
 
 /**
- * Adopts sessions whose holder's lease has lapsed.
+ * Adopts sessions whose holder's lease has lapsed, and restarts the ones this node left down.
  *
  * Boot auto-start runs exactly once, so it misses two real cases, both observed live: a peer that
  * crashes AFTER this node booted, and a container recreate whose new boot lands BEFORE the old
@@ -72,6 +59,11 @@ const STRANDED_LEASE_TTL_MULTIPLE = 2;
  * sat disconnected until someone called POST /start). This sweep is the retry: every tick it looks
  * for lapsed-lease sessions and starts them here through the ordinary start path, so the claim
  * stays race-safe against peers doing the same.
+ *
+ * The third case boot auto-start misses is this node's own: the process stays up but its engine is gone
+ * and nothing is pending (seen after a short database outage). No lapsed-claim query returns such a row,
+ * so the sweep restarts it once it has stayed down for a while, backing off between attempts and never
+ * giving up.
  *
  * The lapsed holder's unfinished bulk batches are failed after the claim, by the adoption handler
  * BulkMessageService registers with SessionOwnershipService, the same as for an explicit POST
@@ -92,6 +84,11 @@ export class SessionTakeoverService implements OnApplicationBootstrap, OnModuleD
   private readonly missingCredsWarned = new Set<string>();
   /** Sessions already warned about superseded local auth credentials, pruned when they leave the lapsed set. */
   private readonly supersededCredsWarned = new Set<string>();
+  /** Sessions this node left down. `since` is null while one is up again but its attempts are still remembered. */
+  private readonly stranded = new Map<
+    string,
+    { since: number | null; attempts: number; lastAt: number; nextAt: number }
+  >();
 
   constructor(
     private readonly sessionService: SessionService,
@@ -221,14 +218,17 @@ export class SessionTakeoverService implements OnApplicationBootstrap, OnModuleD
       if (wentDown) void this.sessionService.noteSessionsLeftDown();
       return;
     }
+    const due = await this.dueStranded();
+    if (this.stopping) return;
     const lapsedIds = new Set(lapsed.map(session => session.id));
     for (const id of [...this.missingCredsWarned]) {
-      if (!lapsedIds.has(id)) this.missingCredsWarned.delete(id);
+      if (!lapsedIds.has(id) && !this.stranded.has(id)) this.missingCredsWarned.delete(id);
     }
     for (const id of [...this.supersededCredsWarned]) {
-      if (!lapsedIds.has(id)) this.supersededCredsWarned.delete(id);
+      if (!lapsedIds.has(id) && !this.stranded.has(id)) this.supersededCredsWarned.delete(id);
     }
-    const eligible = lapsed.filter(session => {
+    const dueIds = new Set(due.map(session => session.id));
+    const eligible = [...lapsed, ...due].filter(session => {
       if (!this.isEligible(session)) return false;
       const credState = this.sessionCredentialState(session);
       if (credState === 'absent') {
@@ -287,13 +287,17 @@ export class SessionTakeoverService implements OnApplicationBootstrap, OnModuleD
         return;
       }
       let lostRace = false;
+      const restart = dueIds.has(session.id);
+      if (restart) this.noteRestartAttempt(session);
       try {
         await this.sessionService.start(session.id);
-        this.logger.log(`Adopted session ${session.name} from lapsed node ${session.nodeId ?? '?'}`, {
-          sessionId: session.id,
-          fromNode: session.nodeId,
-          action: 'session_takeover',
-        });
+        if (!restart) {
+          this.logger.log(`Adopted session ${session.name} from lapsed node ${session.nodeId ?? '?'}`, {
+            sessionId: session.id,
+            fromNode: session.nodeId,
+            action: 'session_takeover',
+          });
+        }
       } catch (error) {
         if (error instanceof SessionCredentialsMissingException) {
           if (!this.missingCredsWarned.has(session.id)) {
@@ -343,6 +347,50 @@ export class SessionTakeoverService implements OnApplicationBootstrap, OnModuleD
         if (!(await this.waitStagger(TAKEOVER_START_STAGGER_MS))) return;
       }
     }
+  }
+
+  /**
+   * Update what is known about the sessions this node left down and return those due for a restart. A failed
+   * read changes nothing: no attempt is used, and the adoptions of this pass go ahead.
+   */
+  private async dueStranded(): Promise<Session[]> {
+    let rows: Session[];
+    try {
+      rows = await this.sessionService.strandedHere();
+    } catch (error) {
+      this.logger.warn('Stranded session lookup failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return [];
+    }
+    const now = Date.now();
+    const down = new Set(rows.map(session => session.id));
+    for (const [id, entry] of this.stranded) {
+      if (down.has(id)) continue;
+      entry.since = null;
+      if (entry.attempts === 0 || now - entry.lastAt > STRANDED_RESTART_CAP_MS) this.stranded.delete(id);
+    }
+    return rows.filter(session => {
+      const entry = this.stranded.get(session.id) ?? { since: now, attempts: 0, lastAt: 0, nextAt: 0 };
+      this.stranded.set(session.id, entry);
+      entry.since ??= now;
+      return now - entry.since >= STRANDED_RESTART_DELAY_MS && now >= entry.nextAt;
+    });
+  }
+
+  private noteRestartAttempt(session: Session): void {
+    const entry = this.stranded.get(session.id);
+    if (!entry) return;
+    const now = Date.now();
+    entry.attempts += 1;
+    entry.lastAt = now;
+    entry.nextAt = now + Math.min(STRANDED_RESTART_DELAY_MS * 2 ** (entry.attempts - 1), STRANDED_RESTART_CAP_MS);
+    this.logger.warn(`Restarting session ${session.name}: it was left down on this node`, {
+      action: 'stranded_session_restart',
+      sessionId: session.id,
+      attempt: entry.attempts,
+      minutesDown: Math.floor((now - (entry.since ?? now)) / 60_000),
+    });
   }
 
   private waitStagger(ms: number): Promise<boolean> {
